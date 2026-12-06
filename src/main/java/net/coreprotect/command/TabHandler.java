@@ -25,7 +25,9 @@ import net.coreprotect.command.parser.ActionParser;
 import net.coreprotect.command.parser.MaterialParser;
 import net.coreprotect.command.parser.ParserUtils;
 import net.coreprotect.command.parser.RollbackStateParser;
+import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
+import top.minesunshineone.hyperprotect.cleanup.CleanupRule;
 import top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineBridge;
 import net.coreprotect.language.LocalizedNames;
 
@@ -66,6 +68,20 @@ public class TabHandler implements TabCompleter {
         String argument0 = args[0].toLowerCase(Locale.ROOT);
         String currentArg = args[args.length - 1].toLowerCase(Locale.ROOT).trim();
         String lastArg = args.length > 1 ? args[args.length - 2].toLowerCase(Locale.ROOT).trim() : "";
+
+        if (argument0.equals("cleanup")) {
+            if (!canUseSubcommand(sender, "cleanup")) {
+                return Collections.emptyList();
+            }
+            if (args.length == 2) {
+                return StringUtil.copyPartialMatches(currentArg, List.of("status", "dryrun", "run", "stop"), new ArrayList<>());
+            }
+            if (args.length == 3 && (lastArg.equals("run") || lastArg.equals("dryrun"))) {
+                List<String> names = Config.getGlobal().SCHEDULED_CLEANUP.rules().stream().map(CleanupRule::name).toList();
+                return StringUtil.copyPartialMatches(currentArg, names, new ArrayList<>());
+            }
+            return Collections.emptyList();
+        }
 
         if (argument0.equals("help")) {
             if (args.length == 2 && sender.hasPermission("coreprotect.help")) {

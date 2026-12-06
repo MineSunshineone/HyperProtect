@@ -21,6 +21,7 @@ import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.logging.Logger;
 
 import org.bukkit.Bukkit;
 import org.bukkit.Keyed;
@@ -32,6 +33,7 @@ import net.coreprotect.consumer.Consumer;
 import net.coreprotect.database.TablePrefix;
 import net.coreprotect.thread.Scheduler;
 import net.coreprotect.utility.VersionUtils;
+import top.minesunshineone.hyperprotect.cleanup.CleanupSettings;
 
 public class Config {
 
@@ -50,6 +52,7 @@ public class Config {
             "unknown-logging",
             "maximum-pool-size",
             "use-mysql",
+            "scheduled-cleanup",
             "auto-purge-time",
             "container-transactions",
             "player-usernames");
@@ -80,6 +83,7 @@ public class Config {
     public String POSTGRES_SSL_MODE;
     public String LANGUAGE;
     public String AUTO_PURGE;
+    public CleanupSettings SCHEDULED_CLEANUP = CleanupSettings.DISABLED;
     public String AUTO_PURGE_TIME;
     public boolean ENABLE_SSL;
     public boolean MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL;
@@ -799,6 +803,12 @@ public class Config {
         if (defaultData != null) {
             try {
                 newGlobal.load(new ByteArrayInputStream(defaultData));
+                if (newGlobal.hasOption("scheduled-cleanup")) {
+                    // The legacy scalar loader deliberately ignores nested YAML. Read the same global
+                    // snapshot separately, never a world override or a potentially newer disk copy.
+                    newGlobal.SCHEDULED_CLEANUP = CleanupSettings.parse(new String(defaultData, StandardCharsets.UTF_8),
+                            Logger.getLogger("HyperProtect")::warning);
+                }
             }
             catch (final IOException ex) {
                 throw new RuntimeException(ex); // shouldn't happen

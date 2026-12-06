@@ -54,6 +54,29 @@ rollback-entities: true
 # 跳过无意义自然数据（如僵尸白天自燃）
 skip-generic-data: true
 
+# === 定期清理 / Scheduled cleanup（默认关闭；建议先执行 /hp cleanup dryrun）===
+scheduled-cleanup:
+  enabled: false
+  # 每日触发的当地时间（24 小时制），以及 IANA 时区
+  time: "04:00"
+  timezone: "Asia/Shanghai"
+  # 错过当日计划时，启动后延迟补跑；0 表示不补跑
+  catchup-delay-seconds: 60
+  batch-size: 5000
+  batch-pause-ms: 150
+  max-duration-minutes: 90
+  # TimescaleDB 按条件删行时跳过压缩块；保留 7d 时建议热窗至少设为 8d
+  skip-compressed-chunks: true
+  rules:
+    - name: "non-player-blocks"
+      enabled: true
+      tables: [block]
+      retain: "7d"
+      actor-mode: non-player   # non-player：仅 # 开头的 actor；only：指定名单；all：包括真人
+      actors: []               # only 的名单，例如 ["#water", "#hopper*"]
+      exclude-actors: []       # 始终排除，例如 ["#tnt"]
+      worlds: []               # 世界名列表，空列表表示所有世界
+
 # === 基础事件记录 ===
 # 玩家放置方块
 block-place: true

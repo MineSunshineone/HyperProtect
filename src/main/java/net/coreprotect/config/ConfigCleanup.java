@@ -45,6 +45,7 @@ public final class ConfigCleanup {
         List<String> pendingComments = new ArrayList<>();
         boolean lastBlank = false;
         boolean changed = false;
+        boolean preserveCleanupSection = false;
 
         for (String line : lines) {
             String trimmed = line.trim();
@@ -65,7 +66,14 @@ public final class ConfigCleanup {
                 continue;
             }
 
+            if (preserveCleanupSection && (Character.isWhitespace(line.charAt(0)) || trimmed.startsWith("-"))) {
+                flushComments(pendingComments, output, lastBlank);
+                output.add(line);
+                lastBlank = false;
+                continue;
+            }
             String key = parseKey(line);
+            preserveCleanupSection = "scheduled-cleanup".equals(key) && normalizedAllowed.contains(key);
             if (key == null) {
                 flushComments(pendingComments, output, lastBlank);
                 output.add(line);
