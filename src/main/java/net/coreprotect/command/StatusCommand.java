@@ -237,7 +237,8 @@ public class StatusCommand {
             lines.add(Color.DARK_GREY + "§m━━━━━━§r " + Color.DARK_AQUA + "§l" + name + "§r" + versionTag + " " + Color.DARK_GREY + "§m━━━━━━§r");
 
             // 1. Database backend & health
-            lines.add(Color.AQUA + "存储  " + Color.WHITE + formatDatabaseDisplay(s, true));
+            lines.add(Color.AQUA + "存储  " + Color.WHITE + formatDatabaseDisplay(s, true)
+                    + Color.GREY + "  自动清理行数 " + nf.format(s.autoPurgeRows()));
 
             // 2. Write queue, watermark & spill
             if (!s.consumerRunning()) {
@@ -294,7 +295,8 @@ public class StatusCommand {
 
         // Clean English ops panel
         lines.add(Color.DARK_GREY + "§m━━━━━━§r " + Color.DARK_AQUA + "§l" + name + "§r" + versionTag + " " + Color.DARK_GREY + "§m━━━━━━§r");
-        lines.add(Color.AQUA + "DB     " + Color.WHITE + formatDatabaseDisplay(s, false));
+        lines.add(Color.AQUA + "DB     " + Color.WHITE + formatDatabaseDisplay(s, false)
+                + Color.GREY + "  Cleanup rows " + nf.format(s.autoPurgeRows()));
 
         if (!s.consumerRunning()) {
             lines.add(Color.AQUA + "Queue  " + Color.RED + "Stopped");

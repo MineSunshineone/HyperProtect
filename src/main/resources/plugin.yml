@@ -31,6 +31,7 @@ permissions:
             coreprotect.inspect: true
             coreprotect.help: true
             coreprotect.purge: true
+            coreprotect.cleanup: true
             coreprotect.lookup: true
             coreprotect.lookup.near: true
             coreprotect.lookup.chat: true
@@ -128,6 +129,9 @@ permissions:
         default: op
     coreprotect.help:
         description: Has permission to use the help command
+        default: op
+    coreprotect.cleanup:
+        description: Has permission to inspect and run configured cleanup rules
         default: op
     coreprotect.purge:
         description: Has permission to use the purge command
