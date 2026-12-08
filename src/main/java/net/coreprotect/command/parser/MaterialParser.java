@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import org.bukkit.Material;
@@ -79,6 +80,10 @@ public class MaterialParser {
      * @return A list of restricted materials and entities
      */
     public static List<Object> parseRestricted(CommandSender player, String[] inputArguments, List<Integer> argAction) {
+        return parseRestricted(player, inputArguments, argAction, defaultErrorSink(player));
+    }
+
+    public static List<Object> parseRestricted(CommandSender player, String[] inputArguments, List<Integer> argAction, Consumer<String> errorSink) {
         Set<Object> restrictedSet = new LinkedHashSet<>();
         int explicitTokens = 0;
         int next = 0;
@@ -90,7 +95,7 @@ public class MaterialParser {
 
             if (ParserUtils.equalsAny(argument, INCLUDE_PREFIXES)) {
                 if (activePrefix != null && !hasResolvedItem) {
-                    rejectTarget(player, activePrefix);
+                    rejectTarget(errorSink, activePrefix);
                     return null;
                 }
                 activePrefix = argument;
@@ -102,7 +107,7 @@ public class MaterialParser {
             String stripped = stripIncludePrefix(argument);
             boolean startsParameter = argument.indexOf(':') >= 0 && MessageFilterParser.isLookupTerminator(argument);
             if (activePrefix != null && !hasResolvedItem && (startsParameter || stripped != null)) {
-                rejectTarget(player, activePrefix);
+                rejectTarget(errorSink, activePrefix);
                 return null;
             }
             if (stripped == null && next == 4 && startsParameter) {
@@ -122,10 +127,10 @@ public class MaterialParser {
                         String candidate = part.trim();
                         if (!candidate.isEmpty()) {
                             if (++explicitTokens > MAX_MATERIALS) {
-                                rejectTarget(player, candidate);
+                                rejectTarget(errorSink, candidate);
                                 return null;
                             }
-                            if (!addRestrictedTarget(player, candidate, argAction, restrictedSet)) {
+                            if (!addRestrictedTarget(errorSink, candidate, argAction, restrictedSet)) {
                                 return null;
                             }
                             hasResolvedItem = true;
@@ -135,14 +140,14 @@ public class MaterialParser {
                 }
                 else {
                     if (spec.isEmpty() && activePrefix != null && !hasResolvedItem) {
-                        rejectTarget(player, activePrefix);
+                        rejectTarget(errorSink, activePrefix);
                         return null;
                     }
                     if (++explicitTokens > MAX_MATERIALS) {
-                        rejectTarget(player, spec);
+                        rejectTarget(errorSink, spec);
                         return null;
                     }
-                    if (!addRestrictedTarget(player, spec, argAction, restrictedSet)) {
+                    if (!addRestrictedTarget(errorSink, spec, argAction, restrictedSet)) {
                         return null;
                     }
                     hasResolvedItem = true;
@@ -158,7 +163,7 @@ public class MaterialParser {
             }
         }
         if (activePrefix != null && !hasResolvedItem) {
-            rejectTarget(player, activePrefix);
+            rejectTarget(errorSink, activePrefix);
             return null;
         }
         return new ArrayList<>(restrictedSet);
@@ -176,6 +181,10 @@ public class MaterialParser {
      * @return A map of excluded materials and entities
      */
     public static Map<Object, Boolean> parseExcluded(CommandSender player, String[] inputArguments, List<Integer> argAction) {
+        return parseExcluded(player, inputArguments, argAction, defaultErrorSink(player));
+    }
+
+    public static Map<Object, Boolean> parseExcluded(CommandSender player, String[] inputArguments, List<Integer> argAction, Consumer<String> errorSink) {
         Map<Object, Boolean> excluded = new LinkedHashMap<>();
         int explicitTokens = 0;
         int next = 0;
@@ -187,7 +196,7 @@ public class MaterialParser {
 
             if (ParserUtils.equalsAny(argument, EXCLUDE_PREFIXES)) {
                 if (activePrefix != null && !hasCandidate) {
-                    rejectTarget(player, activePrefix);
+                    rejectTarget(errorSink, activePrefix);
                     return null;
                 }
                 activePrefix = argument;
@@ -199,7 +208,7 @@ public class MaterialParser {
             String stripped = stripExcludePrefix(argument);
             boolean startsParameter = argument.indexOf(':') >= 0 && MessageFilterParser.isLookupTerminator(argument);
             if (activePrefix != null && !hasCandidate && (startsParameter || stripped != null)) {
-                rejectTarget(player, activePrefix);
+                rejectTarget(errorSink, activePrefix);
                 return null;
             }
             if (stripped == null && next == 5 && startsParameter) {
@@ -219,10 +228,10 @@ public class MaterialParser {
                         String candidate = part.trim();
                         if (!candidate.isEmpty()) {
                             if (++explicitTokens > MAX_MATERIALS) {
-                                rejectTarget(player, candidate);
+                                rejectTarget(errorSink, candidate);
                                 return null;
                             }
-                            if (!addExcludedTarget(player, candidate, argAction, excluded)) {
+                            if (!addExcludedTarget(errorSink, candidate, argAction, excluded)) {
                                 return null;
                             }
                             hasCandidate = true;
@@ -232,14 +241,14 @@ public class MaterialParser {
                 }
                 else {
                     if (spec.isEmpty() && activePrefix != null && !hasCandidate) {
-                        rejectTarget(player, activePrefix);
+                        rejectTarget(errorSink, activePrefix);
                         return null;
                     }
                     if (++explicitTokens > MAX_MATERIALS) {
-                        rejectTarget(player, spec);
+                        rejectTarget(errorSink, spec);
                         return null;
                     }
-                    if (!addExcludedTarget(player, spec, argAction, excluded)) {
+                    if (!addExcludedTarget(errorSink, spec, argAction, excluded)) {
                         return null;
                     }
                     hasCandidate = true;
@@ -255,13 +264,13 @@ public class MaterialParser {
             }
         }
         if (activePrefix != null && !hasCandidate) {
-            rejectTarget(player, activePrefix);
+            rejectTarget(errorSink, activePrefix);
             return null;
         }
         return excluded;
     }
 
-    private static boolean addRestrictedTarget(CommandSender player, String token, List<Integer> argAction, Set<Object> restricted) {
+    private static boolean addRestrictedTarget(Consumer<String> errorSink, String token, List<Integer> argAction, Set<Object> restricted) {
         Set<Material> tagMaterials = resolveTagMaterials(token);
         if (tagMaterials != null) {
             restricted.addAll(tagMaterials);
@@ -270,21 +279,21 @@ public class MaterialParser {
         Object target = hasInvalidNamespace(token) ? null : resolveTarget(token, argAction);
         if (target != null) {
             if (!restricted.contains(target) && restricted.size() >= MAX_MATERIALS && !hasAnyTagExpansion(restricted)) {
-                return rejectTarget(player, token);
+                return rejectTarget(errorSink, token);
             }
             restricted.add(target);
             return true;
         }
-        return rejectTarget(player, token);
+        return rejectTarget(errorSink, token);
     }
 
     private static boolean hasAnyTagExpansion(Set<Object> targets) {
         return targets.size() > MAX_MATERIALS;
     }
 
-    private static boolean addExcludedTarget(CommandSender player, String token, List<Integer> argAction, Map<Object, Boolean> excluded) {
+    private static boolean addExcludedTarget(Consumer<String> errorSink, String token, List<Integer> argAction, Map<Object, Boolean> excluded) {
         if (hasInvalidNamespace(token)) {
-            return rejectTarget(player, token);
+            return rejectTarget(errorSink, token);
         }
         if (!checkTags(token, excluded)) {
             Object target = resolveTarget(token, argAction);
@@ -292,14 +301,20 @@ public class MaterialParser {
                 excluded.put(target, false);
             }
             else if (token.indexOf(':') >= 0) {
-                return rejectTarget(player, token);
+                return rejectTarget(errorSink, token);
             }
         }
         return true;
     }
 
-    private static boolean rejectTarget(CommandSender player, String token) {
-        Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_INCLUDE, token));
+    private static Consumer<String> defaultErrorSink(CommandSender player) {
+        return player == null ? null : msg -> Chat.sendMessage(player, msg);
+    }
+
+    private static boolean rejectTarget(Consumer<String> errorSink, String token) {
+        if (errorSink != null) {
+            errorSink.accept(Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_INCLUDE, token));
+        }
         return false;
     }
 

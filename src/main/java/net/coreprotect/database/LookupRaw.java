@@ -50,6 +50,36 @@ import net.coreprotect.utility.WorldUtils;
 
 public class LookupRaw extends Queue {
 
+    private static final ThreadLocal<long[]> COUNT_OLDEST_TIME_SINK = new ThreadLocal<>();
+
+    @FunctionalInterface
+    public interface CountTimeCapture extends AutoCloseable {
+        @Override
+        void close();
+    }
+
+    public static CountTimeCapture captureCountOldestTime(long[] target) {
+        long[] previous = COUNT_OLDEST_TIME_SINK.get();
+        if (target == null) {
+            COUNT_OLDEST_TIME_SINK.remove();
+        }
+        else {
+            COUNT_OLDEST_TIME_SINK.set(target);
+        }
+        return () -> {
+            if (previous == null) {
+                COUNT_OLDEST_TIME_SINK.remove();
+            }
+            else {
+                COUNT_OLDEST_TIME_SINK.set(previous);
+            }
+        };
+    }
+
+    static long[] currentCountOldestTimeTarget() {
+        return COUNT_OLDEST_TIME_SINK.get();
+    }
+
     /** Maximum span (xmax - xmin + 1) for discrete {@code x IN (...) AND z IN (...)} index rewrite. */
     public static final int SMALL_RADIUS_IN_MAX_SPAN = 21;
 

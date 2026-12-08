@@ -5,8 +5,13 @@ import java.util.List;
 import java.util.Locale;
 
 import org.bukkit.command.CommandSender;
+import org.bukkit.entity.Player;
 
 import net.coreprotect.command.parser.LocationParser;
+import net.coreprotect.command.ui.MenuUi;
+import net.coreprotect.command.ui.UiContext;
+import net.coreprotect.command.ui.UiDeliveryMode;
+import net.coreprotect.command.ui.UiFlag;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.language.Selector;
 import net.coreprotect.utility.Chat;
@@ -15,12 +20,33 @@ import net.coreprotect.utility.Color;
 public class HelpCommand {
 
     protected static void runCommand(CommandSender player, boolean permission, String label, String[] args) {
+        if (UiContext.current() == UiFlag.DEFAULT && args != null) {
+            CommandArguments.UiFlagResult flagResult = CommandArguments.extractUiFlags(args);
+            if (flagResult.flag != UiFlag.DEFAULT) {
+                try (UiContext.Scope ignored = UiContext.push(flagResult.flag)) {
+                    runCommand(player, permission, label, flagResult.args);
+                }
+                return;
+            }
+            args = flagResult.args;
+        }
         if (!permission) {
             Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_PERMISSION));
             return;
         }
         String safeLabel = (label == null || label.trim().isEmpty()) ? "hp" : label.trim();
         String topic = (args != null && args.length > 1 && args[1] != null) ? args[1] : null;
+        boolean dialogMode = player instanceof Player && UiDeliveryMode.resolve(player, false) == UiDeliveryMode.DIALOG;
+        if (dialogMode) {
+            if (topic != null && !topic.isBlank()) {
+                if (MenuUi.showHelpTopic((Player) player, safeLabel, topic)) {
+                    return;
+                }
+            }
+            else if (MenuUi.showLauncher((Player) player, safeLabel)) {
+                return;
+            }
+        }
         for (String line : renderHelpLines(safeLabel, topic)) {
             Chat.sendComponent(player, line);
         }

@@ -19,6 +19,7 @@ import net.coreprotect.CoreProtect;
 import net.coreprotect.command.CommandHandler;
 import net.coreprotect.command.PurgeCommand;
 import net.coreprotect.command.TabHandler;
+import net.coreprotect.command.ui.UiBootstrap;
 import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigFile;
 import net.coreprotect.config.ConfigHandler;
@@ -101,7 +102,8 @@ public class PluginInitializationService {
             PurgeCommand.resetShutdownCancellation();
             Consumer.initialize();
 
-            // Register commands
+            // Register commands and UI openers
+            UiBootstrap.registerAll();
             registerCommands(plugin);
 
             // Ensure data directory exists

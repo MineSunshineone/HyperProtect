@@ -53,7 +53,9 @@ public class Config {
             "use-mysql",
             "auto-purge-time",
             "container-transactions",
-            "player-usernames");
+            "player-usernames",
+            "inspector-ui",
+            "lookup-rows");
     private static final Map<String, Config> EXACT_CONFIG_BY_WORLD_NAME = new ConcurrentHashMap<>();
     private static final Map<String, Config> CONFIG_BY_WORLD_NAME = new ConcurrentHashMap<>();
     private static final String DEFAULT_FILE_HEADER = "# HyperProtect Configuration";
@@ -139,6 +141,8 @@ public class Config {
     public boolean USERNAME_CHANGES;
     public boolean PLAYER_USERNAMES;
     public boolean WORLDEDIT;
+    public boolean COMMAND_UI;
+    public boolean INSPECTOR_UI;
     public int MAXIMUM_POOL_SIZE;
     public int MYSQL_PORT;
     public int POSTGRES_PORT;
@@ -173,6 +177,7 @@ public class Config {
         DEFAULT_VALUES.put("default-radius", "10");
         DEFAULT_VALUES.put("max-radius", "100");
         DEFAULT_VALUES.put("lookup-rows", "8");
+        DEFAULT_VALUES.put("command-ui", "true");
         DEFAULT_VALUES.put("rollback-items", "true");
         DEFAULT_VALUES.put("rollback-entities", "true");
         DEFAULT_VALUES.put("skip-generic-data", "true");
@@ -219,7 +224,7 @@ public class Config {
         HEADERS.put("postgresql-host", new String[] { "# PostgreSQL / TimescaleDB connection (reads HYPERPROTECT_PG_PASSWORD env var when password is empty)" });
         HEADERS.put("postgres-async-commit", new String[] { "# Enable asynchronous commit on PostgreSQL write connections; a DB/OS crash may lose recently acknowledged writes (up to ~3 x wal_writer_delay). Set false to use the database default." });
         HEADERS.put("language", new String[] { "# Language: en | zh-cn | zh-tw" });
-        HEADERS.put("auto-purge", new String[] { "# Automatically purge expired data (e.g. 30d, 90d, 12w, 6mo; false to disable)" });
+        HEADERS.put("auto-purge", new String[] { "# Automatically purge data older than the configured time (e.g. 30d, 90d, 12w, 6mo; false to disable)" });
         HEADERS.put("check-updates", new String[] { "# Check for updates on startup" });
         HEADERS.put("error-reporting", new String[] { "# Log detailed exception stack traces locally" });
         HEADERS.put("api-enabled", new String[] { "# Enable plugin API (CoreProtectAPI compatible)" });
@@ -227,6 +232,7 @@ public class Config {
         HEADERS.put("default-radius", new String[] { "# Default radius for rollbacks and restores (0 disables default radius)" });
         HEADERS.put("max-radius", new String[] { "# Maximum radius per command (0 for unlimited)" });
         HEADERS.put("lookup-rows", new String[] { "# Number of rows per lookup page (1 - 20)" });
+        HEADERS.put("command-ui", new String[] { "# Open native Paper dialog menus and interactive lookup UIs for supported clients" });
         HEADERS.put("rollback-items", new String[] { "# Roll back item changes inside containers" });
         HEADERS.put("rollback-entities", new String[] { "# Roll back entity kills and player-spawned entities" });
         HEADERS.put("skip-generic-data", new String[] { "# Skip trivial natural data (e.g. zombies burning in daylight)" });
@@ -314,7 +320,9 @@ public class Config {
         this.VERBOSE = this.getBoolean("verbose");
         this.DEFAULT_RADIUS = this.getInt("default-radius");
         this.MAX_RADIUS = this.getInt("max-radius");
-        this.LOOKUP_ROWS = clampLookupRows(this.getInt("lookup-rows", DEFAULT_LOOKUP_ROWS));
+        this.LOOKUP_ROWS = this.readConfiguredLookupRows();
+        this.COMMAND_UI = this.getBoolean("command-ui", true);
+        this.INSPECTOR_UI = this.getBoolean("inspector-ui", false);
         this.ROLLBACK_ITEMS = this.getBoolean("rollback-items");
         this.ROLLBACK_ENTITIES = this.getBoolean("rollback-entities");
         this.SKIP_GENERIC_DATA = this.getBoolean("skip-generic-data");
@@ -494,26 +502,43 @@ public class Config {
         return Math.max(MIN_LOOKUP_ROWS, Math.min(MAX_LOOKUP_ROWS, rows));
     }
 
-    public int lookupRowsPerPage() {
-        if (this.LOOKUP_ROWS <= 0) {
-            return DEFAULT_LOOKUP_ROWS;
+    private int readConfiguredLookupRows() {
+        final String configured = this.get("lookup-rows");
+        if (configured == null) {
+            return 0;
         }
-        return Math.max(MIN_LOOKUP_ROWS, Math.min(MAX_LOOKUP_ROWS, this.LOOKUP_ROWS));
+        final String trimmed = configured.strip();
+        if (trimmed.isEmpty()) {
+            return 0;
+        }
+        try {
+            return clampLookupRows(Integer.parseInt(trimmed));
+        }
+        catch (NumberFormatException e) {
+            return 0;
+        }
     }
 
-    public static int lookupRows(final Config config) {
+    public int lookupRowsPerPage(final int fallbackRows) {
+        if (this.LOOKUP_ROWS <= 0) {
+            return fallbackRows;
+        }
+        return clampLookupRows(this.LOOKUP_ROWS);
+    }
+
+    public static int lookupRows(final Config config, final int fallbackRows) {
         if (config == null || config.LOOKUP_ROWS <= 0) {
-            return DEFAULT_LOOKUP_ROWS;
+            return fallbackRows;
         }
         return clampLookupRows(config.LOOKUP_ROWS);
     }
 
-    public static int lookupRows(final World world) {
+    public static int lookupRows(final World world, final int fallbackRows) {
         Config config = world != null ? getConfig(world) : null;
         if (config == null) {
             config = getGlobal();
         }
-        return lookupRows(config);
+        return lookupRows(config, fallbackRows);
     }
 
     public static Config getConfig(final String worldName) {

@@ -176,7 +176,7 @@ public class InteractionLookup {
             String history = x + "." + y + "." + z + "." + worldId + ".2." + safeLimit;
             long updatedAt = ConfigHandler.nextSessionTimestamp();
             InspectSessionStore.InspectSession inspectSession = new InspectSessionStore.InspectSession(
-                    7, x, y, z, worldId, x, y, z, safePage, safeLimit, null, history, updatedAt);
+                    7, x, y, z, worldId, x, y, z, safePage, safeLimit, null, history, updatedAt, count);
             LookupThrottle.publish(name, () -> {
                 if (!ConfigHandler.inspectSessionStore().putIfCurrent(inspectGeneration, name, inspectSession)) {
                     return;

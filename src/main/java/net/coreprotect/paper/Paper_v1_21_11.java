@@ -3,7 +3,7 @@ package net.coreprotect.paper;
 import org.bukkit.entity.CopperGolem;
 import org.bukkit.entity.Entity;
 
-public class Paper_v1_21_11 extends PaperHandler {
+public class Paper_v1_21_11 extends Paper_v1_21_7 {
 
     private volatile boolean copperGolemStateSupported = true;
 

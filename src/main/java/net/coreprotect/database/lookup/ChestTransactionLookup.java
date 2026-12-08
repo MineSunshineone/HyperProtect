@@ -277,7 +277,7 @@ public class ChestTransactionLookup {
             int scopeZ2 = entitySpawnRowId == null && !exact ? z2 : displayZ;
             long updatedAt = ConfigHandler.nextSessionTimestamp();
             InspectSessionStore.InspectSession inspectSession = new InspectSessionStore.InspectSession(
-                    1, scopeX, scopeY, scopeZ, scopeWorldId, scopeX2, scopeY2, scopeZ2, safePage, safeLimit, entitySpawnRowId, history, updatedAt);
+                    1, scopeX, scopeY, scopeZ, scopeWorldId, scopeX2, scopeY2, scopeZ2, safePage, safeLimit, entitySpawnRowId, history, updatedAt, count);
             LookupThrottle.publish(name, () -> {
                 if (!ConfigHandler.inspectSessionStore().putIfCurrent(inspectGeneration, name, inspectSession)) {
                     return;

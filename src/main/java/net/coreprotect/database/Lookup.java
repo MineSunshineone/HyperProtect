@@ -175,6 +175,9 @@ public class Lookup extends Queue {
             Integer[] radius, Long[] rowData, long startTime, long endTime, boolean restrictWorld, boolean lookup,
             Integer entityContainerId, LookupRollbackState rollbackState, int explicitWorldId, boolean failOnError) {
         long rows = 0L;
+        long oldestTime = 0L;
+        long[] oldestTimeOut = LookupRaw.currentCountOldestTimeTarget();
+        boolean captureOldest = oldestTimeOut != null && oldestTimeOut.length > 0;
 
         try (QueryGuard.Permit ignored = QueryGuard.acquire();
                 ResultSet results = LookupRaw.rawLookupResultSet(statement, user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList, actionList, entityActionFilter, messageFilters, entityContext, location, radius, null, startTime, endTime, -1, -1, restrictWorld, lookup, true, entityContainerId, rollbackState, explicitWorldId)) {
@@ -187,6 +190,12 @@ public class Lookup extends Queue {
                 if (rowData != null && resultTable >= 0 && resultTable < rowData.length) {
                     rowData[resultTable] = count;
                 }
+                if (captureOldest && count > 0L) {
+                    long rowMinTime = readOptionalLong(results, "min_time");
+                    if (rowMinTime > 0L && (oldestTime == 0L || rowMinTime < oldestTime)) {
+                        oldestTime = rowMinTime;
+                    }
+                }
                 rows += count;
             }
         }
@@ -194,7 +203,19 @@ public class Lookup extends Queue {
             handleQueryFailure(e, failOnError);
         }
 
+        if (captureOldest) {
+            oldestTimeOut[0] = oldestTime;
+        }
         return rows;
+    }
+
+    private static long readOptionalLong(ResultSet results, String column) {
+        try {
+            return results.getLong(column);
+        }
+        catch (Exception ignored) {
+            return 0L;
+        }
     }
 
     private static CountResult countLookupRowsPostgres(Statement statement, CommandSender user, List<String> checkUuids, List<String> checkUsers,

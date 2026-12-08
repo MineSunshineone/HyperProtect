@@ -28,12 +28,14 @@ import net.coreprotect.command.parser.RollbackStateParser;
 import net.coreprotect.config.ConfigHandler;
 import top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineBridge;
 import net.coreprotect.language.LocalizedNames;
+import net.coreprotect.paper.PaperAdapter;
 
 public class TabHandler implements TabCompleter {
 
-    private static final String[] HELP = { "inspect", "i", "rollback", "restore", "lookup", "near", "page", "purge", "teleport", "tp", "status", "stats", "version",
+    private static final String[] HELP = { "reference", "inspect", "i", "rollback", "restore", "lookup", "near", "page", "purge", "teleport", "tp", "status", "stats", "version",
             "migrate", "reload", "undo", "consumer",
             "params", "users", "time", "radius", "c:", "coord:", "coords:", "location:", "action", "include", "i:", "exclude", "filter" };
+    private static final String[] UI_FLAGS = { "#chat", "#ui" };
     private static final String[] PARAMS = new String[] { "user:", "time:", "radius:", "action:", "include:", "exclude:", "filter:", "#container" };
     private static final String[] ACTIONS = new String[] { "block", "+block", "-block", "click", "kill", "spawn", "+container", "-container", "container", "chat", "command", "+inventory", "-inventory", "inventory", "item", "+item", "-item", "sign", "session", "+session", "-session", "username" };
     private static final String[] ACTIONS_ZH = new String[] { "方块", "放置", "破坏", "容器", "存入", "取出", "物品", "拾取", "丢弃", "交互", "击杀", "实体", "聊天", "指令", "告示牌", "会话", "登录", "改名" };
@@ -66,6 +68,15 @@ public class TabHandler implements TabCompleter {
         String argument0 = args[0].toLowerCase(Locale.ROOT);
         String currentArg = args[args.length - 1].toLowerCase(Locale.ROOT).trim();
         String lastArg = args.length > 1 ? args[args.length - 2].toLowerCase(Locale.ROOT).trim() : "";
+
+        if (isUiFlagPrefix(lastArg, currentArg) && !hasLookupCommand(argument0, sender)
+                && !hasUiFlag(args, args.length - 1) && canCompleteUiFlagsForSubcommand(sender, argument0)) {
+            return StringUtil.copyPartialMatches(currentArg, Arrays.asList(UI_FLAGS), new ArrayList<>(UI_FLAGS.length));
+        }
+
+        if (argument0.equals("menu")) {
+            return Collections.emptyList();
+        }
 
         if (argument0.equals("help")) {
             if (args.length == 2 && sender.hasPermission("coreprotect.help")) {
@@ -110,6 +121,9 @@ public class TabHandler implements TabCompleter {
         else if (hasLookupCommand(argument0, sender) && (!argument0.equals("l") && !argument0.equals("lookup") || !paramState.hasPage)) {
             return handleGenericLookupCompletions(argument0, currentArg, paramState);
         }
+        else if (isUiFlagPrefix(lastArg, currentArg) && !hasUiFlag(args, args.length - 1) && canCompleteUiFlagsForSubcommand(sender, argument0)) {
+            return StringUtil.copyPartialMatches(currentArg, Arrays.asList(UI_FLAGS), new ArrayList<>(UI_FLAGS.length));
+        }
 
         return Arrays.asList("");
     }
@@ -126,6 +140,8 @@ public class TabHandler implements TabCompleter {
 
     private boolean canViewHelpTopic(CommandSender sender, String topic) {
         switch (topic) {
+            case "reference":
+                return sender.hasPermission("coreprotect.help");
             case "inspect":
             case "i":
                 return canUseSubcommand(sender, "inspect");
@@ -174,13 +190,42 @@ public class TabHandler implements TabCompleter {
     private List<String> getFirstLevelCompletions(CommandSender sender, String argument) {
         String arg = argument.toLowerCase(Locale.ROOT);
         List<String> completions = new ArrayList<>();
+        boolean anyPermitted = false;
         for (String name : router.subcommandNames()) {
             Subcommand subcommand = router.find(name);
             if (subcommand != null && subcommand.canUse(sender)) {
                 completions.add(name);
+                anyPermitted = true;
             }
         }
+        if (anyPermitted && arg.startsWith("#")) {
+            completions.addAll(Arrays.asList(UI_FLAGS));
+        }
         return StringUtil.copyPartialMatches(arg, completions, new ArrayList<>(completions.size()));
+    }
+
+    private boolean isUiFlagPrefix(String lastArg, String currentArg) {
+        return currentArg.startsWith("#") && !lastArg.endsWith(":");
+    }
+
+    private static boolean hasUiFlag(String[] args, int limitExclusive) {
+        for (int i = 0; i < limitExclusive; i++) {
+            if (args[i] == null) {
+                continue;
+            }
+            String normalized = args[i].trim().toLowerCase(Locale.ROOT);
+            if ("#chat".equals(normalized) || "#ui".equals(normalized)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean canCompleteUiFlagsForSubcommand(CommandSender sender, String subcommandName) {
+        if ("help".equals(subcommandName)) {
+            return sender.hasPermission("coreprotect.help");
+        }
+        return canUseSubcommand(sender, subcommandName);
     }
 
     private boolean hasLookupPermission(String baseCommand, CommandSender sender) {
@@ -262,6 +307,7 @@ public class TabHandler implements TabCompleter {
         boolean hasSummary;
         boolean hasRollbackState;
         boolean hasPreview;
+        boolean hasUiFlag;
         boolean hasPage;
         boolean validContainer;
         boolean pageLookup;
@@ -292,6 +338,11 @@ public class TabHandler implements TabCompleter {
             }
             else if (ActionParser.isPreviewArgument(arg)) {
                 state.hasPreview = true;
+            }
+            else if (arg.equals("#chat") || arg.equals("#ui")) {
+                if (i < args.length - 1) {
+                    state.hasUiFlag = true;
+                }
             }
             else if (arg.startsWith("f:") || arg.startsWith("filter:")) {
                 state.hasFilter = true;
@@ -535,6 +586,9 @@ public class TabHandler implements TabCompleter {
         }
         else if ((argument0.equals("inspect") || argument0.equals("i") || argument0.equals("inspector")) && sender.hasPermission("coreprotect.inspect")) {
             List<String> completions = new ArrayList<>(Arrays.asList("on", "off"));
+            if ((PaperAdapter.ADAPTER != null && PaperAdapter.ADAPTER.supportsCommandUi(sender)) || argument1.startsWith("u")) {
+                completions.add("ui");
+            }
             return StringUtil.copyPartialMatches(argument1, completions, new ArrayList<>(completions.size()));
         }
         else if (argument0.equals("migrate") && canUseSubcommand(sender, "migrate")) {
@@ -660,6 +714,10 @@ public class TabHandler implements TabCompleter {
             }
             if (!state.hasPreview && isRollbackOrRestoreCommand(lastArgument)) {
                 params.add("#preview");
+            }
+            if (!state.hasUiFlag) {
+                params.add("#chat");
+                params.add("#ui");
             }
         }
 

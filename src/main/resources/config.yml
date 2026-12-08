@@ -51,6 +51,8 @@ default-radius: 10
 max-radius: 100
 # Number of rows per lookup page (1 - 20)
 lookup-rows: 8
+# Show interactive Paper dialog UIs for commands and inspector results
+command-ui: true
 # Roll back item changes inside containers
 rollback-items: true
 # Roll back entity kills and player-spawned entities

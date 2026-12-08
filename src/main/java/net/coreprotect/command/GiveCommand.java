@@ -24,6 +24,8 @@ import org.bukkit.inventory.PlayerInventory;
 
 import net.coreprotect.CoreProtect;
 import net.coreprotect.command.parser.GivableItemIdParser;
+import net.coreprotect.command.ui.UiContext;
+import net.coreprotect.command.ui.UiFlag;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.language.LocalizedNames;
 import net.coreprotect.language.Phrase;
@@ -195,6 +197,16 @@ public class GiveCommand {
     }
 
     public static void runCommand(CommandSender sender, Command command, String label, boolean permission, String[] args) {
+        if (UiContext.current() == UiFlag.DEFAULT && args != null) {
+            CommandArguments.UiFlagResult flagResult = CommandArguments.extractUiFlags(args);
+            if (flagResult.flag != UiFlag.DEFAULT) {
+                try (UiContext.Scope ignored = UiContext.push(flagResult.flag)) {
+                    runCommand(sender, command, label, permission, flagResult.args);
+                }
+                return;
+            }
+            args = flagResult.args;
+        }
         String safeLabel = (label != null && !label.trim().isEmpty())
                 ? label.trim()
                 : ((command != null && command.getName() != null && !command.getName().trim().isEmpty()) ? command.getName().trim() : "hp");

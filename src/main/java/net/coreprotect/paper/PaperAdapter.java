@@ -36,6 +36,7 @@ public class PaperAdapter implements PaperInterface {
     public static final int PAPER_UNAVAILABLE = 0;
     public static final int PAPER_V1_21 = BukkitAdapter.BUKKIT_V1_21;
     public static final int PAPER_V1_21_5 = BukkitAdapter.BUKKIT_V1_21_5;
+    public static final int PAPER_V1_21_7 = BukkitAdapter.BUKKIT_V1_21_7;
     public static final int PAPER_V1_21_11 = BukkitAdapter.BUKKIT_V1_21_11;
     public static final int PAPER_V26_0 = BukkitAdapter.BUKKIT_V26_0;
     public static final int PAPER_V26_1 = BukkitAdapter.BUKKIT_V26_1;
@@ -62,6 +63,7 @@ public class PaperAdapter implements PaperInterface {
                 .register(MinecraftVersion.of(26, 1), () -> (PaperInterface) new Paper_v26_1())
                 .register(MinecraftVersion.of(26, 0), () -> (PaperInterface) new Paper_v26_0())
                 .register(MinecraftVersion.of(1, 21, 10), () -> (PaperInterface) new Paper_v1_21_11())
+                .register(MinecraftVersion.of(1, 21, 7), () -> (PaperInterface) new Paper_v1_21_7())
                 .register(MinecraftVersion.of(1, 21), () -> (PaperInterface) new PaperHandler())
                 .build();
     }

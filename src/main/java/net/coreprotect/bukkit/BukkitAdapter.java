@@ -93,6 +93,7 @@ public class BukkitAdapter implements BukkitInterface {
     // Version constants for Bukkit implementations (1.21+ baseline)
     public static final int BUKKIT_V1_21 = 21;
     public static final int BUKKIT_V1_21_5 = 21005;
+    public static final int BUKKIT_V1_21_7 = 21007;
     public static final int BUKKIT_V1_21_11 = 21011;
     public static final int BUKKIT_V26_0 = 260000;
     public static final int BUKKIT_V26_1 = 260100;
