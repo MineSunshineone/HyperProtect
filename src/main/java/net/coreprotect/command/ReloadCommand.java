@@ -3,6 +3,7 @@ package net.coreprotect.command;
 import org.bukkit.command.CommandSender;
 
 import net.coreprotect.config.ConfigHandler;
+import top.minesunshineone.hyperprotect.cleanup.CleanupService;
 import net.coreprotect.consumer.Consumer;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.services.CoreProtectRuntime;
@@ -72,6 +73,8 @@ public class ReloadCommand {
     }
 
     static boolean performReload(CommandSender player, Runnable beforeCompletionOutput) throws InterruptedException {
-        return CoreProtectRuntime.active().performLegacyReload(player, beforeCompletionOutput);
+        boolean reloaded = CoreProtectRuntime.active().performLegacyReload(player, beforeCompletionOutput);
+        if (reloaded) CleanupService.reload();
+        return reloaded;
     }
 }

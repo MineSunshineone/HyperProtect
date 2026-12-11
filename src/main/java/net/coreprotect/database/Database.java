@@ -43,6 +43,7 @@ import top.minesunshineone.hyperprotect.database.postgres.DeduplicationStore;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresAdvisoryLock;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresColdChunkMerge;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresCopyWriteBatch;
+import top.minesunshineone.hyperprotect.cleanup.MaintenanceGate;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresPurgeExecutor;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresRollbackState;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresSchema;
@@ -1191,6 +1192,10 @@ public class Database extends Queue {
         if (!AUTO_PURGE_RUNNING.compareAndSet(false, true)) {
             return;
         }
+        if (!MaintenanceGate.tryAcquire("auto-purge")) {
+            AUTO_PURGE_RUNNING.set(false);
+            return;
+        }
         try (Connection connection = openMaintenanceConnection(false)) {
             if (connection == null) {
                 return;
@@ -1225,6 +1230,7 @@ public class Database extends Queue {
             ErrorReporter.report(e);
         }
         finally {
+            MaintenanceGate.release("auto-purge");
             AUTO_PURGE_RUNNING.set(false);
         }
     }

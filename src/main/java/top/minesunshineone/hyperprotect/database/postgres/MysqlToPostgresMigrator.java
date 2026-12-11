@@ -36,6 +36,7 @@ import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.database.Database;
 import net.coreprotect.database.TablePrefix;
 import net.coreprotect.utility.serialize.BinaryCodecSupport;
+import top.minesunshineone.hyperprotect.cleanup.MaintenanceGate;
 
 /**
  * Streaming, keyset-paginated, checkpoint-resumable migrator from legacy CoreProtect MySQL
@@ -48,18 +49,45 @@ public final class MysqlToPostgresMigrator {
         NONE
     }
 
+    /** Outcome of {@link #tryStartAsync(Options, Consumer)}. */
+    public enum StartResult {
+        STARTED,
+        ALREADY_RUNNING,
+        /** Another maintenance task (e.g. cleanup) currently holds {@link MaintenanceGate}. */
+        MAINTENANCE_BUSY,
+        /** The background worker could not be launched; see {@link ProgressSnapshot#lastError()}. */
+        FAILED
+    }
+
+    /**
+     * @param nonPlayerRetainSeconds when positive, skip block rows with a known {@code #} actor and a known
+     *                               timestamp before the cutoff. The first checkpoint fixes the cutoff for
+     *                               resumes; zero disables this extra filter.
+     */
     public record Options(
             String sourcePrefix,
             long minEpochSeconds,
             FilterMode filterMode,
             int batchSize,
-            File checkpointFile) {
+            File checkpointFile,
+            long nonPlayerRetainSeconds) {
         public Options {
             sourcePrefix = TablePrefix.of(sourcePrefix).raw();
             batchSize = Math.max(500, Math.min(20_000, batchSize));
             filterMode = filterMode == null ? FilterMode.CLEAN : filterMode;
+            if (nonPlayerRetainSeconds < 0L) {
+                throw new IllegalArgumentException("nonPlayerRetainSeconds must be >= 0");
+            }
+        }
+
+        public Options(String sourcePrefix, long minEpochSeconds, FilterMode filterMode, int batchSize, File checkpointFile) {
+            this(sourcePrefix, minEpochSeconds, filterMode, batchSize, checkpointFile, 0L);
         }
     }
+
+    private static final String GATE_OWNER = "migrate";
+    private static final String CP_RETAIN = "options.non_player_retain_seconds";
+    private static final String CP_CUTOFF = "options.non_player_min_epoch";
 
     public record ProgressSnapshot(
             boolean running,
@@ -127,7 +155,7 @@ public final class MysqlToPostgresMigrator {
     }
 
     public static boolean startAsync(Options options, Consumer<String> progressLogger) {
-        return startAsync(options, progressLogger, false, null);
+        return tryStartAsync(options, progressLogger) == StartResult.STARTED;
     }
 
     /** CLI time filters are relative; the absolute cutoff is pinned in the checkpoint. */
@@ -136,13 +164,52 @@ public final class MysqlToPostgresMigrator {
     }
 
     public static boolean startRelativeWindowAsync(Options options, Consumer<String> progressLogger, Runnable onFinished) {
-        return startAsync(options, progressLogger, true, onFinished);
+        return tryStartRelativeWindowAsync(options, progressLogger, onFinished) == StartResult.STARTED;
     }
 
-    private static boolean startAsync(Options options, Consumer<String> progressLogger, boolean relativeWindow, Runnable onFinished) {
+    /**
+     * Starts the migration on a daemon thread. The shared {@link MaintenanceGate} is acquired before any
+     * state is reset or the worker is launched, so migration never overlaps a cleanup/purge task; the gate
+     * is released when the worker finishes (success, failure or pause) or when launching fails.
+     */
+    public static StartResult tryStartAsync(Options options, Consumer<String> progressLogger) {
+        return tryStartAsync(options, progressLogger, null);
+    }
+
+    public static StartResult tryStartAsync(Options options, Consumer<String> progressLogger, Runnable onFinished) {
+        return startWith(() -> runMigration(options, progressLogger, false), MysqlToPostgresMigrator::launchDaemon, onFinished);
+    }
+
+    /** CLI time filters are relative; the absolute cutoff is pinned in the checkpoint. */
+    public static StartResult tryStartRelativeWindowAsync(Options options, Consumer<String> progressLogger) {
+        return tryStartRelativeWindowAsync(options, progressLogger, null);
+    }
+
+    public static StartResult tryStartRelativeWindowAsync(Options options, Consumer<String> progressLogger, Runnable onFinished) {
+        return startWith(() -> runMigration(options, progressLogger, true), MysqlToPostgresMigrator::launchDaemon, onFinished);
+    }
+
+    static StartResult startWith(Runnable body, Consumer<Runnable> launcher) {
+        return startWith(body, launcher, null);
+    }
+
+    static StartResult startWith(Runnable body, Consumer<Runnable> launcher, Runnable onFinished) {
         if (!RUNNING.compareAndSet(false, true)) {
-            return false;
+            return StartResult.ALREADY_RUNNING;
         }
+        boolean acquired;
+        try {
+            acquired = MaintenanceGate.tryAcquire(GATE_OWNER);
+        }
+        catch (RuntimeException | Error e) {
+            RUNNING.set(false);
+            throw e;
+        }
+        if (!acquired) {
+            RUNNING.set(false);
+            return StartResult.MAINTENANCE_BUSY;
+        }
+
         CANCEL_REQUESTED.set(false);
         MIGRATED_ROWS.set(0L);
         SKIPPED_ROWS.set(0L);
@@ -152,23 +219,54 @@ public final class MysqlToPostgresMigrator {
         completed = false;
         lastError = null;
 
+        AtomicBoolean finished = new AtomicBoolean(false);
+        Runnable wrapped = () -> {
+            try {
+                body.run();
+            }
+            catch (Throwable t) {
+                lastError = describe(t);
+            }
+            finally {
+                finishRun(finished);
+                if (onFinished != null) {
+                    onFinished.run();
+                }
+            }
+        };
         try {
-            Thread worker = new Thread(() -> {
-                try {
-                    runMigration(options, progressLogger, relativeWindow);
-                }
-                finally {
-                    if (onFinished != null) onFinished.run();
-                }
-            }, "HyperProtect-Migrate");
-            worker.setDaemon(true);
-            worker.start();
-            return true;
+            launcher.accept(wrapped);
         }
-        catch (RuntimeException | Error failure) {
+        catch (Throwable t) {
+            lastError = describe(t);
+            finishRun(finished);
+            return StartResult.FAILED;
+        }
+        return StartResult.STARTED;
+    }
+
+    private static void finishRun(AtomicBoolean finished) {
+        if (!finished.compareAndSet(false, true)) {
+            return;
+        }
+        finishedAtMillis = System.currentTimeMillis();
+        try {
+            MaintenanceGate.release(GATE_OWNER);
+        }
+        finally {
+            // Release the gate before clearing RUNNING so an immediate restart does not observe a stale gate.
             RUNNING.set(false);
-            throw failure;
         }
+    }
+
+    private static void launchDaemon(Runnable task) {
+        Thread worker = new Thread(task, "HyperProtect-Migrate");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private static String describe(Throwable t) {
+        return t.getClass().getSimpleName() + ": " + net.coreprotect.utility.ErrorReporter.normalizeMessage(t.getMessage());
     }
 
     private static void runMigration(Options options, Consumer<String> logger, boolean relativeWindow) {
@@ -177,46 +275,80 @@ public final class MysqlToPostgresMigrator {
             mysqlCfg.setPoolName("HyperProtect-Migrate-MySQL");
             mysqlCfg.setMaximumPoolSize(2);
             mysqlCfg.setMinimumIdle(1);
+
             try (HikariDataSource mysqlPool = new HikariDataSource(mysqlCfg);
                     Connection mysql = mysqlPool.getConnection();
                     Connection pg = Database.openMaintenanceConnection(true)) {
-                if (pg == null) throw new SQLException("Unable to open PostgreSQL maintenance connection");
+                if (pg == null) {
+                    throw new SQLException("Unable to open PostgreSQL maintenance connection");
+                }
                 mysql.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
                 mysql.setAutoCommit(false);
                 Properties checkpoint = loadCheckpoint(options.checkpointFile());
-                String identity = (relativeWindow ? "window:" : "since:") + ConfigHandler.mysqlJdbcUrl() + "|" + options.sourcePrefix() + "|" + options.filterMode() + "|" + options.minEpochSeconds();
+                String identity = (relativeWindow ? "window:" : "since:") + ConfigHandler.mysqlJdbcUrl()
+                        + "|" + options.sourcePrefix() + "|" + options.filterMode()
+                        + "|" + options.minEpochSeconds() + "|" + options.nonPlayerRetainSeconds();
                 for (String required : List.of("world", "user", "material_map", "block")) {
-                    if (!mysqlTableExists(mysql, options.sourcePrefix() + required)) throw new SQLException("Missing required source table: " + required);
+                    if (!mysqlTableExists(mysql, options.sourcePrefix() + required)) {
+                        throw new SQLException("Missing required source table: " + required);
+                    }
                 }
-                long cutoff = relativeWindow && options.minEpochSeconds() > 0 ? Math.max(0, System.currentTimeMillis() / 1000L - options.minEpochSeconds()) : options.minEpochSeconds();
+                long cutoff = relativeWindow && options.minEpochSeconds() > 0
+                        ? Math.max(0, System.currentTimeMillis() / 1000L - options.minEpochSeconds())
+                        : options.minEpochSeconds();
                 String dst = stagingPrefix(pg, options.checkpointFile(), checkpoint, identity, cutoff);
-                if (logger != null) logger.accept("Import staging prefix: " + dst + " (live tables remain unchanged)");
+                if (logger != null) {
+                    logger.accept("Import staging prefix: " + dst + " (live tables remain unchanged)");
+                }
                 var mode = PostgresSchema.initialize(pg, dst, ConfigHandler.databaseType, PostgresSchema.SchemaOptions.defaults(true)).effectiveMode();
                 // The command supplies a relative time window. Freeze the cutoff across resumes.
-                Options frozen = new Options(options.sourcePrefix(), Long.parseLong(checkpoint.getProperty("cutoff")), options.filterMode(), options.batchSize(), options.checkpointFile());
+                Options frozen = new Options(options.sourcePrefix(), Long.parseLong(checkpoint.getProperty("cutoff")),
+                        options.filterMode(), options.batchSize(), options.checkpointFile(), options.nonPlayerRetainSeconds());
                 execute(mysql, pg, dst, mode.isTimescaleDB(), frozen, logger);
                 if (!CANCEL_REQUESTED.get()) {
-                    try (Statement st = pg.createStatement()) { st.executeUpdate("UPDATE " + dst + "import_guard SET finished=true"); }
+                    try (Statement st = pg.createStatement()) {
+                        st.executeUpdate("UPDATE " + dst + "import_guard SET finished=true");
+                    }
                     completed = true;
                 }
             }
         }
         catch (Throwable t) {
-            lastError = t.getClass().getSimpleName() + ": " + net.coreprotect.utility.ErrorReporter.normalizeMessage(t.getMessage());
+            lastError = describe(t);
             if (logger != null) {
                 logger.accept("Migration failed: " + lastError);
             }
         }
-        finally {
-            finishedAtMillis = System.currentTimeMillis();
-            RUNNING.set(false);
+    }
+
+    // Only opt-in migrations add metadata; ordinary rowid checkpoints retain their legacy semantics.
+    static long bindBlockRetention(Properties cp, long retainSeconds, long now) {
+        String stored = cp.getProperty(CP_RETAIN);
+        if (retainSeconds == 0L && "0".equals(stored)) return 0L;
+        if (stored == null && !cp.containsKey(CP_CUTOFF)) {
+            if (retainSeconds == 0L) return 0L;
+            if (cp.stringPropertyNames().stream().noneMatch(key -> key.startsWith("last_rowid."))) {
+                long cutoff = now - retainSeconds;
+                cp.setProperty(CP_RETAIN, Long.toString(retainSeconds));
+                cp.setProperty(CP_CUTOFF, Long.toString(cutoff));
+                return cutoff;
+            }
         }
+        else if (retainSeconds > 0L && Long.toString(retainSeconds).equals(stored)) {
+            try {
+                return Long.parseLong(cp.getProperty(CP_CUTOFF));
+            }
+            catch (NumberFormatException ignored) {
+                // Never derive a new cutoff once rows may have been skipped.
+            }
+        }
+        throw new IllegalStateException("Migration checkpoint is incompatible with non-player-retain; resume with the original retention or run /hp migrate reset.");
     }
 
     /**
      * Package-accessible entry point usable by unit/integration tests directly with JDBC connections.
      */
-    static void execute(
+    public static void execute(
             Connection mysql,
             Connection pg,
             String targetPrefixRaw,
@@ -226,6 +358,11 @@ public final class MysqlToPostgresMigrator {
         String src = TablePrefix.of(options.sourcePrefix()).raw();
         String dst = TablePrefix.of(targetPrefixRaw).raw();
         Properties checkpoint = loadCheckpoint(options.checkpointFile());
+        long blockCutoff = bindBlockRetention(checkpoint, options.nonPlayerRetainSeconds(), System.currentTimeMillis() / 1000L);
+        Set<Integer> blockActors = options.nonPlayerRetainSeconds() > 0L ? new HashSet<>() : null;
+        if (blockActors != null && logger != null) {
+            logger.accept("non-player-retain：仅跳过 block 表中时间戳早于 " + blockCutoff + " 的 # 来源记录。");
+        }
         DeduplicationStore dedup = new DeduplicationStore();
         boolean prevAutoCommit = pg.getAutoCommit();
         pg.setAutoCommit(true);
@@ -241,7 +378,7 @@ public final class MysqlToPostgresMigrator {
             migrateSimpleIdTable(mysql, pg, src, dst, "entity_map", "id", "entity", checkpoint, options.checkpointFile());
             migrateSimpleIdTable(mysql, pg, src, dst, "material_map", "id", "material", checkpoint, options.checkpointFile());
             migrateBlockdataMap(mysql, pg, src, dst, checkpoint, options.checkpointFile());
-            Set<Integer> skipUserIds = migrateUsers(mysql, pg, src, dst, options.filterMode(), checkpoint, options.checkpointFile());
+            Set<Integer> skipUserIds = migrateUsers(mysql, pg, src, dst, options.filterMode(), blockActors, checkpoint, options.checkpointFile());
             migrateUsernameLog(mysql, pg, src, dst, checkpoint, options.checkpointFile());
             migrateEntityBlobTable(mysql, pg, src, dst, options.batchSize(), checkpoint, options.checkpointFile());
             migrateEntitySpawnTable(mysql, pg, src, dst, options.batchSize(), checkpoint, options.checkpointFile());
@@ -252,7 +389,7 @@ public final class MysqlToPostgresMigrator {
             }
 
             // 2. High-volume append-only event tables
-            lastReportAt = migrateBlockTable(mysql, pg, src, dst, isTimescale, dedup, skipUserIds, options, checkpoint, logger, lastReportAt);
+            lastReportAt = migrateBlockTable(mysql, pg, src, dst, isTimescale, dedup, skipUserIds, blockActors, blockCutoff, options, checkpoint, logger, lastReportAt);
             lastReportAt = migrateContainerTable(mysql, pg, src, dst, isTimescale, dedup, skipUserIds, options, checkpoint, logger, lastReportAt);
             lastReportAt = migrateEntityContainerTable(mysql, pg, src, dst, isTimescale, dedup, skipUserIds, options, checkpoint, logger, lastReportAt);
             lastReportAt = migrateItemTable(mysql, pg, src, dst, isTimescale, dedup, skipUserIds, options, checkpoint, logger, lastReportAt);
@@ -279,7 +416,8 @@ public final class MysqlToPostgresMigrator {
             else if (logger != null) {
                 ProgressSnapshot snap = snapshot();
                 logger.accept(String.format(Locale.ROOT,
-                        "Migration paused with checkpoint saved (current table: %s, migrated: %,d rows). Run /hp migrate start later to resume.",
+                        "Migration paused with checkpoint saved (current table: %s, migrated: %,d rows). Run /hp migrate start later to resume."
+                                + (blockActors == null ? "" : " Keep the same non-player-retain value when resuming."),
                         snap.currentTable(), snap.migratedRows()));
             }
         }
@@ -370,7 +508,7 @@ public final class MysqlToPostgresMigrator {
 
     private static Set<Integer> migrateUsers(
             Connection mysql, Connection pg, String src, String dst,
-            FilterMode filterMode, Properties cp, File cpFile) throws Exception {
+            FilterMode filterMode, Set<Integer> blockActors, Properties cp, File cpFile) throws Exception {
         Set<Integer> skipIds = new HashSet<>();
         if (CANCEL_REQUESTED.get() || !mysqlTableExists(mysql, src + "user")) {
             return skipIds;
@@ -385,7 +523,11 @@ public final class MysqlToPostgresMigrator {
             while (rs.next()) {
                 if (CANCEL_REQUESTED.get()) return skipIds;
                 int rowId = rs.getInt(1);
-                String name = BinaryCodecSupport.sanitizePostgresText(rs.getString(3));
+                String rawName = rs.getString(3);
+                if (blockActors != null && rawName != null && rawName.startsWith("#")) {
+                    blockActors.add(rowId);
+                }
+                String name = BinaryCodecSupport.sanitizePostgresText(rawName);
                 if (name == null) name = "";
                 if (filterMode == FilterMode.CLEAN && CLEAN_SKIP_ACTORS.contains(name.toLowerCase(Locale.ROOT))) {
                     skipIds.add(rowId);
@@ -605,7 +747,7 @@ public final class MysqlToPostgresMigrator {
 
     private static long migrateBlockTable(
             Connection mysql, Connection pg, String src, String dst, boolean isTimescale,
-            DeduplicationStore dedup, Set<Integer> skipUsers, Options options,
+            DeduplicationStore dedup, Set<Integer> skipUsers, Set<Integer> blockActors, long blockCutoff, Options options,
             Properties cp, Consumer<String> logger, long lastReportAt) throws Exception {
         if (CANCEL_REQUESTED.get() || !mysqlTableExists(mysql, src + "block")) {
             return lastReportAt;
@@ -654,11 +796,12 @@ public final class MysqlToPostgresMigrator {
                         long rowId = rs.getLong(1);
                         lastId = rowId;
                         int user = rs.getInt(3);
-                        if (!skipUsers.isEmpty() && skipUsers.contains(user)) {
+                        boolean knownActor = blockActors != null && !rs.wasNull() && blockActors.contains(user);
+                        long time = rs.getLong(2);
+                        if (skipUsers.contains(user) || (knownActor && !rs.wasNull() && time < blockCutoff)) {
                             SKIPPED_ROWS.incrementAndGet();
                             continue;
                         }
-                        long time = rs.getLong(2);
                         if (time < minT) minT = time;
                         if (time > maxT) maxT = time;
                         byte[] meta = rs.getBytes(10);

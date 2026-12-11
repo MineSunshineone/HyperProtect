@@ -2,6 +2,7 @@ package net.coreprotect.command;
 
 import java.io.File;
 import java.text.NumberFormat;
+import java.time.Duration;
 import java.util.Locale;
 
 import org.bukkit.command.CommandSender;
@@ -11,6 +12,7 @@ import net.coreprotect.command.parser.TimeParser;
 import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.database.TablePrefix;
+import top.minesunshineone.hyperprotect.cleanup.CleanupSettings;
 import top.minesunshineone.hyperprotect.database.postgres.MysqlToPostgresMigrator;
 import top.minesunshineone.hyperprotect.database.postgres.MysqlToPostgresMigrator.FilterMode;
 import top.minesunshineone.hyperprotect.database.postgres.MysqlToPostgresMigrator.Options;
@@ -21,14 +23,17 @@ import net.coreprotect.utility.Color;
 import net.coreprotect.utility.OperationTiming;
 
 /**
- * {@code /hp migrate <start|status|stop|reset> [prefix:co_] [t:90d] [filter:clean|none]}
+ * {@code /hp migrate <start|status|stop|reset> [prefix:co_] [t:90d] [filter:clean|none] [non-player-retain:30d]}
  *
  * <p>Streams legacy CoreProtect MySQL records into the active HyperProtect PostgreSQL / TimescaleDB
  * database with SHA-256 metadata deduplication, optional noise filtering, and checkpoint resume.
+ * {@code non-player-retain} additionally limits non-player ({@code #}) block records to a recent window;
+ * existing parameters keep their original meaning.
  */
 public final class MigrateCommand {
 
     private static final String CHECKPOINT_FILENAME = "migrate-checkpoint.properties";
+    static final String NON_PLAYER_RETAIN_KEY = "non-player-retain:";
 
     private MigrateCommand() {
     }
@@ -108,31 +113,116 @@ public final class MigrateCommand {
             return;
         }
 
+        StartArgs parsed = parseStartArgs(args);
+        if (parsed.error() != null) {
+            Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- " + parsed.error());
+            if (parsed.showUsage()) {
+                sendUsage(sender, root);
+            }
+            return;
+        }
+
+        Options options = new Options(parsed.sourcePrefix(), parsed.minEpochSeconds(), parsed.filterMode(), 5_000,
+                checkpointFile(), parsed.nonPlayerRetainSeconds());
+        OperationTiming.AsyncTimer timing = OperationTiming.handoff(sender, "/hp migrate");
+        MysqlToPostgresMigrator.StartResult result = MysqlToPostgresMigrator.StartResult.FAILED;
+        try {
+            result = MysqlToPostgresMigrator.tryStartRelativeWindowAsync(options, Chat::console, timing::finish);
+        }
+        finally {
+            if (result != MysqlToPostgresMigrator.StartResult.STARTED) {
+                timing.finish();
+            }
+        }
+        switch (result) {
+            case STARTED:
+                break;
+            case ALREADY_RUNNING:
+                Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.YELLOW + "- "
+                        + Phrase.build(Phrase.MIGRATE_ALREADY_RUNNING));
+                return;
+            case MAINTENANCE_BUSY:
+                Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.YELLOW
+                        + "- Another maintenance task (such as cleanup) is running. Wait for it to finish before running " + root + " migrate start.");
+                return;
+            default:
+                Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- Migration failed to start: "
+                        + MysqlToPostgresMigrator.snapshot().lastError());
+                return;
+        }
+        String rangeText = parsed.minEpochSeconds() > 0L
+                ? Phrase.build(Phrase.MIGRATE_RANGE_SINCE, Long.toString(Math.max(0, System.currentTimeMillis() / 1000L - parsed.minEpochSeconds())))
+                : Phrase.build(Phrase.MIGRATE_RANGE_ALL);
+        String filterText = parsed.filterMode() == FilterMode.CLEAN
+                ? Phrase.build(Phrase.MIGRATE_FILTER_CLEAN)
+                : Phrase.build(Phrase.MIGRATE_FILTER_NONE);
+        Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.GREEN + "- "
+                + Phrase.build(Phrase.MIGRATE_STARTED));
+        Chat.sendMessage(sender, Color.GREY + Phrase.build(Phrase.MIGRATE_STARTED_SOURCE,
+                Color.WHITE + mysqlHost + "/" + mysqlDb + Color.GREY,
+                Color.WHITE + parsed.sourcePrefix() + Color.GREY,
+                Color.WHITE + rangeText));
+        Chat.sendMessage(sender, Color.GREY + Phrase.build(Phrase.MIGRATE_STARTED_FILTER,
+                Color.WHITE + filterText + Color.GREY,
+                Color.AQUA + root + " migrate status"));
+        if (parsed.nonPlayerRetainSeconds() > 0L) {
+            Chat.sendMessage(sender, Color.GREY + "  Non-player block retention: " + Color.WHITE + parsed.nonPlayerRetainText()
+                    + Color.GREY + " (# actors only; cutoff is pinned in the checkpoint across resumes)");
+        }
+    }
+
+    /** Parsed {@code migrate start} arguments; {@code error != null} means the command must not start. */
+    record StartArgs(
+            String sourcePrefix,
+            long minEpochSeconds,
+            FilterMode filterMode,
+            long nonPlayerRetainSeconds,
+            String nonPlayerRetainText,
+            String error,
+            boolean showUsage) {
+
+        static StartArgs failure(String error, boolean showUsage) {
+            return new StartArgs(null, 0L, null, 0L, null, error, showUsage);
+        }
+    }
+
+    static StartArgs parseStartArgs(String[] args) {
         String sourcePrefix = "co_";
         long minEpochSeconds = 0L;
         FilterMode filterMode = FilterMode.CLEAN;
+        long nonPlayerRetainSeconds = 0L;
+        String nonPlayerRetainText = null;
 
-        for (int i = 2; i < args.length; i++) {
+        for (int i = 2; args != null && i < args.length; i++) {
             String raw = args[i];
             if (raw == null || raw.isBlank()) continue;
             String lower = raw.toLowerCase(Locale.ROOT);
-            if (lower.startsWith("prefix:") || lower.startsWith("p:")) {
+            if (lower.startsWith(NON_PLAYER_RETAIN_KEY)) {
+                String val = raw.substring(NON_PLAYER_RETAIN_KEY.length()).trim();
+                Duration retain;
+                try {
+                    retain = CleanupSettings.parseRetention(val);
+                }
+                catch (IllegalArgumentException e) {
+                    return StartArgs.failure("无法识别的 non-player-retain：" + val
+                            + (e.getMessage() == null ? "" : "（" + e.getMessage() + "）") + "（示例：non-player-retain:30d）", false);
+                }
+                nonPlayerRetainSeconds = retain.getSeconds();
+                nonPlayerRetainText = val;
+            }
+            else if (lower.startsWith("prefix:") || lower.startsWith("p:")) {
                 String val = raw.substring(raw.indexOf(':') + 1).trim();
                 try {
                     sourcePrefix = TablePrefix.of(val).raw();
                 }
                 catch (IllegalArgumentException e) {
-                    Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- "
-                            + Phrase.build(Phrase.MIGRATE_INVALID_PREFIX, val));
-                    return;
+                    return StartArgs.failure(Phrase.build(Phrase.MIGRATE_INVALID_PREFIX, val), false);
                 }
             }
             else if (lower.startsWith("t:") || lower.startsWith("time:")) {
                 long[] range = TimeParser.parseTime(new String[] { "migrate", raw });
                 if (range == null || range.length == 0 || range[0] <= 0L) {
-                    Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- "
-                            + Phrase.build(Phrase.MIGRATE_INVALID_TIME, raw));
-                    return;
+                    return StartArgs.failure(Phrase.build(Phrase.MIGRATE_INVALID_TIME, raw), false);
                 }
                 minEpochSeconds = range[0];
             }
@@ -145,48 +235,14 @@ public final class MigrateCommand {
                     filterMode = FilterMode.CLEAN;
                 }
                 else {
-                    Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- "
-                            + Phrase.build(Phrase.MIGRATE_INVALID_FILTER));
-                    return;
+                    return StartArgs.failure(Phrase.build(Phrase.MIGRATE_INVALID_FILTER), false);
                 }
             }
             else {
-                Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- "
-                        + Phrase.build(Phrase.MIGRATE_UNKNOWN_PARAM, raw));
-                sendUsage(sender, root);
-                return;
+                return StartArgs.failure(Phrase.build(Phrase.MIGRATE_UNKNOWN_PARAM, raw), true);
             }
         }
-
-        Options options = new Options(sourcePrefix, minEpochSeconds, filterMode, 5_000, checkpointFile());
-        OperationTiming.AsyncTimer timing = OperationTiming.handoff(sender, "/hp migrate");
-        boolean started = false;
-        try {
-            started = MysqlToPostgresMigrator.startRelativeWindowAsync(options, Chat::console, timing::finish);
-        }
-        finally {
-            if (!started) timing.finish();
-        }
-        if (!started) {
-            Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.YELLOW + "- "
-                    + Phrase.build(Phrase.MIGRATE_ALREADY_RUNNING));
-            return;
-        }
-        String rangeText = minEpochSeconds > 0L
-                ? Phrase.build(Phrase.MIGRATE_RANGE_SINCE, Long.toString(Math.max(0, System.currentTimeMillis() / 1000L - minEpochSeconds)))
-                : Phrase.build(Phrase.MIGRATE_RANGE_ALL);
-        String filterText = filterMode == FilterMode.CLEAN
-                ? Phrase.build(Phrase.MIGRATE_FILTER_CLEAN)
-                : Phrase.build(Phrase.MIGRATE_FILTER_NONE);
-        Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.GREEN + "- "
-                + Phrase.build(Phrase.MIGRATE_STARTED));
-        Chat.sendMessage(sender, Color.GREY + Phrase.build(Phrase.MIGRATE_STARTED_SOURCE,
-                Color.WHITE + mysqlHost + "/" + mysqlDb + Color.GREY,
-                Color.WHITE + sourcePrefix + Color.GREY,
-                Color.WHITE + rangeText));
-        Chat.sendMessage(sender, Color.GREY + Phrase.build(Phrase.MIGRATE_STARTED_FILTER,
-                Color.WHITE + filterText + Color.GREY,
-                Color.AQUA + root + " migrate status"));
+        return new StartArgs(sourcePrefix, minEpochSeconds, filterMode, nonPlayerRetainSeconds, nonPlayerRetainText, null, false);
     }
 
     private static void sendStatus(CommandSender sender) {
@@ -226,8 +282,9 @@ public final class MigrateCommand {
         Chat.sendMessage(sender, Color.WHITE + "----- " + Color.DARK_AQUA
                 + Phrase.build(Phrase.MIGRATE_USAGE_HEADER)
                 + Color.WHITE + " -----");
-        Chat.sendMessage(sender, Color.AQUA + root + " migrate start " + Color.GREY + "[prefix:co_] [t:90d] [filter:clean|none]");
+        Chat.sendMessage(sender, Color.AQUA + root + " migrate start " + Color.GREY + "[prefix:co_] [t:90d] [filter:clean|none] [non-player-retain:30d]");
         Chat.sendMessage(sender, Color.GREY + "  " + Phrase.build(Phrase.MIGRATE_USAGE_START_DESC));
+        Chat.sendMessage(sender, Color.GREY + "  non-player-retain: skip # block records older than the retention window (other tables unaffected)");
         Chat.sendMessage(sender, Color.AQUA + root + " migrate status " + Color.GREY + "- " + Phrase.build(Phrase.MIGRATE_USAGE_STATUS_DESC));
         Chat.sendMessage(sender, Color.AQUA + root + " migrate stop   " + Color.GREY + "- " + Phrase.build(Phrase.MIGRATE_USAGE_STOP_DESC));
         Chat.sendMessage(sender, Color.AQUA + root + " migrate reset  " + Color.GREY + "- " + Phrase.build(Phrase.MIGRATE_USAGE_RESET_DESC));

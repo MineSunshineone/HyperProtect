@@ -30,6 +30,9 @@ The following permissions can be used to restrict functionality within the plugi
 * **coreprotect.purge** *(default: op)*  
   Allows access to the CoreProtect purge command.  
   &nbsp;
+* **coreprotect.cleanup** *(default: op)*  
+  Allows access to `/hp cleanup` scheduled cleanup management commands (also granted to holders of `coreprotect.purge`).  
+  &nbsp;
 * **coreprotect.reload** *(default: op)*  
   Allows access to the CoreProtect reload command.  
   &nbsp;

@@ -241,7 +241,10 @@ public class StatusCommand {
         lines.add(Color.DARK_GREY + "§m━━━━━━§r " + Color.DARK_AQUA + "§l" + name + "§r" + versionTag + " " + Color.DARK_GREY + "§m━━━━━━§r");
 
         // 1. Database backend & health
-        lines.add(Color.AQUA + formatStatusLabel(Phrase.STATUS_LABEL_DB) + Color.WHITE + formatDatabaseDisplay(s));
+        String cleanupSuffix = s.autoPurgeRows() > 0L
+                ? Color.GREY + "  Cleanup " + nf.format(s.autoPurgeRows())
+                : "";
+        lines.add(Color.AQUA + formatStatusLabel(Phrase.STATUS_LABEL_DB) + Color.WHITE + formatDatabaseDisplay(s) + cleanupSuffix);
         PostgresSchema.InitializationResult pgInit = s.postgresInit();
         if (s.databaseType() == DatabaseType.POSTGRESQL && pgInit != null && pgInit.fellBackFromTimescale()) {
             if (pgInit.fallbackReason() == PostgresSchema.FallbackReason.EXISTING_NATIVE_PARTITIONS) {

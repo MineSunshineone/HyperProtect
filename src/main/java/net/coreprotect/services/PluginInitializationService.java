@@ -22,6 +22,7 @@ import net.coreprotect.command.TabHandler;
 import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigFile;
 import net.coreprotect.config.ConfigHandler;
+import top.minesunshineone.hyperprotect.cleanup.CleanupService;
 import net.coreprotect.consumer.Consumer;
 import net.coreprotect.database.DatabaseType;
 import top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineBridge;
@@ -321,6 +322,7 @@ public class PluginInitializationService {
 
         EntitySpawnTracking.initializeLoadedEntities();
         Consumer.startConsumer();
+        CleanupService.start();
     }
 
     /**

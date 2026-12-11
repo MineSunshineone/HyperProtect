@@ -41,6 +41,8 @@ public final class PostgresPurgeExecutor {
     public static final int DEFAULT_DELETE_BATCH_SIZE = 10_000;
     public static final List<String> MUTABLE_HEAP_TABLES = List.of("rollback_state", "entity_spawn", "entity", "skull");
     public static final List<String> DEDUP_GC_TABLES = List.of("item_meta_map", "skull_profile_map");
+    /** Event tables nothing else points at: no {@code rollback_state} rows and no {@code entity_spawn} references. */
+    public static final List<String> SIDECAR_FREE_TABLES = List.of("chat", "command", "session");
 
     private static final Pattern RANGE_BOUND_PATTERN = Pattern.compile(
             "FOR\\s+VALUES\\s+FROM\\s+\\(\\s*'?(-?\\d+)'?\\s*\\)\\s+TO\\s+\\(\\s*'?(-?\\d+)'?\\s*\\)",
@@ -200,6 +202,39 @@ public final class PostgresPurgeExecutor {
         long rollbackStateDeleted = PostgresRollbackState.deleteAllBefore(connection, p, cutoff);
 
         return new PurgeSummary(droppedSlices, deletedRows, rollbackStateDeleted, protectedSlices);
+    }
+
+    /**
+     * Drops whole TimescaleDB chunks or native partitions of {@code chat}, {@code command} or {@code session} that end
+     * at or before {@code cutoff}; returns how many were dropped. Other tables are refused because a whole-slice drop
+     * would orphan their {@code rollback_state} rows or break live-entity references. Native partitions detach
+     * CONCURRENTLY only in auto-commit mode.
+     */
+    public static long dropExpiredSlices(
+            Connection connection,
+            DatabaseType databaseType,
+            String prefix,
+            String table,
+            long cutoff,
+            CancellationCheck cancellationCheck) throws SQLException, InterruptedException {
+        Objects.requireNonNull(connection, "connection");
+        if (databaseType == null || !databaseType.isPostgreSQL()) {
+            throw new IllegalArgumentException("PostgresPurgeExecutor requires PostgreSQL or TimescaleDB");
+        }
+        if (!SIDECAR_FREE_TABLES.contains(table)) {
+            throw new IllegalArgumentException("Whole-slice drops are limited to " + SIDECAR_FREE_TABLES + ": " + table);
+        }
+        String fullTable = PostgresSchema.validatePrefix(prefix) + table;
+        if (databaseType.isTimescaleDB()) {
+            return dropTimescaleChunks(connection, fullTable, cutoff);
+        }
+        long dropped = 0L;
+        for (PartitionRange part : findExpiredNativePartitions(connection, fullTable, cutoff)) {
+            checkCancelled(cancellationCheck);
+            detachAndDropPartition(connection, fullTable, part.partitionName());
+            dropped++;
+        }
+        return dropped;
     }
 
     /**
@@ -738,7 +773,7 @@ public final class PostgresPurgeExecutor {
 
     static long dropTimescaleChunks(Connection connection, String fullTable, long cutoffEpochSeconds) throws SQLException {
         long dropped = 0L;
-        try (PreparedStatement ps = connection.prepareStatement("SELECT drop_chunks(?, older_than => ?)")) {
+        try (PreparedStatement ps = connection.prepareStatement("SELECT drop_chunks(?::regclass, older_than => ?::bigint)")) {
             ps.setString(1, fullTable);
             ps.setLong(2, cutoffEpochSeconds);
             try (ResultSet rs = ps.executeQuery()) {
@@ -750,7 +785,8 @@ public final class PostgresPurgeExecutor {
         return dropped;
     }
 
-    static List<PartitionRange> findExpiredNativePartitions(Connection connection, String fullTable, long cutoffEpochSeconds) throws SQLException {
+    /** Lists range partitions of {@code fullTable} whose upper bound is at or before the cutoff. */
+    public static List<PartitionRange> findExpiredNativePartitions(Connection connection, String fullTable, long cutoffEpochSeconds) throws SQLException {
         List<PartitionRange> expired = new ArrayList<>();
         String sql = "SELECT child.relname, pg_get_expr(child.relpartbound, child.oid) AS bound_expr "
                 + "FROM pg_inherits inh "

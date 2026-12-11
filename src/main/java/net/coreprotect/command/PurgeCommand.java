@@ -35,6 +35,7 @@ import net.coreprotect.language.Phrase;
 import net.coreprotect.language.Selector;
 import net.coreprotect.model.action.LookupActions;
 import net.coreprotect.patch.Patch;
+import top.minesunshineone.hyperprotect.cleanup.MaintenanceGate;
 import net.coreprotect.services.CoreProtectRuntime;
 import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.ChatMessage;
@@ -583,6 +584,18 @@ public class PurgeCommand {
     }
 
     static void runPurge(CommandSender player, PurgeFilter filter, boolean optimize, Runnable announce) {
+        if (!MaintenanceGate.tryAcquire("purge")) {
+            Chat.sendGlobalMessage(player, Phrase.build(Phrase.DATABASE_BUSY));
+            return;
+        }
+        try {
+            runExclusivePurge(player, filter, optimize, announce);
+        } finally {
+            MaintenanceGate.release("purge");
+        }
+    }
+
+    private static void runExclusivePurge(CommandSender player, PurgeFilter filter, boolean optimize, Runnable announce) {
         boolean purgeClaimed = false;
         boolean consumerPaused = false;
         boolean maintenanceLocked = false;

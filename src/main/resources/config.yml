@@ -75,6 +75,29 @@ rollback-entities: true
 # Skip trivial natural data (e.g. zombies burning in daylight)
 skip-generic-data: true
 
+# === Scheduled Cleanup (disabled by default; run /hp cleanup dryrun first) ===
+scheduled-cleanup:
+  enabled: false
+  # Daily local run time (24h HH:mm) and IANA timezone
+  time: "04:00"
+  timezone: "Asia/Shanghai"
+  # Delay in seconds before catching up a missed daily run on startup (0 disables catchup)
+  catchup-delay-seconds: 60
+  batch-size: 5000
+  batch-pause-ms: 150
+  max-duration-minutes: 90
+  # Skip TimescaleDB compressed chunks when deleting rows; set hot window >= retain + 1d (e.g. 8d for 7d)
+  skip-compressed-chunks: true
+  rules:
+    - name: "non-player-blocks"
+      enabled: true
+      tables: [block]
+      retain: "7d"
+      actor-mode: non-player   # non-player: # actors only; only: listed actors; all: includes players
+      actors: []               # Used by actor-mode: only, e.g. ["#water", "#hopper*"]
+      exclude-actors: []       # Always excluded, e.g. ["#tnt"]
+      worlds: []               # World names; empty means all worlds
+
 # === Core Event Logging ===
 # Log player block placements
 block-place: true

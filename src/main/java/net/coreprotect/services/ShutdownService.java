@@ -8,6 +8,7 @@ import net.coreprotect.CoreProtect;
 import net.coreprotect.command.CommandExecutorPool;
 import net.coreprotect.command.PurgeCommand;
 import net.coreprotect.config.ConfigHandler;
+import top.minesunshineone.hyperprotect.cleanup.CleanupService;
 import net.coreprotect.consumer.Consumer;
 import net.coreprotect.consumer.process.Process;
 import net.coreprotect.language.Phrase;
@@ -58,6 +59,7 @@ public class ShutdownService {
             ConfigHandler.shutdownDrainRunning = true;
             try {
                 Consumer.blockDatabaseReloadForShutdown();
+                CleanupService.shutdown();
                 if (ConfigHandler.worldeditEnabled) {
                     VersionUtils.unloadWorldEdit();
                 }

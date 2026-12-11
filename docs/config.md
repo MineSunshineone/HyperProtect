@@ -56,6 +56,14 @@ Leave these settings on `auto` unless you need a fixed interval. The compression
 
 Set `debug-timing: true` in `config.yml` (default `false`) and run `/hp reload` to append the elapsed time (`ms`) after lookups, pagination, inspector clicks, rollbacks/restores, purges, teleports, reloads, and status checks. Messages follow the configured `language`.
 
+## 定时清理（`scheduled-cleanup`，默认关闭）
+
+与按总保留期无差别清空历史的 `auto-purge` 互补，`scheduled-cleanup` 支持按规则仅清理过期噪声记录（例如每天凌晨 04:00 清理满 7 天的 `#` 开头非真人方块记录，永久保留真人玩家记录）：
+
+- 支持多条规则：按表（`tables`）、保留期（`retain`）、来源模式（`non-player` / `only` / `all`）、排除名单（`exclude-actors`，如 `#tnt`）及限定世界（`worlds`）。
+- 支持批大小、批间隔、单次最大时长限流，默认跳过 TimescaleDB 已压冷块（`skip-compressed-chunks: true`）；按来源/世界清理时，建议把 `timescaledb-hot-window` 设得略大于 `retain`（如 7 天清理配 `8d` 热窗）。
+- 管理命令：`/hp cleanup status | dryrun [规则] | run [规则] | stop`（权限 `coreprotect.cleanup`，兼容 `coreprotect.purge`）。
+
 ## Per-World Configuration
 
 If you'd like to modify the logging settings for a specific world, simply do the following:
