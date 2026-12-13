@@ -15,12 +15,12 @@ import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
 import org.bukkit.block.BlockState;
 import org.bukkit.block.CreatureSpawner;
-import org.bukkit.block.data.BlockData;
-import org.bukkit.block.data.Bisected;
 import org.bukkit.block.data.Bisected.Half;
+import org.bukkit.block.data.Bisected;
+import org.bukkit.block.data.BlockData;
 import org.bukkit.block.data.Waterlogged;
-import org.bukkit.block.data.type.Bed;
 import org.bukkit.block.data.type.Bed.Part;
+import org.bukkit.block.data.type.Bed;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.EntityType;
 import org.bukkit.entity.Player;
@@ -43,7 +43,6 @@ import net.coreprotect.model.entity.EntityInteractionAction;
 import net.coreprotect.model.entity.EntityInteractionOrigin;
 import net.coreprotect.model.entity.EntitySpawnData;
 import net.coreprotect.paper.PaperAdapter;
-import net.coreprotect.thread.CacheHandler;
 import net.coreprotect.thread.Scheduler;
 import net.coreprotect.utility.BlockUtils;
 import net.coreprotect.utility.EntitySpawnTracking;
@@ -52,6 +51,10 @@ import net.coreprotect.utility.ErrorReporter;
 import net.coreprotect.utility.StringUtils;
 import net.coreprotect.utility.WorldUtils;
 import net.coreprotect.worldedit.WorldEditBlockState;
+
+import top.minesunshineone.hyperprotect.ingest.AuditEvent;
+import top.minesunshineone.hyperprotect.ingest.AuditPayload;
+import top.minesunshineone.hyperprotect.ingest.RollbackMarkers;
 
 public class Queue {
 
@@ -147,12 +150,12 @@ public class Queue {
         return ConfigHandler.loggingChest.compute(id, (key, last) -> last == null ? 0 : last + 1);
     }
 
-    private static boolean queueStandardData(Object[] data, String[] user, Object object, boolean first) {
+    private static boolean queueStandardData(AuditEvent data, String[] user, Object object, boolean first) {
         return queueStandardData(data, user, object, first, null);
     }
 
-    private static boolean queueStandardData(Object[] data, String[] user, Object object, boolean first, Object detail) {
-        boolean rollbackPublication = Process.isRollbackPublication((int) data[1], object);
+    private static boolean queueStandardData(AuditEvent data, String[] user, Object object, boolean first, Object detail) {
+        boolean rollbackPublication = Process.isRollbackPublication(data.action(), object);
         if (Consumer.isPersistenceHalted()) {
             if (rollbackPublication) {
                 throw new IllegalStateException("Database persistence halted before rollback state could be queued");
@@ -163,17 +166,16 @@ public class Queue {
         if (user != null && user.length > 0 && user[0] != null) {
             user[0] = StringUtils.normalizeUsername(user[0]);
         }
-        data[0] = consumerId;
         Object payload = detail == null ? object : new QueuePayload(object, detail);
-        ConsumerRecord record = new ConsumerRecord(consumerId, data, user, payload);
+        ConsumerRecord record = ConsumerRecord.capture(consumerId, data, user, payload);
         return Consumer.enqueueRecord(record, first, rollbackPublication);
     }
 
-    private static boolean queueStandardData(Object[] data, String[] user, Object object, boolean first, long reservation) {
+    private static boolean queueStandardData(AuditEvent data, String[] user, Object object, boolean first, long reservation) {
         return queueStandardData(data, user, object, first, null, reservation);
     }
 
-    private static boolean queueStandardData(Object[] data, String[] user, Object object, boolean first, Object detail, long reservation) {
+    private static boolean queueStandardData(AuditEvent data, String[] user, Object object, boolean first, Object detail, long reservation) {
         try {
             return queueStandardData(data, user, object, first, detail);
         }
@@ -187,7 +189,7 @@ public class Queue {
     }
 
     protected static void queueArtInsert(int id, String name) {
-        queueStandardData(new Object[] { null, Process.ART_INSERT, null, 0, null, 0, id, null }, new String[] { null, null }, name, false);
+        queueStandardData(AuditEvent.simple(Process.ART_INSERT, id), new String[] { null, null }, name, false);
     }
 
     public static void queueBlockBreak(String user, BlockState block, Material type, String blockData, int extraData) {
@@ -247,7 +249,7 @@ public class Queue {
         }
 
         Object detail = (extraData < 0 && type == Material.PAINTING && deferredArtName != null && !deferredArtName.isEmpty()) ? deferredArtName : null;
-        queueStandardData(new Object[] { null, Process.BLOCK_BREAK, type, extraData, breakType, 0, blockNumber, blockData }, new String[] { user, null }, block, false, detail);
+        queueStandardData(new AuditEvent(Process.BLOCK_BREAK, type, extraData, breakType, 0, blockNumber, blockData), new String[] { user, null }, block, false, detail);
     }
 
     public static void queueBlockPlace(String user, BlockState blockLocation, Material blockType, BlockState blockReplaced, Material forceType, int forceD, int forceData, String blockData) {
@@ -304,7 +306,7 @@ public class Queue {
             replacedBlockData = blockReplaced.getBlockData().getAsString();
         }
 
-        queueStandardData(new Object[] { null, Process.BLOCK_PLACE, type, data, replaceType, replaceData, forceData, blockData, replacedBlockData }, new String[] { user, null }, blockLocation, false, detail);
+        queueStandardData(new AuditEvent(Process.BLOCK_PLACE, type, data, replaceType, replaceData, forceData, blockData, replacedBlockData), new String[] { user, null }, blockLocation, false, detail);
     }
 
     protected static void queueBlockPlaceDelayed(final String user, final Location placed, final Material type, final String blockData, final BlockState replaced, int ticks) {
@@ -361,7 +363,7 @@ public class Queue {
     }
 
     public static void queueContainerBreak(String user, Location location, Material type, ItemStack[] oldInventory) {
-        queueStandardData(new Object[] { null, Process.CONTAINER_BREAK, type, 0, null, 0, 0, null }, new String[] { user, null }, location, false, oldInventory);
+        queueStandardData(new AuditEvent(Process.CONTAINER_BREAK, type, 0, null, 0, 0, null), new String[] { user, null }, location, false, oldInventory);
     }
 
     public static void queueContainerTransaction(String user, Location location, Material type, Object inventory, int chestId) {
@@ -369,7 +371,7 @@ public class Queue {
     }
 
     public static boolean tryQueueContainerTransaction(String user, Location location, Material type, Object inventory, int chestId) {
-        return queueStandardData(new Object[] { null, Process.CONTAINER_TRANSACTION, type, 0, null, 0, chestId, null }, new String[] { user, null }, location, false, inventory);
+        return queueStandardData(new AuditEvent(Process.CONTAINER_TRANSACTION, type, 0, null, 0, chestId, null), new String[] { user, null }, location, false, inventory);
     }
 
     public static void queueSpecifiedContainerTransaction(String user, Location location, Material type, BlockFace face, ItemStack[] before, ItemStack[] after) {
@@ -381,7 +383,7 @@ public class Queue {
             return false;
         }
         ContainerLogger.PreparedTransaction transaction = ContainerLogger.prepareSpecifiedTransaction(location, type, face, before, after);
-        return queueStandardData(new Object[] { null, Process.CONTAINER_TRANSACTION, type, 0, null, 0, 0, null }, new String[] { user, null }, transaction, false);
+        return queueStandardData(new AuditEvent(Process.CONTAINER_TRANSACTION, type, 0, null, 0, 0, null), new String[] { user, null }, transaction, false);
     }
 
     public static void queueEntityContainerTransaction(String user, java.util.UUID entityUuid, Location currentLocation, ItemStack[] oldContents, ItemStack[] newContents) {
@@ -422,7 +424,7 @@ public class Queue {
         }
         boolean queued = false;
         try {
-            queued = queueStandardData(new Object[] { null, Process.ENTITY_CONTAINER_TRANSACTION, null, 0, null, 0, 0, null }, new String[] { user, null }, transaction, false, Consumer.reserveConsumer());
+            queued = queueStandardData(AuditEvent.simple(Process.ENTITY_CONTAINER_TRANSACTION, 0), new String[] { user, null }, transaction, false, Consumer.reserveConsumer());
         }
         finally {
             if (!queued && transaction.hasIdentityPromotion()) {
@@ -470,7 +472,7 @@ public class Queue {
                 Consumer.completeReservation(reservation, 1);
                 return;
             }
-            queued = queueStandardData(new Object[] { null, Process.ENTITY_INTERACTION, null, 0, null, 0, 0, null }, new String[] { user, null }, interaction, false, reservation);
+            queued = queueStandardData(AuditEvent.simple(Process.ENTITY_INTERACTION, 0), new String[] { user, null }, interaction, false, reservation);
         }
         finally {
             if (!queued && interaction != null && interaction.hasIdentityPromotion()) {
@@ -517,31 +519,31 @@ public class Queue {
             return false;
         }
         ItemLogger.PreparedTransaction transaction = ItemLogger.prepareSpecifiedTransaction(location, item, action);
-        return queueStandardData(new Object[] { null, Process.ITEM_TRANSACTION, null, 0, null, 0, 0, null }, new String[] { user, null }, transaction, false);
+        return queueStandardData(AuditEvent.simple(Process.ITEM_TRANSACTION, 0), new String[] { user, null }, transaction, false);
     }
 
     public static boolean queueItemTransaction(String user, Location location, int time, int offset, int itemId) {
-        return queueStandardData(new Object[] { null, Process.ITEM_TRANSACTION, null, offset, null, time, itemId, null }, new String[] { user, null }, location, false);
+        return queueStandardData(new AuditEvent(Process.ITEM_TRANSACTION, null, offset, null, time, itemId, null), new String[] { user, null }, location, false);
     }
 
     protected static void queueEntityInsert(int id, String name) {
-        queueStandardData(new Object[] { null, Process.ENTITY_INSERT, null, 0, null, 0, id, null }, new String[] { null, null }, name, false);
+        queueStandardData(AuditEvent.simple(Process.ENTITY_INSERT, id), new String[] { null, null }, name, false);
     }
 
     public static void queueEntityKill(String user, Location location, List<Object> data, EntityType type) {
-        queueStandardData(new Object[] { null, Process.ENTITY_KILL, null, 0, null, 0, 0, null }, new String[] { user, null }, new Object[] { getBlockLocation(location), type, null }, false, data);
+        queueStandardData(AuditEvent.simple(Process.ENTITY_KILL, 0), new String[] { user, null }, new AuditPayload.EntityKill(getBlockLocation(location), type), false, data);
     }
 
     protected static void queueEntitySpawn(String user, BlockState block, EntityType type, int data) {
-        enqueueEntitySpawn(user, block, type, data);
+        enqueueEntitySpawn(user, new AuditPayload.Spawn(block, type, 0), data);
     }
 
     protected static void queueEntitySpawn(String user, BlockState block, int storedTypeId, int data) {
-        enqueueEntitySpawn(user, block, storedTypeId, data);
+        enqueueEntitySpawn(user, new AuditPayload.Spawn(block, null, storedTypeId), data);
     }
 
-    private static void enqueueEntitySpawn(String user, BlockState block, Object type, int data) {
-        queueStandardData(new Object[] { null, Process.ENTITY_SPAWN, null, 0, null, 0, data, null }, new String[] { user, null }, new Object[] { block, type }, false);
+    private static void enqueueEntitySpawn(String user, AuditPayload.Spawn spawn, int data) {
+        queueStandardData(AuditEvent.simple(Process.ENTITY_SPAWN, data), new String[] { user, null }, spawn, false);
     }
 
     public static void queueEntitySpawnLog(String user, java.util.UUID uuid, EntityType type, Location location) {
@@ -549,7 +551,7 @@ public class Queue {
     }
 
     public static void queueEntitySpawnLog(String user, EntitySpawnData spawnData) {
-        queueStandardData(new Object[] { null, Process.ENTITY_SPAWN_LOG, null, 0, null, 0, 0, null }, new String[] { user, null }, spawnData, false);
+        queueStandardData(AuditEvent.simple(Process.ENTITY_SPAWN_LOG, 0), new String[] { user, null }, spawnData, false);
     }
 
     public static void queueEntitySpawnLocation(java.util.UUID uuid, Location location, long verificationEpoch) {
@@ -594,19 +596,19 @@ public class Queue {
     }
 
     public static boolean queueEntitySpawnUpdate(EntitySpawnData update) {
-        return queueStandardData(new Object[] { null, Process.ENTITY_SPAWN_UPDATE, null, 0, null, 0, 0, null }, new String[] { null, null }, update, false);
+        return queueStandardData(AuditEvent.simple(Process.ENTITY_SPAWN_UPDATE, 0), new String[] { null, null }, update, false);
     }
 
     public static void queueEntitySpawnUpdateFirst(EntitySpawnData update) {
-        queueStandardData(new Object[] { null, Process.ENTITY_SPAWN_UPDATE, null, 0, null, 0, 0, null }, new String[] { null, null }, update, true);
+        queueStandardData(AuditEvent.simple(Process.ENTITY_SPAWN_UPDATE, 0), new String[] { null, null }, update, true);
     }
 
     protected static void queueMaterialInsert(int id, String name) {
-        queueStandardData(new Object[] { null, Process.MATERIAL_INSERT, null, 0, null, 0, id, null }, new String[] { null, null }, name, false);
+        queueStandardData(AuditEvent.simple(Process.MATERIAL_INSERT, id), new String[] { null, null }, name, false);
     }
 
     protected static void queueBlockDataInsert(int id, String data) {
-        queueStandardData(new Object[] { null, Process.BLOCKDATA_INSERT, null, 0, null, 0, id, null }, new String[] { null, null }, data, false);
+        queueStandardData(AuditEvent.simple(Process.BLOCKDATA_INSERT, id), new String[] { null, null }, data, false);
     }
 
     public static void queueNaturalBlockBreak(String user, BlockState block, Block relative, Material type, String blockData, int data) {
@@ -619,9 +621,9 @@ public class Queue {
             blockStates.add(relative.getState());
         }
 
-        Object[] row = (data < 0 && type == Material.PAINTING && deferredArtName != null && !deferredArtName.isEmpty())
-                ? new Object[] { null, Process.NATURAL_BLOCK_BREAK, type, data, null, 0, 0, blockData, deferredArtName }
-                : new Object[] { null, Process.NATURAL_BLOCK_BREAK, type, data, null, 0, 0, blockData };
+        AuditEvent row = (data < 0 && type == Material.PAINTING && deferredArtName != null && !deferredArtName.isEmpty())
+                ? new AuditEvent(Process.NATURAL_BLOCK_BREAK, type, data, null, 0, 0, blockData, deferredArtName)
+                : new AuditEvent(Process.NATURAL_BLOCK_BREAK, type, data, null, 0, 0, blockData);
         queueStandardData(row, new String[] { user, null }, block, false, blockStates);
     }
 
@@ -658,7 +660,7 @@ public class Queue {
         if (sanitized == null || sanitized.isBlank()) {
             return false;
         }
-        return queueStandardData(new Object[] { null, Process.PLAYER_CHAT, null, 0, null, 0, 0, null }, new String[] { player.getName(), null }, new Object[] { timestamp, location.clone() }, false, sanitized);
+        return queueStandardData(AuditEvent.simple(Process.PLAYER_CHAT, 0), new String[] { player.getName(), null }, new AuditPayload.Message(timestamp, location.clone()), false, sanitized);
     }
 
     public static void queuePlayerCommand(Player player, String message, long timestamp) {
@@ -673,7 +675,7 @@ public class Queue {
         if (sanitized == null || sanitized.isBlank()) {
             return false;
         }
-        return queueStandardData(new Object[] { null, Process.PLAYER_COMMAND, null, 0, null, 0, 0, null }, new String[] { player.getName(), null }, new Object[] { timestamp, location.clone() }, false, sanitized);
+        return queueStandardData(AuditEvent.simple(Process.PLAYER_COMMAND, 0), new String[] { player.getName(), null }, new AuditPayload.Message(timestamp, location.clone()), false, sanitized);
     }
 
     public static void queuePlayerInteraction(String user, BlockState block, Material type) {
@@ -681,20 +683,20 @@ public class Queue {
     }
 
     public static void queuePlayerInteraction(String user, Location location, Material type, String blockData) {
-        queueStandardData(new Object[] { null, Process.PLAYER_INTERACTION, type, 0, null, 0, 0, blockData }, new String[] { user, null }, getBlockLocation(location), false);
+        queueStandardData(new AuditEvent(Process.PLAYER_INTERACTION, type, 0, null, 0, 0, blockData), new String[] { user, null }, getBlockLocation(location), false);
     }
 
     public static void queuePlayerKill(String user, Location location, String player) {
-        queueStandardData(new Object[] { null, Process.PLAYER_KILL, null, 0, null, 0, 0, null }, new String[] { user, null }, new Object[] { getBlockLocation(location), player }, false);
+        queueStandardData(AuditEvent.simple(Process.PLAYER_KILL, 0), new String[] { user, null }, new AuditPayload.PlayerKill(getBlockLocation(location), player), false);
     }
 
     public static void queuePlayerLogin(Player player, int time, int configSessions, int configUsernames) {
         String uuid = player.getUniqueId().toString();
-        queueStandardData(new Object[] { null, Process.PLAYER_LOGIN, null, configSessions, null, configUsernames, time, null }, new String[] { player.getName(), uuid }, player.getLocation().clone(), false, uuid);
+        queueStandardData(new AuditEvent(Process.PLAYER_LOGIN, null, configSessions, null, configUsernames, time, null), new String[] { player.getName(), uuid }, player.getLocation().clone(), false, uuid);
     }
 
     public static void queuePlayerQuit(Player player, int time) {
-        queueStandardData(new Object[] { null, Process.PLAYER_LOGOUT, null, 0, null, 0, time, null }, new String[] { player.getName(), null }, player.getLocation().clone(), false);
+        queueStandardData(AuditEvent.simple(Process.PLAYER_LOGOUT, time), new String[] { player.getName(), null }, player.getLocation().clone(), false);
     }
 
     protected static void queueRollbackUpdate(String user, Location location, List<Object[]> list, int table, int action) {
@@ -707,7 +709,7 @@ public class Queue {
 
     public static void queueEntityContainerRollbackUpdate(String user, EntitySpawnData transition, List<Object[]> rows, int rollbackType, boolean inventoryRollback) {
         EntityContainerRollbackUpdate update = new EntityContainerRollbackUpdate(user, transition, rows, rollbackType, inventoryRollback);
-        queueStandardData(new Object[] { null, Process.ENTITY_CONTAINER_TRANSITION_UPDATE, null, 0, null, 0, 0, null }, new String[] { user, null }, update, false);
+        queueStandardData(AuditEvent.simple(Process.ENTITY_CONTAINER_TRANSITION_UPDATE, 0), new String[] { user, null }, update, false);
     }
 
     public static synchronized void queueEntityRetriesFirst(List<EntityContainerRollbackUpdate> containerUpdates, List<EntitySpawnData> spawnUpdates) {
@@ -737,7 +739,7 @@ public class Queue {
             int updateIndex = 0;
             for (EntityContainerRollbackUpdate update : containerRetries) {
                 int consumerId = firstConsumerId + updateIndex++;
-                Object[] row = new Object[] { consumerId, Process.ENTITY_CONTAINER_TRANSITION_UPDATE, null, 0, null, 0, 0, null };
+                Object[] row = AuditEvent.simple(Process.ENTITY_CONTAINER_TRANSITION_UPDATE, 0).row(consumerId);
                 String[] userRow = new String[] { StringUtils.normalizeUsername(update.getUser()), null };
                 records.add(row);
                 Consumer.consumerUsers.get(currentConsumer).put(consumerId, userRow);
@@ -745,7 +747,7 @@ public class Queue {
             }
             for (EntitySpawnData update : spawnRetries) {
                 int consumerId = firstConsumerId + updateIndex++;
-                Object[] row = new Object[] { consumerId, Process.ENTITY_SPAWN_UPDATE, null, 0, null, 0, 0, null };
+                Object[] row = AuditEvent.simple(Process.ENTITY_SPAWN_UPDATE, 0).row(consumerId);
                 String[] userRow = new String[] { null, null };
                 records.add(row);
                 Consumer.consumerUsers.get(currentConsumer).put(consumerId, userRow);
@@ -797,11 +799,11 @@ public class Queue {
                 int fromIndex = recordIndex * MAX_ROLLBACK_ROWS_PER_RECORD;
                 int toIndex = Math.min(fromIndex + MAX_ROLLBACK_ROWS_PER_RECORD, rows.size());
                 int consumerId = firstConsumerId + recordIndex;
-                Object[] record = new Object[] { consumerId, table, null, inventoryRollback ? 1 : 0, null, 0, action, null };
+                Object[] record = new AuditEvent(table, null, inventoryRollback ? 1 : 0, null, 0, action, null).row(consumerId);
                 String[] userRow = new String[] { normalizedUser, null };
                 records.add(record);
                 Consumer.consumerUsers.get(currentConsumer).put(consumerId, userRow);
-                QueuePayload payload = new QueuePayload(location, new ArrayList<>(rows.subList(fromIndex, toIndex)));
+                QueuePayload payload = new QueuePayload(location, new RollbackMarkers(rows, fromIndex, toIndex));
                 Consumer.consumerObjects.get(currentConsumer).put(consumerId, payload);
             }
             Consumer.consumer.get(currentConsumer).addAll(records);
@@ -833,40 +835,40 @@ public class Queue {
     }
 
     public static void queueSignText(String user, Location location, int action, int color, int colorSecondary, boolean frontGlowing, boolean backGlowing, boolean isWaxed, boolean isFront, String line1, String line2, String line3, String line4, String line5, String line6, String line7, String line8, int offset) {
-        Object[] signData = new Object[] {
+        AuditPayload.Sign signData = new AuditPayload.Sign(
                 colorSecondary,
                 BlockUtils.getSignData(frontGlowing, backGlowing),
                 isWaxed,
-                isFront,
-                sanitizeTextForStorage(line1, 256),
-                sanitizeTextForStorage(line2, 256),
-                sanitizeTextForStorage(line3, 256),
-                sanitizeTextForStorage(line4, 256),
-                sanitizeTextForStorage(line5, 256),
-                sanitizeTextForStorage(line6, 256),
-                sanitizeTextForStorage(line7, 256),
-                sanitizeTextForStorage(line8, 256)
-        };
-        queueStandardData(new Object[] { null, Process.SIGN_TEXT, null, color, null, action, offset, null }, new String[] { user, null }, location, false, signData);
+                isFront, new String[] {
+                    sanitizeTextForStorage(line1, 256),
+                    sanitizeTextForStorage(line2, 256),
+                    sanitizeTextForStorage(line3, 256),
+                    sanitizeTextForStorage(line4, 256),
+                    sanitizeTextForStorage(line5, 256),
+                    sanitizeTextForStorage(line6, 256),
+                    sanitizeTextForStorage(line7, 256),
+                    sanitizeTextForStorage(line8, 256)
+                });
+        queueStandardData(new AuditEvent(Process.SIGN_TEXT, null, color, null, action, offset, null), new String[] { user, null }, location, false, signData);
     }
 
     protected static void queueSignUpdate(int userId, BlockState block, int action, int time) {
-        queueStandardData(new Object[] { null, Process.SIGN_UPDATE, null, action, null, userId, time, null }, new String[] { null, null }, block, false);
+        queueStandardData(new AuditEvent(Process.SIGN_UPDATE, null, action, null, userId, time, null), new String[] { null, null }, block, false);
     }
 
     protected static void queueSkullUpdate(String user, BlockState block, int rowId) {
-        queueStandardData(new Object[] { null, Process.SKULL_UPDATE, null, 0, null, 0, rowId, null }, new String[] { user, null }, block, false);
+        queueStandardData(AuditEvent.simple(Process.SKULL_UPDATE, rowId), new String[] { user, null }, block, false);
     }
 
     protected static void queueStructureGrow(String user, BlockState block, List<BlockState> blockList, int replacedListSize) {
-        queueStandardData(new Object[] { null, Process.STRUCTURE_GROWTH, null, 0, null, 0, replacedListSize, null }, new String[] { user, null }, block, false, blockList);
+        queueStandardData(AuditEvent.simple(Process.STRUCTURE_GROWTH, replacedListSize), new String[] { user, null }, block, false, blockList);
     }
 
     protected static void queueWorldInsert(int id, String world) {
-        queueStandardData(new Object[] { null, Process.WORLD_INSERT, null, 0, null, 0, id, null }, new String[] { null, null }, world, false);
+        queueStandardData(AuditEvent.simple(Process.WORLD_INSERT, id), new String[] { null, null }, world, false);
     }
 
     public static boolean tryQueueIdentifierInsert(int action, int id, String value) {
-        return queueStandardData(new Object[] { null, action, null, 0, null, 0, id, null }, new String[] { null, null }, value, false);
+        return queueStandardData(AuditEvent.simple(action, id), new String[] { null, null }, value, false);
     }
 }

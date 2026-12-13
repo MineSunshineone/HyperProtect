@@ -89,7 +89,6 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
     private static volatile ConsumerBatch<RollbackUpdateEntry> rollbackUpdateBatch = createRollbackUpdateBatch(rollbackUpdateQueue);
 
     public static ConcurrentHashMap<Integer, ArrayList<Object[]>> consumer = new ConcurrentHashMap<>(4, 0.75f, 2);
-    // public static ConcurrentHashMap<Integer, Integer[]> consumer_id = new ConcurrentHashMap<>();
     public static Map<Integer, Integer[]> consumer_id = Collections.synchronizedMap(new HashMap<>());
     public static ConcurrentHashMap<Integer, Map<Integer, String[]>> consumerUsers = new ConcurrentHashMap<>(4, 0.75f, 2);
     public static ConcurrentHashMap<Integer, Map<Integer, Object>> consumerObjects = new ConcurrentHashMap<>(4, 0.75f, 2);
@@ -221,7 +220,7 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
     }
 
     /**
-     * Lock-free MPSC publication entry point used by {@link Queue}.
+     * Bounded MPSC publication entry point used by {@link Queue}.
      */
     static boolean enqueueRecord(ConsumerRecord record, boolean priorityFirst, boolean rollbackPublication) {
         if (isPersistenceHalted()) {
@@ -244,6 +243,7 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
                 completeRollbackPublications(1);
                 haltPersistence(); // Do not admit another rollback against an unmarked world change.
             }
+            ErrorReporter.report(failure, false); // No queue monitor held while logging overload.
             throw failure;
         }
         if (outcome == BoundedDiskSpillQueue.OfferOutcome.DROPPED_MACHINE_OVERLOAD) {
@@ -287,23 +287,35 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
         if (targetList == null || targetUsers == null || targetObjects == null) {
             return 0;
         }
-        ArrayList<Object[]> drainedRows = new ArrayList<>(Math.min(256, MAX_INGEST_DRAIN_PER_CYCLE));
-        int drained = queue.drainTo(record -> {
-            int cid = record.id();
-            Object[] row = record.data();
-            if (row != null && row.length > 0) {
-                row[0] = cid;
-            }
-            targetUsers.put(cid, record.user());
-            targetObjects.put(cid, record.object());
-            drainedRows.add(row);
-        }, MAX_INGEST_DRAIN_PER_CYCLE);
-        if (!drainedRows.isEmpty()) {
-            synchronized (Queue.class) {
-                targetList.addAll(drainedRows);
+        // Do not refill a retained batch or let the other buffer overtake it after an outage.
+        // Explicit rollback publications already in the buffers are always processed independently.
+        int available;
+        synchronized (Queue.class) {
+            if (getConsumerSize(1 - processId) != 0) return 0;
+            available = Math.min(MAX_INGEST_DRAIN_PER_CYCLE, queue.maxInMemoryCapacity()) - targetList.size();
+        }
+        if (available <= 0) return 0;
+        ArrayList<Object[]> drainedRows = new ArrayList<>(Math.min(256, available));
+        try {
+            return queue.drainToBuffer(record -> {
+                int cid = record.id();
+                Object[] row = record.data();
+                if (row != null && row.length > 0) {
+                    row[0] = cid;
+                }
+                targetUsers.put(cid, record.user());
+                targetObjects.put(cid, record.object());
+                drainedRows.add(row);
+            }, available);
+        }
+        finally {
+            // A later interrupted/failed disk read must not orphan earlier successfully moved rows.
+            if (!drainedRows.isEmpty()) {
+                synchronized (Queue.class) {
+                    targetList.addAll(drainedRows);
+                }
             }
         }
-        return drained;
     }
 
     protected static long reserveConsumer() {
@@ -1125,8 +1137,15 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
             if (databaseReloadPaused || isPaused || persistenceHalted || isShutdownDrainStopped()) {
                 return -1L;
             }
-            drainIngestToConsumerBuffer(processId);
-            deferredReadyAtMillis = Process.processConsumerWithDeferredUntil(processId, lastRun);
+            if (getConsumerSize(processId) == 0) drainIngestToConsumerBuffer(processId);
+            try {
+                deferredReadyAtMillis = Process.processConsumerWithDeferredUntil(processId, lastRun);
+            }
+            finally {
+                synchronized (Queue.class) {
+                    ingestQueue.afterAttempt(processId, getConsumerSize(0), getConsumerSize(1));
+                }
+            }
             if (!databaseReloadPaused && !isPaused && !isPersistenceHalted() && !isShutdownDrainStopped()) {
                 flushRollbackUpdatesOnce();
             }
@@ -1444,7 +1463,11 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
                     if (!pauseConsumer(process_id)) {
                         continue;
                     }
-                    drainIngestToConsumerBuffer(process_id);
+                    // Read work only once per cycle. Do not reacquire JDBC for an empty alternate
+                    // buffer while the other side has a failed and uncommitted batch.
+                    if (getConsumerSize(process_id) == 0 && getConsumerSize(1 - process_id) > 0
+                            && stalled[1 - process_id] && rollbackUpdateQueue.size() == 0) continue;
+                    if (getConsumerSize(process_id) == 0) drainIngestToConsumerBuffer(process_id);
                     if (!lastRun && !isStalled && deferredReadyAtMillis <= 0L
                             && shouldCoalesceTrickleBatch(process_id)) {
                         consumerLingering.set(true);

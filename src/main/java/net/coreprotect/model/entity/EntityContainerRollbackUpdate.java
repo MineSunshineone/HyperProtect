@@ -53,6 +53,7 @@ public final class EntityContainerRollbackUpdate {
             if (row != null && row.length > 9 && row[0] instanceof Long && row[9] instanceof Integer) {
                 Object[] rowCopy = new Object[10];
                 rowCopy[0] = row[0];
+                rowCopy[1] = row[1];
                 rowCopy[9] = row[9];
                 copy.add(rowCopy);
             }
