@@ -21,7 +21,6 @@ import net.coreprotect.database.LookupRaw;
 import net.coreprotect.database.QueryGuard;
 import net.coreprotect.database.TablePrefix;
 import net.coreprotect.database.statement.EntitySpawnStatement;
-import net.coreprotect.database.statement.EntityStatement;
 import net.coreprotect.database.statement.UserStatement;
 import net.coreprotect.language.LocalizedNames;
 import net.coreprotect.language.Phrase;
@@ -38,6 +37,8 @@ import net.coreprotect.utility.EntityUtils;
 import net.coreprotect.utility.LookupThrottle;
 import net.coreprotect.utility.MaterialUtils;
 import net.coreprotect.utility.WorldUtils;
+
+import top.minesunshineone.hyperprotect.lookup.EntityHistory;
 
 public class BlockLookup {
 
@@ -107,12 +108,12 @@ public class BlockLookup {
                 index = WorldUtils.getWidIndex("block");
             }
             else {
-                EntityBlockTarget target = entityBlockTarget(statement, entitySpawnRowId, checkTime, type);
-                entityRowIds = target.rowIds;
-                where = buildEntityBlockWhere(target.rowIds, target.minTime, target.maxTime,
-                        target.worldIds, target.gridXs, target.gridZs, type);
+                var target = EntityHistory.resolve(statement, entitySpawnRowId, checkTime, type);
+                entityRowIds = target.rowIds();
+                where = buildEntityBlockWhere(target.rowIds(), target.minTime(), target.maxTime(),
+                        target.worldIds(), target.gridXs(), target.gridZs(), type);
                 if (safePage == 1) {
-                    maxFetchRows = Math.max(1, target.rowIds.length);
+                    maxFetchRows = Math.max(1, target.rowIds().length);
                 }
             }
 
@@ -410,160 +411,6 @@ public class BlockLookup {
         return sql.build();
     }
 
-    private static EntityBlockTarget entityBlockTarget(Statement statement, int entitySpawnRowId, long minimumTime, DatabaseType type) throws SQLException {
-        List<Long> ids = new ArrayList<>();
-        TablePrefix prefix = TablePrefix.current();
-        long blockRowId = 0L;
-        long killRowId = 0L;
-        long spawnTime = 0L;
-        Integer originWorldId = null;
-        Integer originBlockX = null;
-        Integer originBlockZ = null;
-        Integer killWorldId = null;
-        Integer killBlockX = null;
-        Integer killBlockZ = null;
-
-        LookupRaw.SqlBuilder spawnSql = new LookupRaw.SqlBuilder();
-        spawnSql.append("SELECT block_rowid,kill_rowid,time,wid,origin_x,origin_z,current_wid,x,z FROM ").append(prefix.table("entity_spawn"))
-                .append(" WHERE rowid = ?").addInt(entitySpawnRowId);
-        try (PreparedStatement ps = spawnSql.build().prepare(statement.getConnection(), QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS);
-                ResultSet results = ps.executeQuery()) {
-            if (results.next()) {
-                blockRowId = results.getLong("block_rowid");
-                killRowId = results.getLong("kill_rowid");
-                spawnTime = results.getLong("time");
-                int origWid = results.getInt("wid");
-                if (!results.wasNull()) {
-                    originWorldId = Integer.valueOf(origWid);
-                }
-                double ox = results.getDouble("origin_x");
-                if (!results.wasNull()) {
-                    originBlockX = Integer.valueOf((int) Math.floor(ox));
-                }
-                double oz = results.getDouble("origin_z");
-                if (!results.wasNull()) {
-                    originBlockZ = Integer.valueOf((int) Math.floor(oz));
-                }
-                int wid = results.getInt("current_wid");
-                if (!results.wasNull()) {
-                    killWorldId = Integer.valueOf(wid);
-                }
-                double sx = results.getDouble("x");
-                if (!results.wasNull()) {
-                    killBlockX = Integer.valueOf((int) Math.floor(sx));
-                }
-                double sz = results.getDouble("z");
-                if (!results.wasNull()) {
-                    killBlockZ = Integer.valueOf((int) Math.floor(sz));
-                }
-                if (blockRowId > 0L) {
-                    ids.add(Long.valueOf(blockRowId));
-                }
-            }
-        }
-
-        boolean isPg = type != null && type.isPostgreSQL();
-        boolean foundKill = false;
-        boolean killCoordsConfirmed = false;
-        Long killTime = null;
-        if (killRowId > 0L) {
-            killTime = EntityStatement.findTime(statement.getConnection(), killRowId);
-            if (killTime != null) {
-                long tightMin = Math.max(minimumTime, killTime.longValue() - 5L);
-                long tightMax = killTime.longValue() + 5L;
-                if (tightMin <= tightMax && killWorldId != null && killBlockX != null && killBlockZ != null) {
-                    foundKill = appendBlockRowIds(statement,
-                            buildEntityKillBlockLookupSql(prefix, type, killRowId, tightMin, tightMax, blockRowId, killWorldId, killBlockX, killBlockZ), ids);
-                    killCoordsConfirmed = foundKill;
-                }
-                if (!foundKill) {
-                    long windowMin = Math.max(minimumTime, killTime.longValue() - 60L);
-                    long windowMax = killTime.longValue() + 60L;
-                    if (windowMin <= windowMax) {
-                        foundKill = appendBlockRowIds(statement,
-                                buildEntityKillBlockLookupSql(prefix, type, killRowId, windowMin, windowMax, blockRowId, null, null, null), ids);
-                    }
-                }
-            }
-            if (!foundKill) {
-                if (isPg) {
-                    // On PG/TimescaleDB, never run an unindexed full-history scan when killTime is known (missing row was purged)
-                    // or without spatial grid bounds when killTime is null.
-                    if (killTime == null && killWorldId != null && killBlockX != null && killBlockZ != null) {
-                        long candidateTime = Math.max(minimumTime, spawnTime > 0L ? spawnTime - 60L : 0L);
-                        foundKill = appendBlockRowIds(statement,
-                                buildEntityKillBlockLookupSql(prefix, type, killRowId, candidateTime, null, blockRowId, killWorldId, killBlockX, killBlockZ), ids);
-                        killCoordsConfirmed = foundKill;
-                    }
-                }
-                else {
-                    long candidateTime = Math.max(minimumTime, spawnTime);
-                    foundKill = appendBlockRowIds(statement,
-                            buildEntityKillBlockLookupSql(prefix, type, killRowId, candidateTime, null, blockRowId, null, null, null), ids);
-                    if (!foundKill && (blockRowId > 0L || candidateTime > minimumTime)) {
-                        foundKill = appendBlockRowIds(statement,
-                                buildEntityKillBlockLookupSql(prefix, type, killRowId, minimumTime, null, 0L, null, null, null), ids);
-                    }
-                }
-            }
-        }
-
-        if (ids.isEmpty()) {
-            return new EntityBlockTarget(new long[] { 0L }, minimumTime, null, null, null, null);
-        }
-
-        long[] result = new long[ids.size()];
-        for (int i = 0; i < ids.size(); i++) {
-            result[i] = ids.get(i).longValue();
-        }
-
-        boolean hasSpawn = blockRowId > 0L;
-        long effectiveMinTime = minimumTime;
-        Long effectiveMaxTime = null;
-        if (hasSpawn && spawnTime > 0L && (!foundKill || killTime != null)) {
-            long low = foundKill ? Math.min(spawnTime, killTime.longValue()) : spawnTime;
-            long high = foundKill ? Math.max(spawnTime, killTime.longValue()) : spawnTime;
-            effectiveMinTime = Math.max(minimumTime, Math.max(0L, low - 60L));
-            effectiveMaxTime = Long.valueOf(high + 60L);
-        }
-        else if (!hasSpawn && foundKill && killTime != null) {
-            effectiveMinTime = Math.max(minimumTime, Math.max(0L, killTime.longValue() - 60L));
-            effectiveMaxTime = Long.valueOf(killTime.longValue() + 60L);
-        }
-        else if (spawnTime > 0L) {
-            effectiveMinTime = Math.max(minimumTime, Math.max(0L, spawnTime - 60L));
-        }
-
-        int[] worldIds = null;
-        int[] gridXs = null;
-        int[] gridZs = null;
-        boolean spawnCoordsKnown = !hasSpawn || (originWorldId != null && originBlockX != null && originBlockZ != null);
-        boolean killCoordsKnown = !foundKill || (killCoordsConfirmed && killWorldId != null && killBlockX != null && killBlockZ != null);
-        if (spawnCoordsKnown && killCoordsKnown) {
-            if (hasSpawn && foundKill) {
-                worldIds = distinctInts(originWorldId.intValue(), killWorldId.intValue());
-                gridXs = distinctInts(originBlockX.intValue() >> 7, killBlockX.intValue() >> 7);
-                gridZs = distinctInts(originBlockZ.intValue() >> 7, killBlockZ.intValue() >> 7);
-            }
-            else if (hasSpawn) {
-                worldIds = new int[] { originWorldId.intValue() };
-                gridXs = new int[] { originBlockX.intValue() >> 7 };
-                gridZs = new int[] { originBlockZ.intValue() >> 7 };
-            }
-            else if (foundKill) {
-                worldIds = new int[] { killWorldId.intValue() };
-                gridXs = new int[] { killBlockX.intValue() >> 7 };
-                gridZs = new int[] { killBlockZ.intValue() >> 7 };
-            }
-        }
-
-        return new EntityBlockTarget(result, effectiveMinTime, effectiveMaxTime, worldIds, gridXs, gridZs);
-    }
-
-    private static int[] distinctInts(int first, int second) {
-        return first == second ? new int[] { first } : new int[] { first, second };
-    }
-
     private static FetchResult fetchBlockRows(Statement statement, InspectorLookup.PreparedPage pageQuery,
             int safeLimit, boolean includeOrigin) throws SQLException {
         List<BlockRow> rows = new ArrayList<>(safeLimit);
@@ -592,24 +439,6 @@ public class BlockLookup {
             }
         }
         return new FetchResult(rows, hasMore);
-    }
-
-    private static final class EntityBlockTarget {
-        private final long[] rowIds;
-        private final long minTime;
-        private final Long maxTime;
-        private final int[] worldIds;
-        private final int[] gridXs;
-        private final int[] gridZs;
-
-        private EntityBlockTarget(long[] rowIds, long minTime, Long maxTime, int[] worldIds, int[] gridXs, int[] gridZs) {
-            this.rowIds = rowIds;
-            this.minTime = minTime;
-            this.maxTime = maxTime;
-            this.worldIds = worldIds;
-            this.gridXs = gridXs;
-            this.gridZs = gridZs;
-        }
     }
 
     private static final class BlockRow {
@@ -648,18 +477,6 @@ public class BlockLookup {
         private FetchResult(List<BlockRow> rows, boolean hasMore) {
             this.rows = rows;
             this.hasMore = hasMore;
-        }
-    }
-
-    private static boolean appendBlockRowIds(Statement statement, LookupRaw.BoundSql query, List<Long> ids) throws SQLException {
-        try (PreparedStatement ps = query.prepare(statement.getConnection(), QueryGuard.DEFAULT_QUERY_TIMEOUT_SECONDS);
-                ResultSet results = ps.executeQuery()) {
-            boolean found = false;
-            while (results.next()) {
-                found = true;
-                ids.add(Long.valueOf(results.getLong("id")));
-            }
-            return found;
         }
     }
 
