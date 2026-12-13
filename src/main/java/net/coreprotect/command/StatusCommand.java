@@ -20,7 +20,6 @@ import net.coreprotect.config.MemoryConfig;
 import net.coreprotect.consumer.BoundedDiskSpillQueue;
 import net.coreprotect.consumer.Consumer;
 import net.coreprotect.consumer.process.Process;
-import net.coreprotect.database.Database;
 import net.coreprotect.database.DatabaseType;
 import top.minesunshineone.hyperprotect.config.MemoryDiagnostics;
 import top.minesunshineone.hyperprotect.ingest.AuditIngestQueue;
@@ -29,10 +28,12 @@ import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
 import top.minesunshineone.hyperprotect.farm.FarmControlEngine;
 import top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineBridge;
 import top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineProvider;
+import top.minesunshineone.hyperprotect.status.StatusDetails;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.patch.Patch;
 import net.coreprotect.services.BuildMetadata;
 import net.coreprotect.services.CoreProtectRuntime;
+import net.coreprotect.services.UpdateCheckService;
 import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.Color;
 import net.coreprotect.utility.ErrorReporter;
@@ -240,13 +241,15 @@ public class StatusCommand {
     }
 
     static List<String> renderStatusLines(StatusSnapshot s, AuditIngestQueue.Load load) {
-        List<String> lines = new ArrayList<>(11);
+        List<String> lines = new ArrayList<>(13);
         NumberFormat nf = NumberFormat.getIntegerInstance(Locale.US);
         String name = (s.editionName() == null || s.editionName().isEmpty()) ? "HyperProtect" : s.editionName();
         String versionTag = (s.version() == null || s.version().isEmpty()) ? "" : " " + Color.WHITE + "v" + s.version();
         MemoryConfig mem = MemoryConfig.active();
 
         lines.add(Color.DARK_GREY + "§m━━━━━━§r " + Color.DARK_AQUA + "§l" + name + "§r" + versionTag + " " + Color.DARK_GREY + "§m━━━━━━§r");
+
+        lines.add(StatusDetails.versions(UpdateCheckService.releaseStatus(), s.initialDbVersion()));
 
         // 1. Database backend & health
         lines.add(Color.AQUA + formatStatusLabel(Phrase.STATUS_LABEL_DB) + Color.WHITE + formatDatabaseDisplay(s));
@@ -270,38 +273,32 @@ public class StatusCommand {
         else {
             String watermark = load == null ? formatWatermark(s.inMemoryQueueSize(), s.maxInMemoryCapacity(), nf)
                     : formatWatermark(load.mainUsed(), load.capacity(), nf);
-            String spillText;
-            if (s.spilledQueueSize() > 0L || s.droppedMachineCount() > 0L) {
-                StringBuilder sb = new StringBuilder();
-                if (s.spilledQueueSize() > 0L) {
-                    sb.append(Color.RED).append(Phrase.build(Phrase.STATUS_QUEUE_SPILLED, nf.format(s.spilledQueueSize())));
-                }
-                if (s.droppedMachineCount() > 0L) {
-                    if (sb.length() > 0) {
-                        sb.append(Color.DARK_GREY).append(" / ");
-                    }
-                    sb.append(Color.RED).append(Phrase.build(Phrase.STATUS_QUEUE_DROPPED, nf.format(s.droppedMachineCount())));
-                }
-                spillText = sb.toString();
+            StringBuilder queue = new StringBuilder(Color.AQUA).append(formatStatusLabel(Phrase.STATUS_LABEL_QUEUE))
+                    .append(Color.WHITE).append(Phrase.build(Phrase.STATUS_QUEUE_PENDING, nf.format(s.pendingQueueCount())))
+                    .append("  ").append(Color.GREY).append(Phrase.build(Phrase.STATUS_QUEUE_WATERMARK, Color.WHITE + watermark));
+            if (s.spilledQueueSize() > 0L) {
+                queue.append("  ").append(Color.YELLOW).append(Phrase.build(Phrase.STATUS_QUEUE_SPILLED, nf.format(s.spilledQueueSize())));
             }
-            else {
-                spillText = Color.GREEN + Phrase.build(Phrase.STATUS_QUEUE_NO_SPILL);
+            if (s.droppedMachineCount() > 0L) {
+                queue.append("  ").append(Color.RED).append(Phrase.build(Phrase.STATUS_QUEUE_DROPPED, nf.format(s.droppedMachineCount())));
             }
-            lines.add(Color.AQUA + formatStatusLabel(Phrase.STATUS_LABEL_QUEUE)
-                    + Color.WHITE + Phrase.build(Phrase.STATUS_QUEUE_PENDING, nf.format(s.pendingQueueCount())) + "  "
-                    + Color.GREY + Phrase.build(Phrase.STATUS_QUEUE_WATERMARK, Color.WHITE + watermark) + "  " + spillText);
+            lines.add(queue.toString());
             if (load != null) {
-                lines.add(Color.GREY + MemoryDiagnostics.queue(load, nf));
+                if (load.retrying() > 0 || load.reserve() > 0) {
+                    lines.add(Color.YELLOW + MemoryDiagnostics.queue(load, nf));
+                }
                 String note = MemoryDiagnostics.restartNote(load.capacity(), mem);
                 if (!note.isEmpty()) lines.add(Color.YELLOW + note);
             }
         }
 
-        // 3. Pools & JVM heap
+        // 3. Pools and JVM-visible resources
         String heapText = formatHeapBytes(s.usedHeapBytes()) + " / " + formatHeapBytes(s.maxHeapBytes()) + "G";
         lines.add(Color.AQUA + formatStatusLabel(Phrase.STATUS_LABEL_POOLS)
                 + Color.GREY + Phrase.build(Phrase.STATUS_POOL_WRITE) + " " + formatPoolMetrics(s.writePool()) + "  "
-                + Color.GREY + Phrase.build(Phrase.STATUS_POOL_READ) + " " + formatPoolMetrics(s.readPool())
+                + Color.GREY + Phrase.build(Phrase.STATUS_POOL_READ) + " " + formatPoolMetrics(s.readPool()));
+        lines.add(Color.AQUA + formatStatusLabel(Phrase.STATUS_LABEL_SYSTEM)
+                + Color.WHITE + Phrase.build(Phrase.STATUS_CPU, nf.format(s.cpuCores()))
                 + Color.DARK_GREY + "  |  " + Color.GREY + Phrase.build(Phrase.STATUS_LABEL_HEAP) + " " + Color.WHITE + heapText);
 
         // 4. Memory budget profile
@@ -314,9 +311,6 @@ public class StatusCommand {
                 + Color.GREY + Phrase.build(Phrase.STATUS_MEMORY_CACHE) + " " + Color.WHITE + MemoryConfig.formatCompactSize(mem.cacheBytes()));
         lines.add(Color.AQUA + formatStatusLabel(Phrase.STATUS_MEMORY_ROLLBACK) + Color.WHITE
                 + MemoryDiagnostics.rollback(mem, s.maxHeapBytes(), s.usedHeapBytes()));
-        if (s.databaseType() != null && s.databaseType().isPostgreSQL()) {
-            lines.add(Color.GREY + MemoryDiagnostics.dedup(Database.deduplicationStore().metrics(), nf));
-        }
 
         // 5. Integrations: CraftEngine & WorldEdit
         String ceText = formatCraftEngineStatus(s);

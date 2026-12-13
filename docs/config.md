@@ -16,6 +16,10 @@ Existing MySQL databases are checked in the background for the entity lookup ind
 
 `timescaledb-index-maintenance` defaults to `false`. Enable it only during a maintenance window when audit writes can briefly wait, then run `/hp reload`. The task checks only the active database, schema and table prefix. If an upgrade fails, retry in a later maintenance window. Turn the option off and reload when finished. It does not change retention and has no effect on native PostgreSQL or MySQL.
 
+## Status and update checks
+
+`/hp status` and `/co status` show the installed plugin version, latest stable release, earliest plugin version recorded in the database, and the JVM's available logical CPUs and heap. Rendering uses the background check result without waiting on the network. With `check-updates: true`, the updater checks Modrinth and falls back to GitHub Releases. The status page shows the release number even when it matches the installed version. Pending, unavailable, cached and disabled results are labeled separately. Spill, drop, retry and reserve counts appear only when relevant.
+
 ## Ingestion and rollback budgets
 
 - `memory.queue` sets the main record capacity, estimated at 512 bytes per event. It is not a hard heap limit. Uncommitted retries keep their slots and run before newer ordinary events. `memory.disk-spill` bounds temporary spill data; set it to `0` to disable spilling. **Spill files are not a write-ahead log and do not support restart or crash recovery.**
@@ -34,7 +38,7 @@ Existing MySQL databases are checked in the background for the entity lookup ind
 - To enforce a ceiling, use a size such as `1G` or a percentage such as `50%`. Values are clamped to 4 MiB through the maximum heap, not one quarter of it. An explicit value equal to the initial window is still a hard ceiling.
 - All modes reserve 1/32 of the maximum heap (8–256 MiB) for the server. Headroom is checked at admission, roughly every 4 MiB of estimated charges, on renewal and before dispatching world work. A transient low sample does not permanently reduce subsequent allowances. Insufficient headroom or hitting an explicit ceiling aborts before world changes, never by truncating results. This guard covers read and grouping costs, not the whole JVM.
 the limit.
-- `/hp status` includes buffered rows in the main watermark; retries and deferred rows are a subset, and the reserve is separate. The memory line shows targets and, when lower, the rollback allowance for a new operation. PostgreSQL deduplication statistics aggregate requests, hit rate (`—` before the first request) and evictions across six shared caches. Batch-local maps are excluded; explicit clears are not evictions. Counters survive reloads.
+- `/hp status` includes buffered rows in the main watermark; retries and deferred rows are a subset, and the reserve is separate. The memory line shows targets and, when lower, the rollback allowance for a new operation.
 - `/hp reload` applies spill limits, caches and future rollback budgets. If the main queue slot count changes, the plugin shows both the live and requested capacities. **Restart the server** to switch capacities without discarding the backlog. No restart is needed if both byte targets round to the same slot count.
 
 ## Writes during retention

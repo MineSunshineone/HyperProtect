@@ -33,6 +33,7 @@ import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.Color;
 import net.coreprotect.utility.ErrorReporter;
 import net.coreprotect.utility.VersionUtils;
+import top.minesunshineone.hyperprotect.status.ReleaseStatus;
 
 public final class UpdateCheckService {
 
@@ -55,7 +56,7 @@ public final class UpdateCheckService {
     private static final AtomicBoolean enabled = new AtomicBoolean(false);
     private static final AtomicBoolean explicitlyDisabled = new AtomicBoolean(false);
     private static final AtomicLong EPOCH = new AtomicLong(0L);
-    private static final AtomicReference<String> latestVersion = new AtomicReference<>();
+    private static volatile ReleaseStatus releaseStatus = ReleaseStatus.DISABLED;
     private static final AtomicReference<String> latestEdgeVersion = new AtomicReference<>();
     private static final AtomicReference<String> latestDownloadUrl = new AtomicReference<>(MODRINTH_PROJECT_URL);
     private static final AtomicLong nextCheckEligibleAt = new AtomicLong(0L);
@@ -89,7 +90,9 @@ public final class UpdateCheckService {
     }
 
     public static void configure(boolean checkUpdates, String version) {
-        currentVersion = version == null ? "" : version.trim();
+        String normalized = version == null ? "" : version.trim();
+        boolean versionChanged = !Objects.equals(currentVersion, normalized);
+        currentVersion = normalized;
         if (!checkUpdates) {
             explicitlyDisabled.set(true);
             enabled.set(false);
@@ -99,8 +102,8 @@ public final class UpdateCheckService {
         explicitlyDisabled.set(false);
         boolean previous = enabled.get();
         EPOCH.incrementAndGet();
-        if (!previous) {
-            latestVersion.set(null);
+        if (!previous || versionChanged) {
+            releaseStatus = ReleaseStatus.PENDING;
             latestEdgeVersion.set(null);
             latestDownloadUrl.set(MODRINTH_PROJECT_URL);
             nextCheckEligibleAt.set(0L);
@@ -135,7 +138,12 @@ public final class UpdateCheckService {
     }
 
     public static String latestVersion() {
-        return latestVersion.get();
+        return releaseStatus().upgradeVersion();
+    }
+
+    /** Non-blocking status read; the periodic checker owns the network request. */
+    public static ReleaseStatus releaseStatus() {
+        return enabled.get() && !explicitlyDisabled.get() ? releaseStatus : ReleaseStatus.DISABLED;
     }
 
     public static String latestEdgeVersion() {
@@ -302,7 +310,7 @@ public final class UpdateCheckService {
             if (!isSenderConnected(user)) {
                 return;
             }
-            String latest = latestVersion.get();
+            String latest = latestVersion();
             String edge = latestEdgeVersion.get();
             boolean isCe = VersionUtils.isCommunityEdition();
             if (latest == null && (edge == null || isCe)) {
@@ -536,22 +544,21 @@ public final class UpdateCheckService {
             return;
         }
 
-        if (releaseOutcome.kind == OutcomeKind.UPDATE_AVAILABLE) {
+        boolean releaseSucceeded = releaseOutcome.kind != OutcomeKind.TRANSIENT_FAILURE;
+        if (releaseSucceeded) {
+            boolean upgrade = releaseOutcome.kind == OutcomeKind.UPDATE_AVAILABLE;
             String downloadUrl = releaseOutcome.downloadUrl != null ? releaseOutcome.downloadUrl : GITHUB_RELEASES_URL;
-            latestVersion.set(releaseOutcome.version);
             latestDownloadUrl.set(downloadUrl);
-            if (startup) {
+            releaseStatus = ReleaseStatus.checked(releaseOutcome.version, upgrade);
+            if (startup && upgrade) {
                 Chat.console("--------------------");
                 Chat.console(Phrase.build(Phrase.VERSION_NOTICE, releaseOutcome.version));
                 Chat.console(downloadSourceLabel(downloadUrl) + ": " + downloadUrl);
                 Chat.console("--------------------");
             }
         }
-        else if (releaseOutcome.kind == OutcomeKind.UP_TO_DATE) {
-            latestVersion.set(null);
-            if (releaseOutcome.downloadUrl != null) {
-                latestDownloadUrl.set(releaseOutcome.downloadUrl);
-            }
+        else {
+            releaseStatus = releaseStatus.failed();
         }
 
         if (edgeOutcome.kind == OutcomeKind.UPDATE_AVAILABLE) {
@@ -561,7 +568,6 @@ public final class UpdateCheckService {
             latestEdgeVersion.set(null);
         }
 
-        boolean releaseSucceeded = releaseOutcome.kind != OutcomeKind.TRANSIENT_FAILURE;
         boolean edgeSucceeded = edgeConfigured && edgeOutcome.kind != OutcomeKind.TRANSIENT_FAILURE;
         long now = System.currentTimeMillis();
         if (releaseSucceeded || edgeSucceeded) {
@@ -594,9 +600,9 @@ public final class UpdateCheckService {
                     String resolvedDownloadUrl = (body != null && body.trim().startsWith("{"))
                             ? parseSafeGitHubReleaseUrl(body)
                             : defaultDownloadUrl;
-                    return VersionUtils.newVersion(version, remoteVersion)
-                            ? FetchOutcome.update(remoteVersion, resolvedDownloadUrl)
-                            : FetchOutcome.upToDate(resolvedDownloadUrl);
+                    OutcomeKind kind = VersionUtils.newVersion(version, remoteVersion)
+                            ? OutcomeKind.UPDATE_AVAILABLE : OutcomeKind.UP_TO_DATE;
+                    return new FetchOutcome(kind, remoteVersion, resolvedDownloadUrl);
                 }
             }
         }
@@ -733,7 +739,7 @@ public final class UpdateCheckService {
 
     private static void resetState() {
         EPOCH.incrementAndGet();
-        latestVersion.set(null);
+        releaseStatus = ReleaseStatus.DISABLED;
         latestEdgeVersion.set(null);
         latestDownloadUrl.set(MODRINTH_PROJECT_URL);
         nextCheckEligibleAt.set(0L);
@@ -790,16 +796,8 @@ public final class UpdateCheckService {
             this.downloadUrl = downloadUrl;
         }
 
-        private static FetchOutcome update(String version, String downloadUrl) {
-            return new FetchOutcome(OutcomeKind.UPDATE_AVAILABLE, version, downloadUrl);
-        }
-
         private static FetchOutcome upToDate() {
             return new FetchOutcome(OutcomeKind.UP_TO_DATE, null, null);
-        }
-
-        private static FetchOutcome upToDate(String downloadUrl) {
-            return new FetchOutcome(OutcomeKind.UP_TO_DATE, null, downloadUrl);
         }
 
         private static FetchOutcome transientFailure() {

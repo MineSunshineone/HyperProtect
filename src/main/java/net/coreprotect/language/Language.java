@@ -436,6 +436,13 @@ public class Language {
         defaults.put(Phrase.STATUS_QUEUE_SPILLED, "Spill {0}");
         defaults.put(Phrase.STATUS_QUEUE_WATERMARK, "Watermark {0}");
         defaults.put(Phrase.STATUS_SYSTEM, "System: {0}");
+        defaults.put(Phrase.STATUS_CPU, "{0} logical CPUs");
+        defaults.put(Phrase.STATUS_LABEL_SYSTEM, "System");
+        defaults.put(Phrase.STATUS_UPDATE_AVAILABLE, "{0} (update available)");
+        defaults.put(Phrase.STATUS_UPDATE_CACHED, "{0} (cached)");
+        defaults.put(Phrase.STATUS_UPDATE_DISABLED, "checks disabled");
+        defaults.put(Phrase.STATUS_UPDATE_PENDING, "checking…");
+        defaults.put(Phrase.STATUS_UPDATE_UNAVAILABLE, "unavailable");
         defaults.put(Phrase.STATUS_VALUE_OFF, "off");
         defaults.put(Phrase.STATUS_VERSION, "Version: {0}");
         defaults.put(Phrase.TELEPORTED, "Teleported to {0}.");

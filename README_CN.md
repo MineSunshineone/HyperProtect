@@ -136,7 +136,7 @@ Hey Claude, help me migrate my HyperProtect PostgreSQL 17 database to TimescaleD
 | `/hp lookup <参数>`（`/hp l`、`/co l`） | 查询方块、容器、物品、击杀、告示牌、聊天、命令、进退服与交互记录（支持中文参数如 `t:7天`、`a:容器`、`b:橡木楼梯`、`u:#tnt`）。 |
 | `/hp rollback <参数>`（`/hp rb`、`/co rb`） | 回滚记录（支持 `#preview` 预览、`/hp apply`、`/hp cancel`、`/hp undo`）。 |
 | `/hp restore <参数>`（`/hp rs`、`/co rs`） | 还原已被回滚的记录。 |
-| `/hp status`（`/co status`） | 查看数据库后端、写入队列水位、读写连接池、内存预算及 CraftEngine / WorldEdit 联动状态。 |
+| `/hp status`（`/co status`） | 查看当前与最新正式版、数据库初始版本、存储、队列、连接池、CPU、堆内存、预算及插件联动状态。 |
 | `/hp purge t:<时间>`（`/co purge`） | 按截止时间清理历史。PG 和 TimescaleDB 无筛选时可在线执行，带筛选时暂停写入。 |
 | `/hp migrate` | 将旧版 CoreProtect MySQL 数据流式迁移至 PostgreSQL / TimescaleDB：`/hp migrate start [prefix:co_] [t:90d] [filter:clean\|none]`（支持 `status` / `stop` / `reset`）。 |
 
