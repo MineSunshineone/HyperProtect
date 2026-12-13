@@ -5,7 +5,10 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.function.ToIntFunction;
 
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.database.ConsumerWriteBatch;
@@ -273,6 +276,25 @@ public class UserStatement {
         }
 
         return user;
+    }
+
+    public static <T> void prefetchNames(Connection connection, List<T> page, ToIntFunction<T> userId) throws SQLException {
+        if (page.size() < 2) return;
+        var missing = new HashSet<Integer>();
+        for (T row : page) {
+            int id = userId.applyAsInt(row);
+            if (!ConfigHandler.playerIdCacheReversed.containsKey(id)) missing.add(id);
+        }
+        if (missing.isEmpty()) return;
+        DatabaseType type = ConfigHandler.databaseType != null ? ConfigHandler.databaseType : DatabaseType.MYSQL;
+        String sql = "SELECT rowid," + type.getUserColumn() + ",uuid FROM " + TablePrefix.current().table("user") + " WHERE rowid";
+        StatementBatches.selectInInts(connection, sql, missing, type, row -> {
+            String name = row.getString(2);
+            if (name == null || name.isEmpty()) return;
+            ConfigHandler.playerIdCacheReversed.putIfAbsent(row.getInt(1), name);
+            String uuid = row.getString(3);
+            if (uuid != null && !uuid.isEmpty()) ConfigHandler.uuidCacheReversed.putIfAbsent(uuid, name);
+        });
     }
 
     public static String getName(Connection connection, int id) {

@@ -72,13 +72,17 @@ public class SignMessageLookup {
             String index = WorldUtils.getWidIndex("sign");
             String order = InspectorLookup.descendingEventOrder(type);
 
+            String name = ConfigHandler.sessionIdentity(commandSender);
+            TablePrefix prefix = TablePrefix.current();
+            String targetKey = "sign:" + worldId + ":" + x + ":" + y + ":" + z;
+            InspectorLookup.PageCursor seek = InspectorLookup.resume(name, inspectGeneration, targetKey, safePage, safeLimit, type);
             InspectorLookup.PreparedPage pageQuery = null;
             List<SignRow> fetchedRows = null;
             boolean hasMore = false;
 
             LookupRaw.BoundSql where = buildSignWhere(worldId, x, y, z, 0L, type);
-            pageQuery = InspectorLookup.preparePage("sign", index, where, columns, order, true, safePage, safeLimit);
-            if (type.isPostgreSQL()) {
+            pageQuery = InspectorLookup.buildPage("sign", index, where, columns, order, true, false, safePage, safeLimit, -1, prefix, type, seek);
+            if (type.isPostgreSQL() && seek == null) {
                 if (safePage == 1) {
                     InspectorLookup.SlicePage<SignRow> slicePage = InspectorLookup.fetchDisjointPageOne(
                             time, 0L, safeLimit, (minT, maxExcl, remaining) -> {
@@ -113,6 +117,7 @@ public class SignMessageLookup {
             }
 
             int rowsRead = fetchedRows.size();
+            UserStatement.prefetchNames(statement.getConnection(), fetchedRows, row -> row.userId);
             for (SignRow row : fetchedRows) {
                 String parsedMessage = HEX_FORMATTING.matcher(row.message).replaceAll("");
                 String resultUser = UserStatement.getName(statement.getConnection(), row.userId);
@@ -127,9 +132,6 @@ public class SignMessageLookup {
                 result.add(timeAgo + Color.WHITE + " - " + actorAndSeparator(actorDisplay, row.rolledBack) + "\n" + parsedMessage);
                 PluginChannelListener.getInstance().sendMessageData(commandSender, row.time, resultUser, row.message, true, x, y, z, worldId);
             }
-            String name = ConfigHandler.sessionIdentity(commandSender);
-            TablePrefix prefix = TablePrefix.current();
-            String targetKey = "sign:" + worldId + ":" + x + ":" + y + ":" + z;
             InspectorLookup.PageCursor lastRowCursor = (hasMore && rowsRead > 0)
                     ? new InspectorLookup.PageCursor(fetchedRows.get(rowsRead - 1).time, fetchedRows.get(rowsRead - 1).id)
                     : null;
@@ -160,7 +162,7 @@ public class SignMessageLookup {
             InspectSessionStore.InspectSession inspectSession = new InspectSessionStore.InspectSession(
                     8, x, y, z, worldId, x, y, z, safePage, safeLimit, null, history, updatedAt);
             LookupThrottle.publish(name, () -> {
-                if (!ConfigHandler.inspectSessionStore().putIfCurrent(inspectGeneration, name, inspectSession)) {
+                if (!ConfigHandler.inspectSessionStore().putIfCurrent(inspectGeneration, name, InspectorLookup.withTail(inspectSession, targetKey, lastRowCursor))) {
                     return;
                 }
                 ConfigHandler.lookupType.put(name, 8);

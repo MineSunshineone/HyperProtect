@@ -16,6 +16,9 @@ import net.coreprotect.database.Lookup;
 import net.coreprotect.database.LookupRaw;
 import net.coreprotect.database.QueryGuard;
 import net.coreprotect.database.TablePrefix;
+import net.coreprotect.model.lookup.InspectSessionStore.InspectSession;
+
+import top.minesunshineone.hyperprotect.lookup.PageTail;
 
 public final class InspectorLookup {
 
@@ -36,7 +39,30 @@ public final class InspectorLookup {
     public record CountResolution(long count, boolean lowerBound) {
     }
 
-    public record PageCursor(long time, long rowId) {
+    public record PageCursor(long time, long rowId) {}
+
+    static PageCursor resume(String name, long generation, String target, int page, int limit, DatabaseType type) {
+        if (page <= 1 || !type.isPostgreSQL()) return null;
+        var sessions = ConfigHandler.inspectSessionStore();
+        InspectSession session = sessions.get(name);
+        if (session == null || !sessions.isCurrentGeneration(generation)) return null;
+        PageTail tail = session.tail();
+        if (tail == null || tail.page() + 1 != page || tail.limit() != limit
+                || tail.expiresAt() <= System.currentTimeMillis() || !tail.target().equals(target)) return null;
+        return new PageCursor(tail.time(), tail.rowId());
+    }
+
+    static InspectSession withTail(InspectSession session, String target, PageCursor cursor) {
+        if (cursor == null) return session;
+        return session.withTail(new PageTail(target, session.page(), session.rowsPerPage(), cursor.time(), cursor.rowId(),
+                System.currentTimeMillis() + COUNT_CACHE_TTL_MILLIS));
+    }
+
+    private static void appendSeek(LookupRaw.SqlBuilder query, PageCursor cursor, DatabaseType type) {
+        if (cursor == null) return;
+        query.append(" AND (");
+        appendInspectorCursorPredicate(query, cursor, type);
+        query.append(')');
     }
 
     @FunctionalInterface
@@ -287,6 +313,13 @@ public final class InspectorLookup {
     public static PreparedPage buildPage(String baseTable, String index, LookupRaw.BoundSql where,
             String columns, String order, boolean includeRollbackStateJoin, boolean resolveItemMeta,
             int page, int limit, int maxFetchRows, TablePrefix prefix, DatabaseType type) {
+        return buildPage(baseTable, index, where, columns, order, includeRollbackStateJoin, resolveItemMeta,
+                page, limit, maxFetchRows, prefix, type, null);
+    }
+
+    static PreparedPage buildPage(String baseTable, String index, LookupRaw.BoundSql where,
+            String columns, String order, boolean includeRollbackStateJoin, boolean resolveItemMeta,
+            int page, int limit, int maxFetchRows, TablePrefix prefix, DatabaseType type, PageCursor cursor) {
         int safePage = clampPage(page);
         int safeLimit = clampLimit(limit);
         long end = (long) safePage * safeLimit;
@@ -299,11 +332,12 @@ public final class InspectorLookup {
 
         LookupRaw.SqlBuilder innerSql = new LookupRaw.SqlBuilder();
         innerSql.append("SELECT ").append(columns).append(" FROM ").append(table).append(' ').append(hint)
-                .append("WHERE ").append(where)
-                .append(" ORDER BY ").append(effectiveOrder)
+                .append("WHERE ").append(where);
+        appendSeek(innerSql, cursor, type);
+        innerSql.append(" ORDER BY ").append(effectiveOrder)
                 .append(" LIMIT ? OFFSET ?")
                 .addInt(fetchLimit)
-                .addLong(offset);
+                .addLong(cursor == null ? offset : 0L);
 
         LookupRaw.BoundSql boundPage = innerSql.build();
         WrappedQuery wrapped = wrapPgDeferredJoins(boundPage, baseTable, effectiveOrder, includeRollbackStateJoin, resolveItemMeta, prefix, type);
@@ -314,6 +348,13 @@ public final class InspectorLookup {
     public static PreparedPage buildUnionPage(String baseTable, LookupRaw.BoundSql[] armWheres,
             String columns, String order, boolean includeRollbackStateJoin, boolean resolveItemMeta,
             int page, int limit, TablePrefix prefix, DatabaseType type) {
+        return buildUnionPage(baseTable, armWheres, columns, order, includeRollbackStateJoin, resolveItemMeta,
+                page, limit, prefix, type, null);
+    }
+
+    static PreparedPage buildUnionPage(String baseTable, LookupRaw.BoundSql[] armWheres,
+            String columns, String order, boolean includeRollbackStateJoin, boolean resolveItemMeta,
+            int page, int limit, TablePrefix prefix, DatabaseType type, PageCursor cursor) {
         int safePage = clampPage(page);
         int safeLimit = clampLimit(limit);
         long end = (long) safePage * safeLimit;
@@ -321,7 +362,7 @@ public final class InspectorLookup {
         boolean isPg = type != null && type.isPostgreSQL();
         String table = prefix.table(baseTable);
         String effectiveOrder = normalizeOrder(order, type);
-        long armLimit = offset + safeLimit + 1L;
+        long armLimit = (cursor == null ? offset : 0L) + safeLimit + 1L;
 
         LookupRaw.SqlBuilder unionSql = new LookupRaw.SqlBuilder();
         unionSql.append("SELECT * FROM (");
@@ -330,14 +371,15 @@ public final class InspectorLookup {
                 unionSql.append(" UNION ALL ");
             }
             unionSql.append("(SELECT ").append(columns).append(" FROM ").append(table)
-                    .append(" WHERE ").append(armWheres[i])
-                    .append(" ORDER BY ").append(effectiveOrder)
+                    .append(" WHERE ").append(armWheres[i]);
+            appendSeek(unionSql, cursor, type);
+            unionSql.append(" ORDER BY ").append(effectiveOrder)
                     .append(" LIMIT ?)").addLong(armLimit);
         }
         unionSql.append(") AS u ORDER BY ").append(effectiveOrder.replace("rowid", "id"))
                 .append(" LIMIT ? OFFSET ?")
                 .addInt(safeLimit + 1)
-                .addLong(offset);
+                .addLong(cursor == null ? offset : 0L);
 
         WrappedQuery wrapped = wrapPgDeferredJoins(unionSql.build(), baseTable, effectiveOrder, includeRollbackStateJoin, resolveItemMeta, prefix, type);
 

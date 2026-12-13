@@ -1,5 +1,7 @@
 package net.coreprotect.model.lookup;
 
+import top.minesunshineone.hyperprotect.lookup.PageTail;
+
 import java.util.concurrent.ConcurrentHashMap;
 
 import org.bukkit.Location;
@@ -81,8 +83,15 @@ public final class InspectSessionStore {
         private final Integer entitySpawnRowId;
         private final String history;
         private final long updatedAt;
+        private final PageTail tail;
 
         public InspectSession(int type, int x, int y, int z, int worldId, int x2, int y2, int z2, int page, int rowsPerPage, Integer entitySpawnRowId, String history, long updatedAt) {
+            this(type, x, y, z, worldId, x2, y2, z2, page, rowsPerPage, entitySpawnRowId, history, updatedAt, null);
+        }
+
+        private InspectSession(int type, int x, int y, int z, int worldId, int x2, int y2, int z2, int page,
+                int rowsPerPage, Integer entitySpawnRowId, String history, long updatedAt, PageTail tail) {
+            this.tail = tail;
             this.type = type;
             this.x = x;
             this.y = y;
@@ -150,8 +159,15 @@ public final class InspectSessionStore {
             return updatedAt;
         }
 
+        public PageTail tail() { return tail; }
+
+        public InspectSession withTail(PageTail next) {
+            return new InspectSession(type, x, y, z, worldId, x2, y2, z2, page, rowsPerPage, entitySpawnRowId, history, updatedAt, next);
+        }
+
         public InspectSession withPageAndRows(int page, int rowsPerPage, String history, long updatedAt) {
-            return new InspectSession(type, x, y, z, worldId, x2, y2, z2, page, rowsPerPage, entitySpawnRowId, history, updatedAt);
+            PageTail carry = tail != null && page == tail.page() + 1 && rowsPerPage == tail.limit() ? tail : null;
+            return new InspectSession(type, x, y, z, worldId, x2, y2, z2, page, rowsPerPage, entitySpawnRowId, history, updatedAt, carry);
         }
 
         public StandardLookupRequest.Scope containerScope() {

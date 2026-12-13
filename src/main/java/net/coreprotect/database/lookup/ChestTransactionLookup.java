@@ -121,6 +121,20 @@ public class ChestTransactionLookup {
 
             long existingMinTime = entityMinTime != null ? entityMinTime.longValue() : 0L;
             boolean doubleChestUnion = entitySpawnRowId == null && type.isPostgreSQL() && !exact && ((x != x2) ^ (z != z2));
+            final int blockX = l.getBlockX();
+            final int blockZ = l.getBlockZ();
+            String targetKey;
+            if (entitySpawnRowId != null) {
+                targetKey = "entity-container:" + entitySpawnRowId;
+            }
+            else {
+                int qx1 = exact ? blockX : x;
+                int qx2 = exact ? blockX : x2;
+                int qz1 = exact ? blockZ : z;
+                int qz2 = exact ? blockZ : z2;
+                targetKey = "container:" + worldId + ":" + qx1 + ":" + y + ":" + qz1 + ":" + qx2 + ":" + qz2;
+            }
+            InspectorLookup.PageCursor seek = InspectorLookup.resume(name, inspectGeneration, targetKey, safePage, safeLimit, type);
             InspectorLookup.PreparedPage pageQuery = null;
             List<ChestRow> fetchedRows = null;
             boolean hasMore = false;
@@ -128,8 +142,8 @@ public class ChestTransactionLookup {
             pageQuery = buildContainerPage(baseTable, index, order, columns, resolveItemMeta,
                     entitySpawnRowId, entityMinTime, null, doubleChestUnion, exact,
                     worldId, l.getBlockX(), x, x2, y, l.getBlockZ(), z, z2,
-                    safePage, safeLimit, prefix, type);
-            if (type.isPostgreSQL()) {
+                    safePage, safeLimit, prefix, type, seek);
+            if (type.isPostgreSQL() && seek == null) {
                 if (safePage == 1) {
                     String finalBaseTable = baseTable;
                     String finalIndex = index;
@@ -149,7 +163,7 @@ public class ChestTransactionLookup {
                                 InspectorLookup.PreparedPage sliceQuery = buildContainerPage(finalBaseTable, finalIndex, finalOrder, finalColumns, finalResolveItemMeta,
                                         entitySpawnRowId, sliceMin, sliceMax, doubleChestUnion, finalExact,
                                         worldId, l.getBlockX(), finalX, finalX2, y, l.getBlockZ(), finalZ, finalZ2,
-                                        1, remaining, prefix, type);
+                                        1, remaining, prefix, type, null);
                                 FetchResult sliceRes = fetchChestRows(statement, sliceQuery, remaining);
                                 return new InspectorLookup.SlicePage<>(sliceRes.rows, sliceRes.hasMore);
                             });
@@ -161,7 +175,7 @@ public class ChestTransactionLookup {
                         InspectorLookup.PreparedPage probePage = buildContainerPage(baseTable, index, order, columns, resolveItemMeta,
                                 entitySpawnRowId, Long.valueOf(probeTime), null, doubleChestUnion, exact,
                                 worldId, l.getBlockX(), x, x2, y, l.getBlockZ(), z, z2,
-                                safePage, safeLimit, prefix, type);
+                                safePage, safeLimit, prefix, type, null);
                         FetchResult probeResult = fetchChestRows(statement, probePage, safeLimit);
                         if (probeResult.hasMore) {
                             pageQuery = probePage;
@@ -180,6 +194,7 @@ public class ChestTransactionLookup {
             }
 
             int rowsRead = fetchedRows.size();
+            UserStatement.prefetchNames(statement.getConnection(), fetchedRows, row -> row.userId);
             for (ChestRow row : fetchedRows) {
                 String itemTooltip = ItemUtils.getEnchantments(row.metadata, row.type, row.amount);
                 RollbackUtil.ContainerItem containerItem = ItemUtils.decodeContainerItem(row.metadata, row.type, row.amount);
@@ -225,19 +240,6 @@ public class ChestTransactionLookup {
             }
             final String countBaseTable = baseTable;
             final String countIndex = index;
-            final int blockX = l.getBlockX();
-            final int blockZ = l.getBlockZ();
-            String targetKey;
-            if (entitySpawnRowId != null) {
-                targetKey = "entity-container:" + entitySpawnRowId;
-            }
-            else {
-                int qx1 = exact ? blockX : x;
-                int qx2 = exact ? blockX : x2;
-                int qz1 = exact ? blockZ : z;
-                int qz2 = exact ? blockZ : z2;
-                targetKey = "container:" + worldId + ":" + qx1 + ":" + y + ":" + qz1 + ":" + qx2 + ":" + qz2;
-            }
             InspectorLookup.PageCursor lastRowCursor = (hasMore && rowsRead > 0)
                     ? new InspectorLookup.PageCursor(fetchedRows.get(rowsRead - 1).time, fetchedRows.get(rowsRead - 1).id)
                     : null;
@@ -279,7 +281,7 @@ public class ChestTransactionLookup {
             InspectSessionStore.InspectSession inspectSession = new InspectSessionStore.InspectSession(
                     1, scopeX, scopeY, scopeZ, scopeWorldId, scopeX2, scopeY2, scopeZ2, safePage, safeLimit, entitySpawnRowId, history, updatedAt);
             LookupThrottle.publish(name, () -> {
-                if (!ConfigHandler.inspectSessionStore().putIfCurrent(inspectGeneration, name, inspectSession)) {
+                if (!ConfigHandler.inspectSessionStore().putIfCurrent(inspectGeneration, name, InspectorLookup.withTail(inspectSession, targetKey, lastRowCursor))) {
                     return;
                 }
                 ConfigHandler.lookupType.put(name, 1);
@@ -331,10 +333,17 @@ public class ChestTransactionLookup {
     public static InspectorLookup.PreparedPage buildDoubleChestPage(String baseTable, int worldId,
             int x1, int x2, int y, int z1, int z2, Long minTime, Long maxTimeExclusive, String columns, String order,
             int page, int limit, TablePrefix prefix, DatabaseType type) {
+        return buildDoubleChestPage(baseTable, worldId, x1, x2, y, z1, z2, minTime, maxTimeExclusive, columns, order,
+                page, limit, prefix, type, null);
+    }
+
+    static InspectorLookup.PreparedPage buildDoubleChestPage(String baseTable, int worldId,
+            int x1, int x2, int y, int z1, int z2, Long minTime, Long maxTimeExclusive, String columns, String order,
+            int page, int limit, TablePrefix prefix, DatabaseType type, InspectorLookup.PageCursor cursor) {
         LookupRaw.BoundSql arm1 = buildSpatialWhere(baseTable, worldId, x1, x1, y, z1, z1, true, minTime, maxTimeExclusive, type);
         LookupRaw.BoundSql arm2 = buildSpatialWhere(baseTable, worldId, x2, x2, y, z2, z2, true, minTime, maxTimeExclusive, type);
         return InspectorLookup.buildUnionPage(baseTable, new LookupRaw.BoundSql[] { arm1, arm2 },
-                columns, order, true, type != null && type.isPostgreSQL(), page, limit, prefix, type);
+                columns, order, true, type != null && type.isPostgreSQL(), page, limit, prefix, type, cursor);
     }
 
     /**
@@ -430,9 +439,10 @@ public class ChestTransactionLookup {
     private static InspectorLookup.PreparedPage buildContainerPage(String baseTable, String index, String order,
             String columns, boolean resolveItemMeta, Integer entitySpawnRowId, Long minTime, Long maxTimeExclusive,
             boolean doubleChestUnion, boolean exact, int worldId, int blockX, int x, int x2, int y,
-            int blockZ, int z, int z2, int safePage, int safeLimit, TablePrefix prefix, DatabaseType type) {
+            int blockZ, int z, int z2, int safePage, int safeLimit, TablePrefix prefix, DatabaseType type,
+            InspectorLookup.PageCursor cursor) {
         if (doubleChestUnion) {
-            return buildDoubleChestPage(baseTable, worldId, x, x2, y, z, z2, minTime, maxTimeExclusive, columns, order, safePage, safeLimit, prefix, type);
+            return buildDoubleChestPage(baseTable, worldId, x, x2, y, z, z2, minTime, maxTimeExclusive, columns, order, safePage, safeLimit, prefix, type, cursor);
         }
         LookupRaw.BoundSql where;
         if (entitySpawnRowId != null) {
@@ -444,7 +454,7 @@ public class ChestTransactionLookup {
         else {
             where = buildSpatialWhere(baseTable, worldId, x, x2, y, z, z2, false, minTime, maxTimeExclusive, type);
         }
-        return InspectorLookup.buildPage(baseTable, index, where, columns, order, true, resolveItemMeta, safePage, safeLimit, prefix, type);
+        return InspectorLookup.buildPage(baseTable, index, where, columns, order, true, resolveItemMeta, safePage, safeLimit, -1, prefix, type, cursor);
     }
 
     private static FetchResult fetchChestRows(Statement statement, InspectorLookup.PreparedPage pageQuery, int safeLimit) throws SQLException {

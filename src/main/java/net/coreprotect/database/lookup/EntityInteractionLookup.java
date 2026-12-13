@@ -78,14 +78,18 @@ public final class EntityInteractionLookup {
             String order = type.isPostgreSQL() ? InspectorLookup.PG_DESCENDING_EVENT_ORDER : "time DESC,rowid DESC";
 
             long existingMinTime = minTime != null ? minTime.longValue() : 0L;
+            String name = ConfigHandler.sessionIdentity(commandSender);
+            TablePrefix prefix = TablePrefix.current();
+            String targetKey = "entity-interaction:" + entitySpawnRowId;
+            InspectorLookup.PageCursor seek = InspectorLookup.resume(name, inspectGeneration, targetKey, safePage, safeLimit, type);
             InspectorLookup.PreparedPage pageQuery = null;
             List<InteractionRow> fetchedRows = null;
             boolean hasMore = false;
 
-            pageQuery = InspectorLookup.preparePage("entity_interaction", "",
+            pageQuery = InspectorLookup.buildPage("entity_interaction", "",
                     buildEntityInteractionWhere(entitySpawnRowId.intValue(), minTime),
-                    columns, order, true, safePage, safeLimit);
-            if (type.isPostgreSQL()) {
+                    columns, order, true, false, safePage, safeLimit, -1, prefix, type, seek);
+            if (type.isPostgreSQL() && seek == null) {
                 if (safePage == 1) {
                     InspectorLookup.SlicePage<InteractionRow> slicePage = InspectorLookup.fetchDisjointPageOne(
                             currentTime, existingMinTime, safeLimit, (minT, maxExcl, remaining) -> {
@@ -123,6 +127,7 @@ public final class EntityInteractionLookup {
             }
 
             int rowsRead = fetchedRows.size();
+            UserStatement.prefetchNames(statement.getConnection(), fetchedRows, row -> row.userId);
             for (InteractionRow row : fetchedRows) {
                 String resultUser = UserStatement.getName(statement.getConnection(), row.userId);
                 int displayWorldId = displayLocation == null ? row.originWorldId : displayLocation.worldId;
@@ -149,9 +154,6 @@ public final class EntityInteractionLookup {
                 PluginChannelListener.getInstance().sendData(commandSender, row.time, Phrase.LOOKUP_ENTITY_INTERACTION, selector, resultUser, target, -1, displayX, displayY, displayZ, displayWorldId, rollbackFormat, false, false);
             }
 
-            String name = ConfigHandler.sessionIdentity(commandSender);
-            TablePrefix prefix = TablePrefix.current();
-            String targetKey = "entity-interaction:" + entitySpawnRowId;
             InspectorLookup.PageCursor lastRowCursor = (hasMore && rowsRead > 0)
                     ? new InspectorLookup.PageCursor(fetchedRows.get(rowsRead - 1).time, fetchedRows.get(rowsRead - 1).id)
                     : null;
@@ -181,7 +183,7 @@ public final class EntityInteractionLookup {
             InspectSessionStore.InspectSession inspectSession = new InspectSessionStore.InspectSession(
                     9, scopeX, scopeY, scopeZ, scopeWorldId, scopeX, scopeY, scopeZ, safePage, safeLimit, entitySpawnRowId, history, updatedAt);
             LookupThrottle.publish(name, () -> {
-                if (!ConfigHandler.inspectSessionStore().putIfCurrent(inspectGeneration, name, inspectSession)) {
+                if (!ConfigHandler.inspectSessionStore().putIfCurrent(inspectGeneration, name, InspectorLookup.withTail(inspectSession, targetKey, lastRowCursor))) {
                     return;
                 }
                 ConfigHandler.lookupEntityInteraction.put(name, entitySpawnRowId);

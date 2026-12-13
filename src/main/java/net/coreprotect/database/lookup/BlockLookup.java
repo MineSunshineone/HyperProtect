@@ -121,6 +121,12 @@ public class BlockLookup {
                     + (entitySpawnRowId == null ? "" : ",wid,x,y,z");
             String order = InspectorLookup.descendingEventOrder(type);
 
+            String name = ConfigHandler.sessionIdentity(commandSender);
+            TablePrefix prefix = TablePrefix.current();
+            String targetKey = entitySpawnRowId != null
+                    ? ("block-entity:" + entitySpawnRowId + ":" + offset)
+                    : ("block:" + worldId + ":" + x + ":" + y + ":" + z + ":" + offset);
+            InspectorLookup.PageCursor seek = InspectorLookup.resume(name, inspectGeneration, targetKey, safePage, safeLimit, type);
             InspectorLookup.PreparedPage pageQuery = null;
             List<BlockRow> fetchedRows = null;
             boolean hasMore = false;
@@ -129,9 +135,9 @@ public class BlockLookup {
             if (entitySpawnRowId == null) {
                 placedTypes = placedEntityTypeIds();
                 where = buildBlockWhere(worldId, x, y, z, checkTime, placedTypes, type);
-                pageQuery = InspectorLookup.preparePage("block", index, where,
-                        columns, order, true, false, -1, safePage, safeLimit);
-                if (type.isPostgreSQL()) {
+                pageQuery = InspectorLookup.buildPage("block", index, where,
+                        columns, order, true, false, safePage, safeLimit, -1, prefix, type, seek);
+                if (type.isPostgreSQL() && seek == null) {
                     if (safePage == 1) {
                         int[] finalPlaced = placedTypes;
                         String finalIndex = index;
@@ -163,8 +169,8 @@ public class BlockLookup {
                 }
             }
             else {
-                pageQuery = InspectorLookup.preparePage("block", index, where,
-                        columns, order, true, false, maxFetchRows, safePage, safeLimit);
+                pageQuery = InspectorLookup.buildPage("block", index, where,
+                        columns, order, true, false, safePage, safeLimit, maxFetchRows, prefix, type, seek);
             }
 
             if (fetchedRows == null) {
@@ -181,6 +187,7 @@ public class BlockLookup {
 
             StringBuilder resultTextBuilder = new StringBuilder();
             int rowsRead = fetchedRows.size();
+            UserStatement.prefetchNames(statement.getConnection(), fetchedRows, row -> row.userId);
             for (BlockRow row : fetchedRows) {
                 String resultUser = UserStatement.getName(statement.getConnection(), row.userId);
                 String timeAgo = ChatUtils.getTimeSince(row.time, time, true);
@@ -257,14 +264,9 @@ public class BlockLookup {
                 PluginChannelListener.getInstance().sendData(commandSender, row.time, phrase, selector, resultUser, target, -1, x, y, z, worldId, rbFormat, false, tag.contains("+"));
             }
 
-            String name = ConfigHandler.sessionIdentity(commandSender);
-            TablePrefix prefix = TablePrefix.current();
             final String countIndex = index;
             final LookupRaw.BoundSql entityWhere = where;
             final int[] finalPlacedTypes = placedTypes;
-            String targetKey = entitySpawnRowId != null
-                    ? ("block-entity:" + entitySpawnRowId + ":" + offset)
-                    : ("block:" + worldId + ":" + x + ":" + y + ":" + z + ":" + offset);
             InspectorLookup.PageCursor lastRowCursor = (hasMore && rowsRead > 0)
                     ? new InspectorLookup.PageCursor(fetchedRows.get(rowsRead - 1).time, fetchedRows.get(rowsRead - 1).id)
                     : null;
@@ -301,7 +303,7 @@ public class BlockLookup {
             long updatedAt = ConfigHandler.nextSessionTimestamp();
             InspectSessionStore.InspectSession inspectSession = new InspectSessionStore.InspectSession(2, x, y, z, worldId, x, y, z, safePage, safeLimit, entitySpawnRowId, history, updatedAt);
             LookupThrottle.publish(name, () -> {
-                if (!ConfigHandler.inspectSessionStore().putIfCurrent(inspectGeneration, name, inspectSession)) {
+                if (!ConfigHandler.inspectSessionStore().putIfCurrent(inspectGeneration, name, InspectorLookup.withTail(inspectSession, targetKey, lastRowCursor))) {
                     return;
                 }
                 ConfigHandler.lookupPage.put(name, safePage);

@@ -67,13 +67,17 @@ public class InteractionLookup {
             String index = WorldUtils.getWidIndex("block");
             String order = InspectorLookup.descendingEventOrder(type);
 
+            String name = ConfigHandler.sessionIdentity(commandSender);
+            TablePrefix prefix = TablePrefix.current();
+            String targetKey = "interaction:" + worldId + ":" + x + ":" + y + ":" + z + ":" + offset;
+            InspectorLookup.PageCursor seek = InspectorLookup.resume(name, inspectGeneration, targetKey, safePage, safeLimit, type);
             InspectorLookup.PreparedPage pageQuery = null;
             List<InteractionRow> fetchedRows = null;
             boolean hasMore = false;
 
             LookupRaw.BoundSql where = buildInteractionWhere(worldId, x, y, z, checkTime, type);
-            pageQuery = InspectorLookup.preparePage("block", index, where, columns, order, true, safePage, safeLimit);
-            if (type.isPostgreSQL()) {
+            pageQuery = InspectorLookup.buildPage("block", index, where, columns, order, true, false, safePage, safeLimit, -1, prefix, type, seek);
+            if (type.isPostgreSQL() && seek == null) {
                 if (safePage == 1) {
                     InspectorLookup.SlicePage<InteractionRow> slicePage = InspectorLookup.fetchDisjointPageOne(
                             time, checkTime, safeLimit, (minT, maxExcl, remaining) -> {
@@ -109,6 +113,7 @@ public class InteractionLookup {
 
             StringBuilder resultBuilder = new StringBuilder();
             int rowsRead = fetchedRows.size();
+            UserStatement.prefetchNames(statement.getConnection(), fetchedRows, row -> row.userId);
             for (InteractionRow row : fetchedRows) {
                 String resultUser = UserStatement.getName(statement.getConnection(), row.userId);
                 String timeAgo = ChatUtils.getTimeSince(row.time, time, true);
@@ -143,9 +148,6 @@ public class InteractionLookup {
                         .append("\n");
                 PluginChannelListener.getInstance().sendData(commandSender, row.time, Phrase.LOOKUP_INTERACTION, Selector.FIRST, resultUser, target, -1, x, y, z, worldId, rbFormat, false, false);
             }
-            String name = ConfigHandler.sessionIdentity(commandSender);
-            TablePrefix prefix = TablePrefix.current();
-            String targetKey = "interaction:" + worldId + ":" + x + ":" + y + ":" + z + ":" + offset;
             InspectorLookup.PageCursor lastRowCursor = (hasMore && rowsRead > 0)
                     ? new InspectorLookup.PageCursor(fetchedRows.get(rowsRead - 1).time, fetchedRows.get(rowsRead - 1).id)
                     : null;
@@ -178,7 +180,7 @@ public class InteractionLookup {
             InspectSessionStore.InspectSession inspectSession = new InspectSessionStore.InspectSession(
                     7, x, y, z, worldId, x, y, z, safePage, safeLimit, null, history, updatedAt);
             LookupThrottle.publish(name, () -> {
-                if (!ConfigHandler.inspectSessionStore().putIfCurrent(inspectGeneration, name, inspectSession)) {
+                if (!ConfigHandler.inspectSessionStore().putIfCurrent(inspectGeneration, name, InspectorLookup.withTail(inspectSession, targetKey, lastRowCursor))) {
                     return;
                 }
                 ConfigHandler.lookupPage.put(name, safePage);
