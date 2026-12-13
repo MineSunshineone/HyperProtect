@@ -119,7 +119,7 @@ public class RollbackProcessor extends Queue {
      * Processes a chunk with optional intra-chunk time-slicing ({@code deadlineNanos}) so mega-chunks
      * with thousands of edits yield cleanly at the 6ms budget floor without stalling a single tick.
      */
-    static ChunkSliceResult processChunkSlice(int finalChunkX, int finalChunkZ, long chunkKey, ArrayList<Object[]> blockList, ArrayList<Object[]> itemList, int rollbackType, int preview, String finalUserString, Player finalUser, World bukkitRollbackWorld, boolean inventoryRollback, RollbackBlockDataCache blockDataCache, EntitySpawnRollbackHandler.Context inventoryContext, RollbackCounters counters, RollbackRowSnapshot.Builder snapshotBuilder, RollbackDiagnostics diagnostics, long deadlineNanos) {
+    static ChunkSliceResult processChunkSlice(int finalChunkX, int finalChunkZ, long chunkKey, List<Object[]> blockList, List<Object[]> itemList, int rollbackType, int preview, String finalUserString, Player finalUser, World bukkitRollbackWorld, boolean inventoryRollback, RollbackBlockDataCache blockDataCache, EntitySpawnRollbackHandler.Context inventoryContext, RollbackCounters counters, RollbackRowSnapshot.Builder snapshotBuilder, RollbackDiagnostics diagnostics, long deadlineNanos) {
         ChunkBlockChanges chunkChanges = new ChunkBlockChanges();
         try {
             if (preview > 0 && finalUser == null) {
@@ -133,8 +133,8 @@ public class RollbackProcessor extends Queue {
             }
 
             boolean clearInventories = Config.getGlobal().ROLLBACK_ITEMS;
-            ArrayList<Object[]> data = blockList != null ? blockList : new ArrayList<>();
-            ArrayList<Object[]> itemData = itemList != null ? itemList : new ArrayList<>();
+            List<Object[]> data = blockList != null ? blockList : new ArrayList<>();
+            List<Object[]> itemData = itemList != null ? itemList : new ArrayList<>();
             loadChunk(bukkitRollbackWorld, finalChunkX, finalChunkZ, inventoryRollback);
 
             if (!data.isEmpty() && (Integer) data.get(0)[8] == LookupActions.SIGN) {

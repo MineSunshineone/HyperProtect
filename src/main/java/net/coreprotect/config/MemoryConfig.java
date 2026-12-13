@@ -80,6 +80,8 @@ public final class MemoryConfig {
     private final long queueBytes;
     private final int queueCapacity;
     private final long diskSpillBytes;
+    private final long rollbackBytes;
+    private final boolean elasticRollback;
     private final long cacheBytes;
     private final double cacheScale;
     private final long dedupCacheBytes;
@@ -92,7 +94,7 @@ public final class MemoryConfig {
             String diskSpillSpec,
             String cacheSpec,
             String dedupCacheSpec,
-            String farmTrackerSpec) {
+            String farmTrackerSpec, String rollbackSpec) {
         this.maxHeapBytes = Math.max(256L * MIB, maxHeapBytes);
         this.profile = profile == null ? Profile.AUTO : profile;
         this.queueSpec = normalizeSpec(queueSpec);
@@ -102,6 +104,12 @@ public final class MemoryConfig {
         this.farmTrackerSpec = normalizeSpec(farmTrackerSpec);
 
         MemoryPolicy policy = this.profile.policy;
+        // A valid explicit size is a user ceiling, even when it equals the profile's target.
+        long requestedRollback = parseSizeSpec(rollbackSpec, this.maxHeapBytes, -1L, false);
+        this.elasticRollback = requestedRollback <= 0L;
+        this.rollbackBytes = elasticRollback ? policy.rollback().bytes(this.maxHeapBytes)
+                : clampLong(requestedRollback, 4L * MIB, this.maxHeapBytes);
+
         long defaultQueueBytes = policy.queue().bytes(this.maxHeapBytes);
         long rawQueueBytes = parseSizeSpec(this.queueSpec, this.maxHeapBytes, defaultQueueBytes, false);
         this.queueBytes = clampLong(rawQueueBytes, MIN_QUEUE_BYTES, Math.min(MAX_QUEUE_BYTES, Math.max(MIN_QUEUE_BYTES, this.maxHeapBytes / 4L)));
@@ -136,7 +144,7 @@ public final class MemoryConfig {
     }
 
     public static MemoryConfig defaultsForHeap(long maxHeapBytes) {
-        return new MemoryConfig(maxHeapBytes, Profile.AUTO, "auto", "auto", "auto", "auto", "auto");
+        return new MemoryConfig(maxHeapBytes, Profile.AUTO, "auto", "auto", "auto", "auto", "auto", "auto");
     }
 
     public static MemoryConfig loadFromFile(File file) {
@@ -191,7 +199,8 @@ public final class MemoryConfig {
             farmTrackerSpec = String.valueOf(farmControl.get("scale", "auto"));
         }
 
-        return new MemoryConfig(maxHeapBytes, profile, queueSpec, diskSpillSpec, cacheSpec, dedupCacheSpec, farmTrackerSpec);
+        return new MemoryConfig(maxHeapBytes, profile, queueSpec, diskSpillSpec, cacheSpec, dedupCacheSpec, farmTrackerSpec,
+                memory == null ? "auto" : String.valueOf(memory.get("rollback", "auto")));
     }
 
     public static long parseSizeSpec(String spec, long maxHeapBytes, long defaultBytes, boolean allowZero) {
@@ -330,6 +339,11 @@ public final class MemoryConfig {
     public int queueCapacity() {
         return queueCapacity;
     }
+
+    /** Initial planning window in auto mode, otherwise the explicit per-operation ceiling. */
+    public long rollbackBytes() { return rollbackBytes; }
+
+    public boolean elasticRollback() { return elasticRollback; }
 
     public long diskSpillBytes() {
         return diskSpillBytes;

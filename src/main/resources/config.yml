@@ -154,6 +154,10 @@ memory:
   queue: auto
   # Disk spill: auto = 4x queue target (2x on low); 0 disables spill. Not a restart log.
   disk-spill: auto
+  # auto: grow rollback/restore planning windows on demand while JVM heap headroom permits.
+  # Initial window: auto profile 1/16 heap (16 MiB-2 GiB); low 1/32, balanced 1/20, high 1/8.
+  # A size or percentage sets a hard ceiling (4 MiB to max heap). All modes keep a heap reserve.
+  rollback: auto
   # Runtime event and lookup cache sizing target: auto = 0.12% of heap (16-256 MiB)
   cache: auto
   # PostgreSQL deduplication cache weight: auto = 0.10% of heap (8-256 MiB)

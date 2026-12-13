@@ -990,6 +990,7 @@ public class Config {
                     .append("  profile: auto").append(LINE_SEPARATOR)
                     .append("  queue: auto").append(LINE_SEPARATOR)
                     .append("  disk-spill: auto").append(LINE_SEPARATOR)
+                    .append("  rollback: auto").append(LINE_SEPARATOR)
                     .append("  cache: auto").append(LINE_SEPARATOR)
                     .append("  dedup-cache: auto").append(LINE_SEPARATOR)
                     .append(LINE_SEPARATOR)

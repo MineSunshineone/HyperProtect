@@ -27,6 +27,9 @@ import net.coreprotect.model.lookup.EntityLookupContext;
 import net.coreprotect.model.rollback.RollbackRowSnapshot;
 import net.coreprotect.thread.Scheduler;
 
+import top.minesunshineone.hyperprotect.rollback.RollbackReadBudget;
+import top.minesunshineone.hyperprotect.rollback.RollbackRows;
+
 public class ContainerRollback extends Rollback {
 
     public static boolean performContainerRollbackRestore(Statement statement, CommandSender user, List<String> checkUuids, List<String> checkUsers, String timeString, List<Object> restrictList, Map<Object, Boolean> excludeList, List<String> excludeUserList, List<Integer> actionList, final Location location, Integer[] radius, long startTime, long endTime, boolean restrictWorld, boolean lookup, boolean verbose, final int rollbackType) {
@@ -44,7 +47,7 @@ public class ContainerRollback extends Rollback {
     public static boolean performContainerRollbackRestore(Statement statement, CommandSender user, List<String> checkUuids, List<String> checkUsers, String timeString, List<Object> restrictList, Map<Object, Boolean> excludeList, List<String> excludeUserList, List<Integer> actionList, final Location location, Integer[] radius, long startTime, long endTime, boolean restrictWorld, boolean lookup, boolean verbose, final int rollbackType, BooleanSupplier admission, RollbackRowSnapshot replaySnapshot, RollbackRowSnapshot.Builder captureBuilder, Runnable beforeCompletionOutput) {
         String userString = user == null ? "#server" : user.getName();
         RollbackDiagnostics diagnostics = new RollbackDiagnostics(userString, rollbackType, 0);
-        try {
+        try (RollbackReadBudget budget = RollbackReadBudget.open()) {
             long timeStart = System.currentTimeMillis();
             if (replaySnapshot != null && replaySnapshot.isEmpty()) {
                 if (Consumer.isPersistenceHalted()) {
@@ -73,13 +76,15 @@ public class ContainerRollback extends Rollback {
                 return false;
             }
             if (rollbackType == 1) {
-                Collections.reverse(lookupList);
+                if (lookupList instanceof RollbackRows paged) paged.reverse();
+                else Collections.reverse(lookupList);
             }
             if (Consumer.isPersistenceHalted()) {
                 sendAborted(user, "Database persistence halted before container rollback updates could be queued.");
                 return false;
             }
 
+            budget.verifyHeadroom();
             if (location == null || location.getWorld() == null || (admission != null && !admission.getAsBoolean())) {
                 return false;
             }
@@ -154,6 +159,10 @@ public class ContainerRollback extends Rollback {
                 RollbackComplete.output(user, location, checkUsers, restrictList, excludeList, excludeUserList, actionList, timeString, file, totalSeconds, itemCount, blockCount, entityCount, rollbackType, radius, verbose, restrictWorld, 0);
             }
             return true;
+        }
+        catch (RollbackReadBudget.Exceeded exceeded) {
+            reportBudgetExceeded(user, exceeded);
+            return false;
         }
         catch (Exception e) {
             diagnostics.report("Container rollback task failed", location, e);

@@ -38,6 +38,8 @@ import net.coreprotect.utility.DatabaseUtils;
 
 import top.minesunshineone.hyperprotect.lookup.LookupPlanner;
 import top.minesunshineone.hyperprotect.lookup.LookupRowDecoder;
+import top.minesunshineone.hyperprotect.rollback.RollbackReadBudget;
+import top.minesunshineone.hyperprotect.rollback.RollbackRows;
 
 public class LookupRaw extends Queue {
 
@@ -874,8 +876,14 @@ public class LookupRaw extends Queue {
         return performSnapshotLookupRaw(statement, restrictList, excludeList, actionList, entityActionFilter, lookup, entityContainerId, snapshot);
     }
 
+    private static List<Object[]> replayRows(boolean lookup, List<Integer> actions) {
+        if (lookup || actions.contains(LookupActions.CHAT) || actions.contains(LookupActions.COMMAND)
+                || actions.contains(LookupActions.SESSION) || actions.contains(LookupActions.USERNAME)) return new ArrayList<>();
+        return new RollbackRows();
+    }
+
     static List<Object[]> performSnapshotLookupRaw(Statement statement, List<Object> restrictList, Map<Object, Boolean> excludeList, List<Integer> actionList, EntityActionFilter entityActionFilter, boolean lookup, Integer entityContainerId, RollbackRowSnapshot snapshot) {
-        List<Object[]> list = new ArrayList<>();
+        List<Object[]> list = replayRows(lookup, actionList);
         if (snapshot == null || snapshot.isEmpty()) {
             return list;
         }
@@ -982,6 +990,9 @@ public class LookupRaw extends Queue {
             querySnapshotBatches(statement, "block", 0, blockCols, snapshot.blockRows(), hasTimeBounds, minTime, maxTime, false, lookup, invalidRollbackActions, prefix, type, list);
             sortSnapshotRows(list, false);
             return list;
+        }
+        catch (RollbackReadBudget.Exceeded overBudget) {
+            throw overBudget;
         }
         catch (Exception e) {
             Database.reportDatabaseFailure(e);
@@ -1159,6 +1170,10 @@ public class LookupRaw extends Queue {
         if (rows.size() <= 1) {
             return;
         }
+        if (rows instanceof RollbackRows paged) {
+            paged.sortSnapshot(multiTable);
+            return;
+        }
         rows.sort((first, second) -> {
             if (multiTable) {
                 int timeCmp = Long.compare(((Number) second[1]).longValue(), ((Number) first[1]).longValue());
@@ -1264,7 +1279,7 @@ public class LookupRaw extends Queue {
     }
 
     static List<Object[]> performLookupRawInternal(Statement statement, CommandSender user, List<String> checkUuids, List<String> checkUsers, List<Object> restrictList, Map<Object, Boolean> excludeList, List<String> excludeUserList, List<Integer> actionList, EntityActionFilter entityActionFilter, List<String> messageFilters, EntityLookupContext entityContext, Location location, Integer[] radius, Long[] rowData, long startTime, long endTime, int limitOffset, int limitCount, boolean restrictWorld, boolean lookup, Integer entityContainerId, LookupRollbackState rollbackState, LookupCursor cursor, int cursorOffset, int explicitWorldId, java.util.function.IntConsumer pageTailSource, EntitySpawnCache entitySpawnCache, int minWinnersToHydrate) {
-        List<Object[]> list = new ArrayList<>();
+        List<Object[]> list = replayRows(lookup, actionList);
         List<Integer> invalidRollbackActions = new ArrayList<>();
         invalidRollbackActions.add(LookupActions.INTERACTION);
         if (!entityActionFilter.includesAnySpawn(actionList, Config.getGlobal().ROLLBACK_ENTITIES)) {
@@ -1413,6 +1428,9 @@ public class LookupRaw extends Queue {
             if (!lookup && actionList.contains(LookupActions.SIGN)) {
                 SignStatement.loadRollbackStates(statement, list);
             }
+        }
+        catch (RollbackReadBudget.Exceeded overBudget) {
+            throw overBudget;
         }
         catch (Exception e) {
             Database.reportDatabaseFailure(e);

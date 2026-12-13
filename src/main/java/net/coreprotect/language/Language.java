@@ -355,6 +355,7 @@ public class Language {
         defaults.put(Phrase.RELOAD_NOTE_TABLE_PREFIX, "Table prefix changed ({0} \u2192 {1}).");
         defaults.put(Phrase.RELOAD_STARTED, "Reloading configuration - please wait.");
         defaults.put(Phrase.RELOAD_SUCCESS, "Configuration successfully reloaded.");
+        defaults.put(Phrase.ROLLBACK_MEMORY_LIMIT, "Rollback or restore exceeds the memory budget. Narrow the time or radius, or adjust memory.rollback. No world changes were made.");
         defaults.put(Phrase.ROLLBACK_ABORTED, "Rollback or restore aborted.");
         defaults.put(Phrase.ROLLBACK_ACTION_BLOCK, "block");
         defaults.put(Phrase.ROLLBACK_ACTION_BLOCK_BREAK, "-block");
@@ -413,6 +414,7 @@ public class Language {
         defaults.put(Phrase.STATUS_LABEL_QUEUE, "Queue");
         defaults.put(Phrase.STATUS_MEMORY_CACHE, "C");
         defaults.put(Phrase.STATUS_MEMORY_QUEUE, "Q");
+        defaults.put(Phrase.ROLLBACK_HEAP_PRESSURE, "Not enough free JVM heap for rollback or restore. Retry later or narrow the selection. No world changes were made.");
         defaults.put(Phrase.STATUS_MEMORY_SPILL, "S");
         defaults.put(Phrase.STATUS_NOT_INITIALIZED, "Not initialized");
         defaults.put(Phrase.STATUS_NOT_RUNNING, "Not running");
