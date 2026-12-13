@@ -1,5 +1,7 @@
 package net.coreprotect.database.rollback;
 
+import static top.minesunshineone.hyperprotect.rollback.EntityReplayRows.*;
+
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -43,7 +45,6 @@ import net.coreprotect.model.rollback.RollbackRowSnapshot;
 import net.coreprotect.model.rollback.RollbackUpdateTargets;
 import net.coreprotect.paper.PaperAdapter;
 import net.coreprotect.thread.Scheduler;
-import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.EntitySpawnTracking;
 import net.coreprotect.utility.ErrorReporter;
 import net.coreprotect.utility.HorseContainerUtils;
@@ -1267,53 +1268,9 @@ public final class EntitySpawnRollbackHandler {
         return claimedRows;
     }
 
-    private static boolean isEligible(Object[] row, int rollbackType) {
-        return isEligible(row, rollbackType, false);
-    }
-
-    private static boolean isEligible(Object[] row, int rollbackType, boolean inventoryRollback) {
-        int rolledBack = MaterialUtils.rolledBack((Integer) row[9], inventoryRollback);
-        return (rollbackType == 0 && rolledBack == 0) || (rollbackType == 1 && rolledBack == 1);
-    }
-
-    private static Map<Integer, List<Object[]>> groupContainerRows(List<Object[]> rows, int rollbackType, boolean inventoryRollback) {
-        Map<Integer, List<Object[]>> result = new HashMap<>();
-        for (Object[] row : rows) {
-            if (row.length <= 15 || !(row[15] instanceof Integer) || (Integer) row[15] <= 0 || !isEligible(row, rollbackType, inventoryRollback)) {
-                continue;
-            }
-            result.computeIfAbsent((Integer) row[15], key -> new ArrayList<>()).add(row);
-        }
-        if (rollbackType == 1) {
-            for (List<Object[]> transactions : result.values()) {
-                Collections.reverse(transactions);
-            }
-        }
-        return result;
-    }
-
-    private static long rowTime(Object[] row) {
-        return row != null && row.length > 1 && row[1] instanceof Number ? ((Number) row[1]).longValue() : -1L;
-    }
-
-    private static byte[] serializeKillState(List<Object> killData) {
-        if (killData.size() <= 2 || !(killData.get(2) instanceof List<?>)) {
-            return null;
-        }
-
-        @SuppressWarnings("unchecked")
-        List<Object> state = (List<Object>) killData.get(2);
-        return EntityStatement.serializeData(state);
-    }
-
     private static Location getRemovalLocation(EntitySpawnRecord record) {
         Location cached = EntitySpawnTracking.getCachedLocation(record.getUuid());
         return cached == null ? record.getLocation() : cached;
-    }
-
-    private static Location getRowLocation(Object[] row) {
-        World world = Bukkit.getWorld(WorldUtils.getWorldName((Integer) row[10]));
-        return world == null ? null : new Location(world, (Integer) row[3], (Integer) row[4], (Integer) row[5]);
     }
 
     private static Location getRemovalLocation(Work work) {
