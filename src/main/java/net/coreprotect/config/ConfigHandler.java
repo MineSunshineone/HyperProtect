@@ -96,6 +96,7 @@ import net.coreprotect.utility.Throwables;
 import net.coreprotect.utility.VersionUtils;
 
 import top.minesunshineone.hyperprotect.config.ConnectionPoolSettings;
+import top.minesunshineone.hyperprotect.config.MemoryDiagnostics;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresSchema;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresTuningGenerator;
 import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
@@ -3464,6 +3465,13 @@ public class ConfigHandler {
         }
         if (!Objects.equals(previous.tablePrefix, next.tablePrefix)) {
             notes.add(Phrase.build(Phrase.RELOAD_NOTE_TABLE_PREFIX, previous.tablePrefix, next.tablePrefix));
+        }
+        if (Consumer.isRunning()) {
+            var queue = Consumer.getIngestQueue();
+            if (queue != null) {
+                String note = MemoryDiagnostics.restartNote(queue.maxInMemoryCapacity(), MemoryConfig.active());
+                if (!note.isEmpty()) notes.add(note);
+            }
         }
         return notes.isEmpty() ? Collections.emptyList() : Collections.unmodifiableList(notes);
     }

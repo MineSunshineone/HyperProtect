@@ -20,7 +20,10 @@ import net.coreprotect.config.MemoryConfig;
 import net.coreprotect.consumer.BoundedDiskSpillQueue;
 import net.coreprotect.consumer.Consumer;
 import net.coreprotect.consumer.process.Process;
+import net.coreprotect.database.Database;
 import net.coreprotect.database.DatabaseType;
+import top.minesunshineone.hyperprotect.config.MemoryDiagnostics;
+import top.minesunshineone.hyperprotect.ingest.AuditIngestQueue;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresSchema;
 import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
 import top.minesunshineone.hyperprotect.farm.FarmControlEngine;
@@ -125,7 +128,8 @@ public class StatusCommand {
         boolean submitted = CommandExecutorPool.submitStatus(player, () -> {
             try {
                 StatusSnapshot snapshot = captureLiveSnapshot(safeLabel, description, worldEditEnabled, worldEditInstalled, includesSenderCommand);
-                for (String line : renderStatusLines(snapshot)) {
+                BoundedDiskSpillQueue ingest = snapshot.consumerRunning() ? Consumer.getIngestQueue() : null;
+                for (String line : renderStatusLines(snapshot, ingest == null ? null : ingest.loadSnapshot())) {
                     Chat.sendComponent(player, line);
                 }
             }
@@ -232,7 +236,11 @@ public class StatusCommand {
     }
 
     static List<String> renderStatusLines(StatusSnapshot s) {
-        List<String> lines = new ArrayList<>(8);
+        return renderStatusLines(s, null);
+    }
+
+    static List<String> renderStatusLines(StatusSnapshot s, AuditIngestQueue.Load load) {
+        List<String> lines = new ArrayList<>(11);
         NumberFormat nf = NumberFormat.getIntegerInstance(Locale.US);
         String name = (s.editionName() == null || s.editionName().isEmpty()) ? "HyperProtect" : s.editionName();
         String versionTag = (s.version() == null || s.version().isEmpty()) ? "" : " " + Color.WHITE + "v" + s.version();
@@ -260,7 +268,8 @@ public class StatusCommand {
             lines.add(Color.AQUA + formatStatusLabel(Phrase.STATUS_LABEL_QUEUE) + Color.RED + Phrase.build(Phrase.STATUS_NOT_RUNNING));
         }
         else {
-            String watermark = formatWatermark(s.inMemoryQueueSize(), s.maxInMemoryCapacity(), nf);
+            String watermark = load == null ? formatWatermark(s.inMemoryQueueSize(), s.maxInMemoryCapacity(), nf)
+                    : formatWatermark(load.mainUsed(), load.capacity(), nf);
             String spillText;
             if (s.spilledQueueSize() > 0L || s.droppedMachineCount() > 0L) {
                 StringBuilder sb = new StringBuilder();
@@ -281,6 +290,11 @@ public class StatusCommand {
             lines.add(Color.AQUA + formatStatusLabel(Phrase.STATUS_LABEL_QUEUE)
                     + Color.WHITE + Phrase.build(Phrase.STATUS_QUEUE_PENDING, nf.format(s.pendingQueueCount())) + "  "
                     + Color.GREY + Phrase.build(Phrase.STATUS_QUEUE_WATERMARK, Color.WHITE + watermark) + "  " + spillText);
+            if (load != null) {
+                lines.add(Color.GREY + MemoryDiagnostics.queue(load, nf));
+                String note = MemoryDiagnostics.restartNote(load.capacity(), mem);
+                if (!note.isEmpty()) lines.add(Color.YELLOW + note);
+            }
         }
 
         // 3. Pools & JVM heap
@@ -298,6 +312,11 @@ public class StatusCommand {
                 + Color.GREY + Phrase.build(Phrase.STATUS_MEMORY_QUEUE) + " " + Color.WHITE + MemoryConfig.formatCompactSize(mem.queueBytes()) + "  "
                 + Color.GREY + Phrase.build(Phrase.STATUS_MEMORY_SPILL) + " " + Color.WHITE + spillBudgetText + "  "
                 + Color.GREY + Phrase.build(Phrase.STATUS_MEMORY_CACHE) + " " + Color.WHITE + MemoryConfig.formatCompactSize(mem.cacheBytes()));
+        lines.add(Color.AQUA + formatStatusLabel(Phrase.STATUS_MEMORY_ROLLBACK) + Color.WHITE
+                + MemoryDiagnostics.rollback(mem, s.maxHeapBytes(), s.usedHeapBytes()));
+        if (s.databaseType() != null && s.databaseType().isPostgreSQL()) {
+            lines.add(Color.GREY + MemoryDiagnostics.dedup(Database.deduplicationStore().metrics(), nf));
+        }
 
         // 5. Integrations: CraftEngine & WorldEdit
         String ceText = formatCraftEngineStatus(s);

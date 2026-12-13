@@ -16,6 +16,7 @@ import java.util.Objects;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.github.benmanes.caffeine.cache.stats.CacheStats;
 
 import top.minesunshineone.hyperprotect.config.MemoryPolicy;
 
@@ -91,27 +92,27 @@ public final class DeduplicationStore {
         long itemMetaBudget = Math.max(128L * 1024L, this.maxCacheWeightBytes / 2);
         long skullBudget = Math.max(64L * 1024L, this.maxCacheWeightBytes / 4);
 
-        this.blockStateIdByHash = Caffeine.newBuilder()
+        this.blockStateIdByHash = Caffeine.newBuilder().recordStats()
                 .maximumWeight(blockStateBudget / 2)
                 .weigher((ScopedKey<ByteArrayKey> k, Integer v) -> 64)
                 .build();
-        this.blockStateById = Caffeine.newBuilder()
+        this.blockStateById = Caffeine.newBuilder().recordStats()
                 .maximumWeight(blockStateBudget / 2)
                 .weigher((ScopedKey<Integer> k, String v) -> 48 + (v == null ? 0 : v.length() * 2))
                 .build();
-        this.itemMetaIdByHash = Caffeine.newBuilder()
+        this.itemMetaIdByHash = Caffeine.newBuilder().recordStats()
                 .maximumWeight(itemMetaBudget / 3)
                 .weigher((ScopedKey<ByteArrayKey> k, Long v) -> 64)
                 .build();
-        this.itemMetaById = Caffeine.newBuilder()
+        this.itemMetaById = Caffeine.newBuilder().recordStats()
                 .maximumWeight((itemMetaBudget * 2) / 3)
                 .weigher((ScopedKey<Long> k, byte[] v) -> 48 + (v == null ? 0 : v.length))
                 .build();
-        this.skullProfileIdByHash = Caffeine.newBuilder()
+        this.skullProfileIdByHash = Caffeine.newBuilder().recordStats()
                 .maximumWeight(skullBudget / 2)
                 .weigher((ScopedKey<ByteArrayKey> k, Integer v) -> 64)
                 .build();
-        this.skullProfileById = Caffeine.newBuilder()
+        this.skullProfileById = Caffeine.newBuilder().recordStats()
                 .maximumWeight(skullBudget / 2)
                 .weigher((ScopedKey<Integer> k, SkullProfile v) -> 64
                         + (v == null || v.owner() == null ? 0 : v.owner().length() * 2)
@@ -121,6 +122,16 @@ public final class DeduplicationStore {
 
     public static long computeProportionalCacheBytes(long jvmMaxHeapBytes) {
         return MemoryPolicy.AUTO.dedup().bytes(jvmMaxHeapBytes);
+    }
+
+    public record Metrics(long budgetBytes, long hits, long misses, long evictions) {}
+
+    /** Cumulative across the six shared caches. Batch-local maps and explicit clears are not evictions. */
+    public Metrics metrics() {
+        CacheStats total = blockStateIdByHash.stats().plus(blockStateById.stats())
+                .plus(itemMetaIdByHash.stats()).plus(itemMetaById.stats())
+                .plus(skullProfileIdByHash.stats()).plus(skullProfileById.stats());
+        return new Metrics(maxCacheWeightBytes, total.hitCount(), total.missCount(), total.evictionCount());
     }
 
     public long maxCacheWeightBytes() {

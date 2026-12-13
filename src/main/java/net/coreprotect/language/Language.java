@@ -414,7 +414,14 @@ public class Language {
         defaults.put(Phrase.STATUS_LABEL_QUEUE, "Queue");
         defaults.put(Phrase.STATUS_MEMORY_CACHE, "C");
         defaults.put(Phrase.STATUS_MEMORY_QUEUE, "Q");
+        defaults.put(Phrase.STATUS_MEMORY_ROLLBACK, "Rollback");
+        defaults.put(Phrase.RELOAD_NOTE_QUEUE_CAPACITY, "Queue capacity: {0} active, {1} configured. Restart the server to apply the change.");
         defaults.put(Phrase.ROLLBACK_HEAP_PRESSURE, "Not enough free JVM heap for rollback or restore. Retry later or narrow the selection. No world changes were made.");
+        defaults.put(Phrase.STATUS_MEMORY_AVAILABLE, "available now {0}");
+        defaults.put(Phrase.STATUS_MEMORY_DEDUP, "PG dedup {0}  Hit rate {1} / {2} requests  Evictions {3}");
+        defaults.put(Phrase.STATUS_QUEUE_BUFFERED, "Buffered {0} (retry/deferred {1})  Reserve {2}/{3}");
+        defaults.put(Phrase.STATUS_ROLLBACK_ELASTIC, "{0} base, grows on demand");
+        defaults.put(Phrase.STATUS_ROLLBACK_FIXED, "{0} limit");
         defaults.put(Phrase.STATUS_MEMORY_SPILL, "S");
         defaults.put(Phrase.STATUS_NOT_INITIALIZED, "Not initialized");
         defaults.put(Phrase.STATUS_NOT_RUNNING, "Not running");
