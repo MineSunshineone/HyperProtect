@@ -30,7 +30,6 @@ import net.coreprotect.consumer.Consumer;
 import net.coreprotect.database.Database;
 import net.coreprotect.database.PurgeFilter;
 import net.coreprotect.database.RelationalDatabaseLock;
-import top.minesunshineone.hyperprotect.database.postgres.PostgresPurgeExecutor;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.language.Selector;
 import net.coreprotect.model.action.LookupActions;
@@ -39,13 +38,16 @@ import net.coreprotect.services.CoreProtectRuntime;
 import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.ChatMessage;
 import net.coreprotect.utility.Color;
-import net.coreprotect.utility.EntityUtils;
 import net.coreprotect.utility.EntitySpawnTracking;
+import net.coreprotect.utility.EntityUtils;
+import net.coreprotect.utility.ErrorReporter;
 import net.coreprotect.utility.MaterialUtils;
 import net.coreprotect.utility.OperationTiming;
 import net.coreprotect.utility.VersionUtils;
 import net.coreprotect.utility.WorldUtils;
-import net.coreprotect.utility.ErrorReporter;
+
+import top.minesunshineone.hyperprotect.database.PurgeLease;
+import top.minesunshineone.hyperprotect.database.postgres.PostgresPurgeExecutor;
 
 public class PurgeCommand {
 
@@ -287,7 +289,7 @@ public class PurgeCommand {
             Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.UPGRADE_IN_PROGRESS));
             return;
         }
-        if (ConfigHandler.purgeRunning) {
+        if (ConfigHandler.purgeRunning || Consumer.isBackgroundPurgeRunning()) {
             Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.PURGE_IN_PROGRESS));
             return;
         }
@@ -583,7 +585,7 @@ public class PurgeCommand {
     }
 
     static void runPurge(CommandSender player, PurgeFilter filter, boolean optimize, Runnable announce) {
-        boolean purgeClaimed = false;
+        PurgeLease lease = null;
         boolean consumerPaused = false;
         boolean maintenanceLocked = false;
         boolean resumePersistence = true;
@@ -598,9 +600,29 @@ public class PurgeCommand {
                 Chat.sendGlobalMessage(player, Phrase.build(Phrase.DATABASE_BUSY));
                 return;
             }
+            var selectedPool = ConfigHandler.hikariDataSource;
+            var selectedType = ConfigHandler.databaseType;
+            String retainedPrefix = ConfigHandler.prefix;
+            lease = PurgeLease.acquire(selectedType, filter);
+            Consumer.OperationStartResult startResult = lease.result();
+            if (startResult != Consumer.OperationStartResult.STARTED) {
+                Phrase phrase = startResult == Consumer.OperationStartResult.PURGE_RUNNING ? Phrase.PURGE_IN_PROGRESS
+                        : startResult == Consumer.OperationStartResult.RELOAD_RUNNING ? Phrase.DATABASE_BUSY
+                                : startResult == Consumer.OperationStartResult.PERSISTENCE_HALTED ? Phrase.DATABASE_PERSISTENCE_HALTED : Phrase.ROLLBACK_IN_PROGRESS;
+                Chat.sendGlobalMessage(player, Phrase.build(phrase));
+                return;
+            }
+            if (selectedPool != ConfigHandler.hikariDataSource || selectedType != ConfigHandler.databaseType
+                    || !retainedPrefix.equals(ConfigHandler.prefix)) {
+                Chat.sendGlobalMessage(player, Phrase.build(Phrase.DATABASE_BUSY));
+                return;
+            }
+            activePurgeThread = Thread.currentThread();
+            requirePurgeNotCancelled();
+
             for (int i = 0; i <= 5; i++) {
                 requirePurgeNotCancelled();
-                connection = Database.openMaintenanceConnection(false);
+                connection = Database.openMaintenanceConnection(!lease.online());
                 if (connection != null) {
                     break;
                 }
@@ -613,27 +635,15 @@ public class PurgeCommand {
             }
 
             requirePurgeNotCancelled();
-            Consumer.OperationStartResult startResult = Consumer.claimPurge();
-            if (startResult != Consumer.OperationStartResult.STARTED) {
-                Phrase phrase = startResult == Consumer.OperationStartResult.PURGE_RUNNING ? Phrase.PURGE_IN_PROGRESS
-                        : startResult == Consumer.OperationStartResult.RELOAD_RUNNING ? Phrase.DATABASE_BUSY
-                                : startResult == Consumer.OperationStartResult.PERSISTENCE_HALTED ? Phrase.DATABASE_PERSISTENCE_HALTED : Phrase.ROLLBACK_IN_PROGRESS;
-                Chat.sendGlobalMessage(player, Phrase.build(phrase));
-                return;
-            }
-            purgeClaimed = true;
-            activePurgeThread = Thread.currentThread();
-            requirePurgeNotCancelled();
-
             announce.run();
 
-            boolean onlinePostgresPurge = ConfigHandler.databaseType != null
-                    && ConfigHandler.databaseType.isPostgreSQL()
-                    && PostgresPurgeExecutor.canRunOnline(filter);
+            boolean onlinePostgresPurge = lease.online();
 
             if (!onlinePostgresPurge) {
                 while (!Consumer.isPauseAcknowledged() && !Consumer.isPersistenceHalted()) {
-                    Thread.sleep(1);
+                    requirePurgeNotCancelled();
+                    if (!Consumer.isRunning()) throw new SQLException("Consumer stopped before exclusive purge");
+                    Thread.sleep(10);
                 }
                 if (Consumer.isPersistenceHalted()) {
                     Chat.sendGlobalMessage(player, Phrase.build(Phrase.DATABASE_BUSY));
@@ -643,8 +653,6 @@ public class PurgeCommand {
                 consumerPaused = true;
             }
             requirePurgeNotCancelled();
-
-            String retainedPrefix = ConfigHandler.prefix;
 
             try (AutoCloseable boundLock = Database.bindLockConnection(connection);
                     RelationalDatabaseLock.LeaseScope leaseScope = Database.beginInProcessLeaseWork()) {
@@ -693,10 +701,17 @@ public class PurgeCommand {
                     removed += deleteOrphanedEntityRows(connection, retainedPrefix, filter);
                 }
                 boolean pgDedupGcRan = false;
-                if (optimize && ConfigHandler.databaseType != null && ConfigHandler.databaseType.isPostgreSQL() && consumerPaused) {
-                    removed += PostgresPurgeExecutor.gcOrphanedDedupMaps(
-                            connection, ConfigHandler.databaseType, retainedPrefix, PurgeCommand::requirePurgeNotCancelled);
-                    pgDedupGcRan = true;
+                if (optimize && ConfigHandler.databaseType != null && ConfigHandler.databaseType.isPostgreSQL()) {
+                    // Only dictionary GC needs to exclude consumer transactions and invalidate their caches.
+                    if (!consumerPaused) Consumer.lockDatabaseMaintenanceInterruptibly();
+                    try {
+                        removed += PostgresPurgeExecutor.gcOrphanedDedupMaps(
+                                connection, ConfigHandler.databaseType, retainedPrefix, PurgeCommand::requirePurgeNotCancelled);
+                        pgDedupGcRan = true;
+                    }
+                    finally {
+                        if (!consumerPaused) Consumer.unlockDatabaseMaintenance();
+                    }
                 }
                 deletesCompleted = true;
                 if (optimize && ConfigHandler.databaseType != null) {
@@ -785,9 +800,7 @@ public class PurgeCommand {
             if (consumerPaused && resumePersistence && !Consumer.isPersistenceHalted()) {
                 Consumer.setMaintenancePaused(false);
             }
-            if (purgeClaimed) {
-                Consumer.releasePurge();
-            }
+            if (lease != null) lease.close();
             if (activePurgeThread == Thread.currentThread()) {
                 activePurgeStatement = null;
                 activePurgeThread = null;

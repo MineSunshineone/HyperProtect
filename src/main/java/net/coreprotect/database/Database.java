@@ -8,7 +8,6 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLIntegrityConstraintViolationException;
 import java.sql.Statement;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -20,13 +19,12 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
-import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.logging.Logger;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntSupplier;
+import java.util.logging.Logger;
 
 import org.bukkit.Location;
 import org.bukkit.Material;
@@ -39,13 +37,6 @@ import net.coreprotect.config.MemoryConfig;
 import net.coreprotect.consumer.Consumer;
 import net.coreprotect.consumer.Queue;
 import net.coreprotect.consumer.process.Process;
-import top.minesunshineone.hyperprotect.database.postgres.DeduplicationStore;
-import top.minesunshineone.hyperprotect.database.postgres.PostgresAdvisoryLock;
-import top.minesunshineone.hyperprotect.database.postgres.PostgresColdChunkMerge;
-import top.minesunshineone.hyperprotect.database.postgres.PostgresCopyWriteBatch;
-import top.minesunshineone.hyperprotect.database.postgres.PostgresPurgeExecutor;
-import top.minesunshineone.hyperprotect.database.postgres.PostgresRollbackState;
-import top.minesunshineone.hyperprotect.database.postgres.PostgresSchema;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.listener.player.InventoryChangeListener;
 import net.coreprotect.model.BlockGroup;
@@ -56,6 +47,15 @@ import net.coreprotect.utility.ErrorReporter;
 import net.coreprotect.utility.ItemUtils;
 import net.coreprotect.utility.OperationTiming;
 import net.coreprotect.utility.Throwables;
+
+import top.minesunshineone.hyperprotect.database.PurgeLease;
+import top.minesunshineone.hyperprotect.database.postgres.DeduplicationStore;
+import top.minesunshineone.hyperprotect.database.postgres.PostgresAdvisoryLock;
+import top.minesunshineone.hyperprotect.database.postgres.PostgresColdChunkMerge;
+import top.minesunshineone.hyperprotect.database.postgres.PostgresCopyWriteBatch;
+import top.minesunshineone.hyperprotect.database.postgres.PostgresPurgeExecutor;
+import top.minesunshineone.hyperprotect.database.postgres.PostgresRollbackState;
+import top.minesunshineone.hyperprotect.database.postgres.PostgresSchema;
 
 public class Database extends Queue {
 
@@ -1191,31 +1191,37 @@ public class Database extends Queue {
         if (!AUTO_PURGE_RUNNING.compareAndSet(false, true)) {
             return;
         }
-        try (Connection connection = openMaintenanceConnection(false)) {
-            if (connection == null) {
-                return;
-            }
-            long autoPurgeStart = System.nanoTime();
-            PostgresPurgeExecutor.PurgeSummary summary = runAutoPurge(
-                    connection,
-                    dbType,
-                    ConfigHandler.prefix,
-                    retentionSeconds,
-                    System.currentTimeMillis() / 1000L,
-                    () -> {
-                        if (!ConfigHandler.serverRunning || Thread.currentThread().isInterrupted()) {
-                            throw new InterruptedException("Scheduled auto-purge interrupted");
-                        }
-                    });
-            if (summary != null) {
-                long purged = summary.rowsDeleted() + summary.rollbackStateRowsDeleted() + summary.chunksOrPartitionsDropped();
-                if (purged > 0L) {
-                    ConfigHandler.autoPurgeRowsPurged.addAndGet(purged);
-                    LOGGER.info("[HyperProtect] Auto-purge completed: dropped " + summary.chunksOrPartitionsDropped()
-                            + " expired slices, deleted " + summary.rowsDeleted()
-                            + " event/meta rows and " + summary.rollbackStateRowsDeleted() + " rollback_state rows.");
+        long now = System.currentTimeMillis() / 1000L;
+        PurgeFilter filter = new PurgeFilter(0, now - retentionSeconds, 0, null, List.of(), List.of(), List.of(), false);
+        try (PurgeLease lease = PurgeLease.acquire(dbType, filter)) {
+            if (!lease.acquired() || !lease.online() || dbType != ConfigHandler.databaseType
+                    || global != Config.getGlobal() || !ConfigHandler.serverRunning) return;
+            try (Connection connection = openMaintenanceConnection(false)) {
+                if (connection == null) {
+                    return;
                 }
-                OperationTiming.reportConsole("auto-purge", autoPurgeStart);
+                long autoPurgeStart = System.nanoTime();
+                PostgresPurgeExecutor.PurgeSummary summary = runAutoPurge(
+                        connection,
+                        dbType,
+                        ConfigHandler.prefix,
+                        retentionSeconds,
+                        now,
+                        () -> {
+                            if (!ConfigHandler.serverRunning || Thread.currentThread().isInterrupted()) {
+                                throw new InterruptedException("Scheduled auto-purge interrupted");
+                            }
+                        });
+                if (summary != null) {
+                    long purged = summary.rowsDeleted() + summary.rollbackStateRowsDeleted() + summary.chunksOrPartitionsDropped();
+                    if (purged > 0L) {
+                        ConfigHandler.autoPurgeRowsPurged.addAndGet(purged);
+                        LOGGER.info("[HyperProtect] Auto-purge completed: dropped " + summary.chunksOrPartitionsDropped()
+                                + " expired slices, deleted " + summary.rowsDeleted()
+                                + " event/meta rows and " + summary.rollbackStateRowsDeleted() + " rollback_state rows.");
+                    }
+                    OperationTiming.reportConsole("auto-purge", autoPurgeStart);
+                }
             }
         }
         catch (InterruptedException interrupted) {

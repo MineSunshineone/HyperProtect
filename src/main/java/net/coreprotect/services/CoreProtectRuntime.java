@@ -1,36 +1,21 @@
 package net.coreprotect.services;
 
 import java.nio.file.Path;
-import java.sql.Array;
-import java.sql.Blob;
-import java.sql.CallableStatement;
-import java.sql.Clob;
 import java.sql.Connection;
-import java.sql.DatabaseMetaData;
-import java.sql.NClob;
-import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.sql.SQLClientInfoException;
 import java.sql.SQLException;
-import java.sql.SQLWarning;
-import java.sql.SQLXML;
-import java.sql.Savepoint;
-import java.sql.ShardingKey;
 import java.sql.Statement;
-import java.sql.Struct;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
@@ -44,8 +29,8 @@ import org.bukkit.command.CommandSender;
 import net.coreprotect.CoreProtect;
 import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
-import net.coreprotect.consumer.Consumer;
 import net.coreprotect.consumer.Consumer.OperationStartResult;
+import net.coreprotect.consumer.Consumer;
 import net.coreprotect.database.Database;
 import net.coreprotect.database.DatabaseType;
 import net.coreprotect.language.Phrase;
@@ -56,6 +41,8 @@ import net.coreprotect.utility.EntitySpawnTracking;
 import net.coreprotect.utility.ErrorReporter;
 import net.coreprotect.utility.Util;
 import net.coreprotect.utility.VersionUtils;
+
+import top.minesunshineone.hyperprotect.runtime.LeasedConnection;
 
 /**
  * Instance-scoped runtime coordinating lifecycle, read leases, operation claims,
@@ -98,8 +85,6 @@ public final class CoreProtectRuntime {
     private volatile boolean databaseReloadRunning;
     private volatile boolean reloadDatabaseCutoverStarted;
     private boolean databaseReloadBlockedForShutdown;
-    private boolean backgroundPurgeRunning;
-    private boolean backgroundPurgePausesPersistence;
     private boolean operationPaused;
     private boolean maintenancePaused;
     private boolean manualPause;
@@ -257,330 +242,6 @@ public final class CoreProtectRuntime {
         return new LeasedConnection(connection, lease);
     }
 
-    private static final class LeasedConnection implements Connection {
-
-        private final Connection delegate;
-        private final DatabaseReadLease lease;
-
-        private LeasedConnection(Connection delegate, DatabaseReadLease lease) {
-            this.delegate = delegate;
-            this.lease = lease;
-        }
-
-        @Override
-        public Statement createStatement() throws SQLException {
-            return delegate.createStatement();
-        }
-
-        @Override
-        public PreparedStatement prepareStatement(String sql) throws SQLException {
-            return delegate.prepareStatement(sql);
-        }
-
-        @Override
-        public CallableStatement prepareCall(String sql) throws SQLException {
-            return delegate.prepareCall(sql);
-        }
-
-        @Override
-        public String nativeSQL(String sql) throws SQLException {
-            return delegate.nativeSQL(sql);
-        }
-
-        @Override
-        public void setAutoCommit(boolean autoCommit) throws SQLException {
-            delegate.setAutoCommit(autoCommit);
-        }
-
-        @Override
-        public boolean getAutoCommit() throws SQLException {
-            return delegate.getAutoCommit();
-        }
-
-        @Override
-        public void commit() throws SQLException {
-            delegate.commit();
-        }
-
-        @Override
-        public void rollback() throws SQLException {
-            delegate.rollback();
-        }
-
-        @Override
-        public void close() throws SQLException {
-            try {
-                delegate.close();
-            }
-            finally {
-                lease.close();
-            }
-        }
-
-        @Override
-        public boolean isClosed() throws SQLException {
-            return delegate.isClosed();
-        }
-
-        @Override
-        public DatabaseMetaData getMetaData() throws SQLException {
-            return delegate.getMetaData();
-        }
-
-        @Override
-        public void setReadOnly(boolean readOnly) throws SQLException {
-            delegate.setReadOnly(readOnly);
-        }
-
-        @Override
-        public boolean isReadOnly() throws SQLException {
-            return delegate.isReadOnly();
-        }
-
-        @Override
-        public void setCatalog(String catalog) throws SQLException {
-            delegate.setCatalog(catalog);
-        }
-
-        @Override
-        public String getCatalog() throws SQLException {
-            return delegate.getCatalog();
-        }
-
-        @Override
-        public void setTransactionIsolation(int level) throws SQLException {
-            delegate.setTransactionIsolation(level);
-        }
-
-        @Override
-        public int getTransactionIsolation() throws SQLException {
-            return delegate.getTransactionIsolation();
-        }
-
-        @Override
-        public SQLWarning getWarnings() throws SQLException {
-            return delegate.getWarnings();
-        }
-
-        @Override
-        public void clearWarnings() throws SQLException {
-            delegate.clearWarnings();
-        }
-
-        @Override
-        public Statement createStatement(int resultSetType, int resultSetConcurrency) throws SQLException {
-            return delegate.createStatement(resultSetType, resultSetConcurrency);
-        }
-
-        @Override
-        public PreparedStatement prepareStatement(String sql, int resultSetType, int resultSetConcurrency) throws SQLException {
-            return delegate.prepareStatement(sql, resultSetType, resultSetConcurrency);
-        }
-
-        @Override
-        public CallableStatement prepareCall(String sql, int resultSetType, int resultSetConcurrency) throws SQLException {
-            return delegate.prepareCall(sql, resultSetType, resultSetConcurrency);
-        }
-
-        @Override
-        public Map<String, Class<?>> getTypeMap() throws SQLException {
-            return delegate.getTypeMap();
-        }
-
-        @Override
-        public void setTypeMap(Map<String, Class<?>> map) throws SQLException {
-            delegate.setTypeMap(map);
-        }
-
-        @Override
-        public void setHoldability(int holdability) throws SQLException {
-            delegate.setHoldability(holdability);
-        }
-
-        @Override
-        public int getHoldability() throws SQLException {
-            return delegate.getHoldability();
-        }
-
-        @Override
-        public Savepoint setSavepoint() throws SQLException {
-            return delegate.setSavepoint();
-        }
-
-        @Override
-        public Savepoint setSavepoint(String name) throws SQLException {
-            return delegate.setSavepoint(name);
-        }
-
-        @Override
-        public void rollback(Savepoint savepoint) throws SQLException {
-            delegate.rollback(savepoint);
-        }
-
-        @Override
-        public void releaseSavepoint(Savepoint savepoint) throws SQLException {
-            delegate.releaseSavepoint(savepoint);
-        }
-
-        @Override
-        public Statement createStatement(int resultSetType, int resultSetConcurrency, int resultSetHoldability) throws SQLException {
-            return delegate.createStatement(resultSetType, resultSetConcurrency, resultSetHoldability);
-        }
-
-        @Override
-        public PreparedStatement prepareStatement(String sql, int resultSetType, int resultSetConcurrency, int resultSetHoldability) throws SQLException {
-            return delegate.prepareStatement(sql, resultSetType, resultSetConcurrency, resultSetHoldability);
-        }
-
-        @Override
-        public CallableStatement prepareCall(String sql, int resultSetType, int resultSetConcurrency, int resultSetHoldability) throws SQLException {
-            return delegate.prepareCall(sql, resultSetType, resultSetConcurrency, resultSetHoldability);
-        }
-
-        @Override
-        public PreparedStatement prepareStatement(String sql, int autoGeneratedKeys) throws SQLException {
-            return delegate.prepareStatement(sql, autoGeneratedKeys);
-        }
-
-        @Override
-        public PreparedStatement prepareStatement(String sql, int[] columnIndexes) throws SQLException {
-            return delegate.prepareStatement(sql, columnIndexes);
-        }
-
-        @Override
-        public PreparedStatement prepareStatement(String sql, String[] columnNames) throws SQLException {
-            return delegate.prepareStatement(sql, columnNames);
-        }
-
-        @Override
-        public Clob createClob() throws SQLException {
-            return delegate.createClob();
-        }
-
-        @Override
-        public Blob createBlob() throws SQLException {
-            return delegate.createBlob();
-        }
-
-        @Override
-        public NClob createNClob() throws SQLException {
-            return delegate.createNClob();
-        }
-
-        @Override
-        public SQLXML createSQLXML() throws SQLException {
-            return delegate.createSQLXML();
-        }
-
-        @Override
-        public boolean isValid(int timeout) throws SQLException {
-            return delegate.isValid(timeout);
-        }
-
-        @Override
-        public void setClientInfo(String name, String value) throws SQLClientInfoException {
-            delegate.setClientInfo(name, value);
-        }
-
-        @Override
-        public void setClientInfo(Properties properties) throws SQLClientInfoException {
-            delegate.setClientInfo(properties);
-        }
-
-        @Override
-        public String getClientInfo(String name) throws SQLException {
-            return delegate.getClientInfo(name);
-        }
-
-        @Override
-        public Properties getClientInfo() throws SQLException {
-            return delegate.getClientInfo();
-        }
-
-        @Override
-        public Array createArrayOf(String typeName, Object[] elements) throws SQLException {
-            return delegate.createArrayOf(typeName, elements);
-        }
-
-        @Override
-        public Struct createStruct(String typeName, Object[] attributes) throws SQLException {
-            return delegate.createStruct(typeName, attributes);
-        }
-
-        @Override
-        public void setSchema(String schema) throws SQLException {
-            delegate.setSchema(schema);
-        }
-
-        @Override
-        public String getSchema() throws SQLException {
-            return delegate.getSchema();
-        }
-
-        @Override
-        public void abort(Executor executor) throws SQLException {
-            try {
-                delegate.abort(executor);
-            }
-            finally {
-                lease.close();
-            }
-        }
-
-        @Override
-        public void setNetworkTimeout(Executor executor, int milliseconds) throws SQLException {
-            delegate.setNetworkTimeout(executor, milliseconds);
-        }
-
-        @Override
-        public int getNetworkTimeout() throws SQLException {
-            return delegate.getNetworkTimeout();
-        }
-
-        @Override
-        public void beginRequest() throws SQLException {
-            delegate.beginRequest();
-        }
-
-        @Override
-        public void endRequest() throws SQLException {
-            delegate.endRequest();
-        }
-
-        @Override
-        public boolean setShardingKeyIfValid(ShardingKey shardingKey, ShardingKey superShardingKey, int timeout) throws SQLException {
-            return delegate.setShardingKeyIfValid(shardingKey, superShardingKey, timeout);
-        }
-
-        @Override
-        public boolean setShardingKeyIfValid(ShardingKey shardingKey, int timeout) throws SQLException {
-            return delegate.setShardingKeyIfValid(shardingKey, timeout);
-        }
-
-        @Override
-        public void setShardingKey(ShardingKey shardingKey, ShardingKey superShardingKey) throws SQLException {
-            delegate.setShardingKey(shardingKey, superShardingKey);
-        }
-
-        @Override
-        public void setShardingKey(ShardingKey shardingKey) throws SQLException {
-            delegate.setShardingKey(shardingKey);
-        }
-
-        @Override
-        public <T> T unwrap(Class<T> iface) throws SQLException {
-            if (iface.isInstance(this)) {
-                return iface.cast(this);
-            }
-            return delegate.unwrap(iface);
-        }
-
-        @Override
-        public boolean isWrapperFor(Class<?> iface) throws SQLException {
-            return iface.isInstance(this) || delegate.isWrapperFor(iface);
-        }
-    }
-
     public static boolean checkCommandReadiness(CommandSender sender, boolean requiresServer) {
         if (!hasBoundActiveRuntime()) {
             return true;
@@ -679,8 +340,6 @@ public final class CoreProtectRuntime {
             retainedDatabaseLockTarget = null;
             databaseReloadPaused = false;
             databaseReloadRunning = false;
-            backgroundPurgeRunning = false;
-            backgroundPurgePausesPersistence = false;
             operationPaused = false;
             maintenancePaused = false;
             manualPause = false;
@@ -755,8 +414,6 @@ public final class CoreProtectRuntime {
             databaseReloadPaused = false;
             databaseReloadRunning = false;
             databaseReloadBlockedForShutdown = false;
-            backgroundPurgeRunning = false;
-            backgroundPurgePausesPersistence = false;
             operationPaused = false;
             maintenancePaused = false;
             manualPause = false;
@@ -1071,7 +728,7 @@ public final class CoreProtectRuntime {
                     || operationGate.activeMaintenanceKind == MaintenanceKind.RECOVERY) {
                 return new ClaimOutcome(null, OperationStartResult.RELOAD_RUNNING);
             }
-            if (isEffectivePurgeRunningLocked() || isEffectiveBackgroundPurgeRunningLocked()
+            if (isEffectivePurgeRunningLocked() || isBackgroundPurgeRunning()
                     || operationGate.activeMaintenanceKind == MaintenanceKind.PURGE
                     || operationGate.activeMaintenanceKind == MaintenanceKind.BACKGROUND_PURGE) {
                 return new ClaimOutcome(null, OperationStartResult.PURGE_RUNNING);
@@ -1147,9 +804,6 @@ public final class CoreProtectRuntime {
                         ConfigHandler.purgeRunning = true;
                     }
                 }
-                else if (kind == MaintenanceKind.BACKGROUND_PURGE) {
-                    backgroundPurgeRunning = true;
-                }
                 else if (kind == MaintenanceKind.MIGRATION) {
                     commandBusyState.setMigrationRunning(true);
                     if (syncLegacyGlobals) {
@@ -1189,7 +843,7 @@ public final class CoreProtectRuntime {
         if (isEffectiveDatabaseReloadRunningLocked()) {
             return OperationStartResult.RELOAD_RUNNING;
         }
-        if (isEffectivePurgeRunningLocked() || isEffectiveBackgroundPurgeRunningLocked()) {
+        if (isEffectivePurgeRunningLocked() || isBackgroundPurgeRunning()) {
             return OperationStartResult.PURGE_RUNNING;
         }
         if (kind != MaintenanceKind.RELOAD && kind != MaintenanceKind.RECOVERY
@@ -1263,6 +917,7 @@ public final class CoreProtectRuntime {
         synchronized (operationMonitor) {
             if (databaseReopenRequired || isEffectiveDatabaseReloadPausedLocked() || isEffectivePersistenceHaltedLocked()
                     || commandBusyState.isConverterRunning() || commandBusyState.isMigrationRunning() || isEffectivePurgeRunningLocked()
+                    || isBackgroundPurgeRunning()
                     || (syncLegacyGlobals && (ConfigHandler.converterRunning || ConfigHandler.migrationRunning))) {
                 return false;
             }
@@ -1281,6 +936,7 @@ public final class CoreProtectRuntime {
             }
             if (databaseReopenRequired || isEffectiveDatabaseReloadPausedLocked() || isEffectivePersistenceHaltedLocked()
                     || commandBusyState.isConverterRunning() || commandBusyState.isMigrationRunning() || isEffectivePurgeRunningLocked()
+                    || isBackgroundPurgeRunning()
                     || (syncLegacyGlobals && (ConfigHandler.converterRunning || ConfigHandler.migrationRunning))) {
                 return ConsumerPauseResult.BUSY;
             }
@@ -1387,10 +1043,7 @@ public final class CoreProtectRuntime {
                         return OperationStartResult.INTERRUPTED;
                     }
                 }
-                if (background) {
-                    backgroundPurgeRunning = true;
-                }
-                else {
+                if (!background) {
                     commandBusyState.setPurgeRunning(true);
                 }
                 operationGate.maintenanceClaimed = true;
@@ -1464,7 +1117,8 @@ public final class CoreProtectRuntime {
         if (isEffectivePersistenceHaltedLocked()) {
             return OperationStartResult.PERSISTENCE_HALTED;
         }
-        if (databaseReopenRequired) {
+        if (databaseReopenRequired || commandBusyState.isConverterRunning() || commandBusyState.isMigrationRunning()
+                || (syncLegacyGlobals && (ConfigHandler.converterRunning || ConfigHandler.migrationRunning))) {
             return OperationStartResult.RELOAD_RUNNING;
         }
         if (operationGate.maintenanceClaimed) {
@@ -1479,10 +1133,7 @@ public final class CoreProtectRuntime {
     public void endLegacyPurge(boolean background) {
         boolean finishDeferred;
         synchronized (operationMonitor) {
-            if (background) {
-                backgroundPurgeRunning = false;
-            }
-            else {
+            if (!background) {
                 commandBusyState.setPurgeRunning(false);
             }
             if (operationGate.activeMaintenanceKind == (background ? MaintenanceKind.BACKGROUND_PURGE : MaintenanceKind.PURGE)) {
@@ -1585,8 +1236,6 @@ public final class CoreProtectRuntime {
             databaseReloadRunning = false;
             databaseReopenRequired = false;
             retainedDatabaseLockTarget = null;
-            backgroundPurgeRunning = false;
-            backgroundPurgePausesPersistence = false;
             operationGate.openAdmission();
             operationGate.maintenanceClaimed = false;
             operationGate.maintenanceDrainWaiters = 0;
@@ -2663,8 +2312,9 @@ public final class CoreProtectRuntime {
         return commandBusyState.isPurgeRunning() || (syncLegacyGlobals && ConfigHandler.purgeRunning);
     }
 
-    private boolean isEffectiveBackgroundPurgeRunningLocked() {
-        return backgroundPurgeRunning || (syncLegacyGlobals && Consumer.isLegacyBackgroundPurgeRunning());
+    /** Lock-free observation for the consumer and shutdown path; all transitions own operationMonitor. */
+    public boolean isBackgroundPurgeRunning() {
+        return operationGate.activeMaintenanceKind == MaintenanceKind.BACKGROUND_PURGE;
     }
 
     private enum OperationKind {
@@ -2705,7 +2355,7 @@ public final class CoreProtectRuntime {
         private volatile boolean admissionClosed = true;
         private boolean maintenanceClaimed;
         private int maintenanceDrainWaiters;
-        private MaintenanceKind activeMaintenanceKind;
+        private volatile MaintenanceKind activeMaintenanceKind;
         private int activeDatabaseReads;
         private int activeRollbackOperations;
         private final Set<String> activeRollbackOwners = new HashSet<>();
@@ -2944,9 +2594,6 @@ public final class CoreProtectRuntime {
                         if (syncLegacyGlobals) {
                             ConfigHandler.purgeRunning = false;
                         }
-                    }
-                    else if (maintenanceKind == MaintenanceKind.BACKGROUND_PURGE) {
-                        backgroundPurgeRunning = false;
                     }
                     else if (maintenanceKind == MaintenanceKind.MIGRATION) {
                         commandBusyState.setMigrationRunning(false);
