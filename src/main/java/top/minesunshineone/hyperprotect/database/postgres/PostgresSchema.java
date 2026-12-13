@@ -5,7 +5,6 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Savepoint;
 import java.sql.Statement;
-import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -44,7 +43,7 @@ import net.coreprotect.language.Phrase;
  */
 public final class PostgresSchema {
 
-    private static final Logger LOGGER = Logger.getLogger("HyperProtect");
+    static final Logger LOGGER = Logger.getLogger("HyperProtect");
 
     public static final long DEFAULT_LARGE_CHUNK_SECONDS = 86_400L; // 24 hours (block)
     public static final long DEFAULT_MEDIUM_CHUNK_SECONDS = 259_200L; // 3 days (container, item)
@@ -155,7 +154,7 @@ public final class PostgresSchema {
         }
     }
 
-    private static final DateTimeFormatter PARTITION_SUFFIX_FMT =
+    static final DateTimeFormatter PARTITION_SUFFIX_FMT =
             DateTimeFormatter.ofPattern("yyyyMMdd_HHmm").withZone(ZoneOffset.UTC);
 
     /**
@@ -638,610 +637,6 @@ public final class PostgresSchema {
     }
 
     /**
-     * Generates all core DDL statements (sequences, event tables, dimension tables, deduplication tables,
-     * rollback override table, and standard indexes) for the specified effective PG mode.
-     */
-    public static List<String> buildCoreDdlStatements(String prefix, DatabaseType effectiveMode, SchemaOptions options) {
-        String p = validatePrefix(prefix);
-        boolean nativePartitioned = effectiveMode == DatabaseType.POSTGRESQL;
-        String partitionClause = nativePartitioned ? " PARTITION BY RANGE (time)" : "";
-
-        List<String> ddl = new ArrayList<>(64);
-
-        // 1. Hi-Lo sequences (INCREMENT BY 1000) for client-side rowid allocation (COPY BINARY friendly)
-        for (String table : ALL_EVENT_TABLES) {
-            ddl.add("CREATE SEQUENCE IF NOT EXISTS " + p + table + "_rowid_seq AS BIGINT INCREMENT BY "
-                    + PostgresHiLoSequence.DEFAULT_INCREMENT + " START WITH "
-                    + PostgresHiLoSequence.DEFAULT_INCREMENT + " CACHE 1");
-        }
-
-        // 2. High-volume spatial event tables (100% Append-Only; 128x128 spatial grid columns;
-        //    8B -> 4B -> 2B -> varlena tuple alignment packing with fixed-width columns before BYTEA/TEXT)
-        ddl.add("CREATE TABLE IF NOT EXISTS " + p + "block ("
-                + "rowid BIGINT NOT NULL DEFAULT nextval('" + p + "block_rowid_seq'), "
-                + "time BIGINT NOT NULL, "
-                + "meta_id BIGINT, "
-                + "\"user\" INTEGER NOT NULL, "
-                + "x INTEGER NOT NULL, "
-                + "y INTEGER NOT NULL, "
-                + "z INTEGER NOT NULL, "
-                + "grid_x INTEGER GENERATED ALWAYS AS (x >> 7) STORED, "
-                + "grid_z INTEGER GENERATED ALWAYS AS (z >> 7) STORED, "
-                + "type INTEGER NOT NULL, "
-                + "state_id INTEGER NOT NULL DEFAULT 0, "
-                + "data INTEGER NOT NULL DEFAULT 0, "
-                + "wid SMALLINT NOT NULL, "
-                + "action SMALLINT NOT NULL, "
-                + "rolled_back SMALLINT NOT NULL DEFAULT 0, "
-                + "meta BYTEA COMPRESSION lz4, "
-                + "blockdata BYTEA COMPRESSION lz4, "
-                + "PRIMARY KEY (time, rowid)"
-                + ")" + partitionClause);
-
-        ddl.add("CREATE TABLE IF NOT EXISTS " + p + "container ("
-                + "rowid BIGINT NOT NULL DEFAULT nextval('" + p + "container_rowid_seq'), "
-                + "time BIGINT NOT NULL, "
-                + "meta_id BIGINT, "
-                + "\"user\" INTEGER NOT NULL, "
-                + "x INTEGER NOT NULL, "
-                + "y INTEGER NOT NULL, "
-                + "z INTEGER NOT NULL, "
-                + "grid_x INTEGER GENERATED ALWAYS AS (x >> 7) STORED, "
-                + "grid_z INTEGER GENERATED ALWAYS AS (z >> 7) STORED, "
-                + "type INTEGER NOT NULL, "
-                + "data INTEGER NOT NULL DEFAULT 0, "
-                + "amount INTEGER NOT NULL, "
-                + "wid SMALLINT NOT NULL, "
-                + "action SMALLINT NOT NULL, "
-                + "rolled_back SMALLINT NOT NULL DEFAULT 0, "
-                + "metadata BYTEA COMPRESSION lz4, "
-                + "PRIMARY KEY (time, rowid)"
-                + ")" + partitionClause);
-
-        ddl.add("CREATE TABLE IF NOT EXISTS " + p + "entity_container ("
-                + "rowid BIGINT NOT NULL DEFAULT nextval('" + p + "entity_container_rowid_seq'), "
-                + "time BIGINT NOT NULL, "
-                + "meta_id BIGINT, "
-                + "\"user\" INTEGER NOT NULL, "
-                + "entity_spawn_rowid INTEGER NOT NULL, "
-                + "x INTEGER NOT NULL, "
-                + "y INTEGER NOT NULL, "
-                + "z INTEGER NOT NULL, "
-                + "grid_x INTEGER GENERATED ALWAYS AS (x >> 7) STORED, "
-                + "grid_z INTEGER GENERATED ALWAYS AS (z >> 7) STORED, "
-                + "type INTEGER NOT NULL, "
-                + "data INTEGER NOT NULL DEFAULT 0, "
-                + "amount INTEGER NOT NULL, "
-                + "wid SMALLINT NOT NULL, "
-                + "action SMALLINT NOT NULL, "
-                + "rolled_back SMALLINT NOT NULL DEFAULT 0, "
-                + "metadata BYTEA COMPRESSION lz4, "
-                + "PRIMARY KEY (time, rowid)"
-                + ")" + partitionClause);
-
-        ddl.add("CREATE TABLE IF NOT EXISTS " + p + "item ("
-                + "rowid BIGINT NOT NULL DEFAULT nextval('" + p + "item_rowid_seq'), "
-                + "time BIGINT NOT NULL, "
-                + "meta_id BIGINT, "
-                + "\"user\" INTEGER NOT NULL, "
-                + "x INTEGER NOT NULL, "
-                + "y INTEGER NOT NULL, "
-                + "z INTEGER NOT NULL, "
-                + "grid_x INTEGER GENERATED ALWAYS AS (x >> 7) STORED, "
-                + "grid_z INTEGER GENERATED ALWAYS AS (z >> 7) STORED, "
-                + "type INTEGER NOT NULL, "
-                + "amount INTEGER NOT NULL, "
-                + "wid SMALLINT NOT NULL, "
-                + "action SMALLINT NOT NULL, "
-                + "rolled_back SMALLINT NOT NULL DEFAULT 0, "
-                + "data BYTEA COMPRESSION lz4, "
-                + "PRIMARY KEY (time, rowid)"
-                + ")" + partitionClause);
-
-        // 3. Medium/small append-only event tables (7d chunk / partition; alignment-packed)
-        ddl.add("CREATE TABLE IF NOT EXISTS " + p + "entity_interaction ("
-                + "rowid BIGINT NOT NULL DEFAULT nextval('" + p + "entity_interaction_rowid_seq'), "
-                + "time BIGINT NOT NULL, "
-                + "\"user\" INTEGER NOT NULL, "
-                + "entity_spawn_rowid INTEGER NOT NULL, "
-                + "x INTEGER NOT NULL, "
-                + "y INTEGER NOT NULL, "
-                + "z INTEGER NOT NULL, "
-                + "type INTEGER NOT NULL, "
-                + "wid SMALLINT NOT NULL, "
-                + "action SMALLINT NOT NULL, "
-                + "rolled_back SMALLINT NOT NULL DEFAULT 0, "
-                + "metadata BYTEA COMPRESSION lz4, "
-                + "PRIMARY KEY (time, rowid)"
-                + ")" + partitionClause);
-
-        ddl.add("CREATE TABLE IF NOT EXISTS " + p + "chat ("
-                + "rowid BIGINT NOT NULL DEFAULT nextval('" + p + "chat_rowid_seq'), "
-                + "time BIGINT NOT NULL, "
-                + "\"user\" INTEGER NOT NULL, "
-                + "x INTEGER NOT NULL, "
-                + "y INTEGER NOT NULL, "
-                + "z INTEGER NOT NULL, "
-                + "wid SMALLINT NOT NULL, "
-                + "message TEXT NOT NULL, "
-                + "PRIMARY KEY (time, rowid)"
-                + ")" + partitionClause);
-
-        ddl.add("CREATE TABLE IF NOT EXISTS " + p + "command ("
-                + "rowid BIGINT NOT NULL DEFAULT nextval('" + p + "command_rowid_seq'), "
-                + "time BIGINT NOT NULL, "
-                + "\"user\" INTEGER NOT NULL, "
-                + "x INTEGER NOT NULL, "
-                + "y INTEGER NOT NULL, "
-                + "z INTEGER NOT NULL, "
-                + "wid SMALLINT NOT NULL, "
-                + "message TEXT NOT NULL, "
-                + "PRIMARY KEY (time, rowid)"
-                + ")" + partitionClause);
-
-        ddl.add("CREATE TABLE IF NOT EXISTS " + p + "session ("
-                + "rowid BIGINT NOT NULL DEFAULT nextval('" + p + "session_rowid_seq'), "
-                + "time BIGINT NOT NULL, "
-                + "\"user\" INTEGER NOT NULL, "
-                + "x INTEGER NOT NULL, "
-                + "y INTEGER NOT NULL, "
-                + "z INTEGER NOT NULL, "
-                + "wid SMALLINT NOT NULL, "
-                + "action SMALLINT NOT NULL, "
-                + "PRIMARY KEY (time, rowid)"
-                + ")" + partitionClause);
-
-        // co_sign: 8 inefficient line_1..line_8 prefix indexes intentionally omitted
-        ddl.add("CREATE TABLE IF NOT EXISTS " + p + "sign ("
-                + "rowid BIGINT NOT NULL DEFAULT nextval('" + p + "sign_rowid_seq'), "
-                + "time BIGINT NOT NULL, "
-                + "\"user\" INTEGER NOT NULL, "
-                + "x INTEGER NOT NULL, "
-                + "y INTEGER NOT NULL, "
-                + "z INTEGER NOT NULL, "
-                + "color INTEGER NOT NULL DEFAULT 0, "
-                + "color_secondary INTEGER NOT NULL DEFAULT 0, "
-                + "wid SMALLINT NOT NULL, "
-                + "action SMALLINT NOT NULL, "
-                + "data SMALLINT NOT NULL DEFAULT 0, "
-                + "waxed SMALLINT NOT NULL DEFAULT 0, "
-                + "face SMALLINT NOT NULL DEFAULT 0, "
-                + "rolled_back SMALLINT NOT NULL DEFAULT 0, "
-                + "line_1 TEXT, line_2 TEXT, line_3 TEXT, line_4 TEXT, "
-                + "line_5 TEXT, line_6 TEXT, line_7 TEXT, line_8 TEXT, "
-                + "PRIMARY KEY (time, rowid)"
-                + ")" + partitionClause);
-
-        // 4. Plan B Rollback Override Table (keeps all event tables 100% Append-Only!)
-        ddl.add("CREATE TABLE IF NOT EXISTS " + p + "rollback_state ("
-                + "table_id SMALLINT NOT NULL, "
-                + "event_rowid BIGINT NOT NULL, "
-                + "event_time BIGINT NOT NULL, "
-                + "rolled_back SMALLINT NOT NULL CHECK (rolled_back IN (1, 2, 3)), "
-                + "PRIMARY KEY (table_id, event_rowid)"
-                + ")");
-
-        // 5. Three lossless content-addressed deduplication tables
-        ddl.add("CREATE TABLE IF NOT EXISTS " + p + "blockstate_map ("
-                + "id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, "
-                + "state_hash BYTEA NOT NULL UNIQUE, "
-                + "material_id INTEGER NOT NULL DEFAULT 0, "
-                + "state_str TEXT NOT NULL"
-                + ")");
-
-        ddl.add("CREATE TABLE IF NOT EXISTS " + p + "item_meta_map ("
-                + "id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, "
-                + "meta_hash BYTEA NOT NULL UNIQUE, "
-                + "data BYTEA NOT NULL"
-                + ")");
-
-        ddl.add("CREATE TABLE IF NOT EXISTS " + p + "skull_profile_map ("
-                + "id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, "
-                + "profile_hash BYTEA NOT NULL UNIQUE, "
-                + "owner TEXT, "
-                + "skin_raw BYTEA"
-                + ")");
-
-        // 6. Mutable live-entity tracking & OLTP dimension tables
-        ddl.add("CREATE TABLE IF NOT EXISTS " + p + "entity ("
-                + "rowid INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, "
-                + "time BIGINT NOT NULL, "
-                + "data BYTEA COMPRESSION lz4"
-                + ")");
-
-        ddl.add("CREATE TABLE IF NOT EXISTS " + p + "entity_spawn ("
-                + "time BIGINT NOT NULL, "
-                + "block_rowid BIGINT, "
-                + "origin_x DOUBLE PRECISION NOT NULL, "
-                + "origin_y DOUBLE PRECISION NOT NULL, "
-                + "origin_z DOUBLE PRECISION NOT NULL, "
-                + "x DOUBLE PRECISION NOT NULL, "
-                + "y DOUBLE PRECISION NOT NULL, "
-                + "z DOUBLE PRECISION NOT NULL, "
-                + "rowid INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, "
-                + "kill_rowid INTEGER UNIQUE, "
-                + "yaw REAL NOT NULL, "
-                + "pitch REAL NOT NULL, "
-                + "wid SMALLINT NOT NULL, "
-                + "current_wid SMALLINT NOT NULL, "
-                + "removed SMALLINT NOT NULL DEFAULT 0, "
-                + "uuid UUID NOT NULL UNIQUE, "
-                + "data BYTEA COMPRESSION lz4"
-                + ")");
-
-        ddl.add("CREATE TABLE IF NOT EXISTS " + p + "skull ("
-                + "rowid INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, "
-                + "time BIGINT NOT NULL, "
-                + "owner TEXT, "
-                + "skin TEXT, "
-                + "profile_id INTEGER"
-                + ")");
-
-        ddl.add("CREATE TABLE IF NOT EXISTS " + p + "user ("
-                + "rowid INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, "
-                + "time BIGINT NOT NULL, "
-                + "\"user\" VARCHAR(100) NOT NULL, "
-                + "uuid VARCHAR(64)"
-                + ")");
-
-        ddl.add("CREATE TABLE IF NOT EXISTS " + p + "username_log ("
-                + "rowid INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, "
-                + "time BIGINT NOT NULL, "
-                + "uuid VARCHAR(64) NOT NULL, "
-                + "\"user\" VARCHAR(100) NOT NULL"
-                + ")");
-
-        ddl.add("CREATE TABLE IF NOT EXISTS " + p + "art_map ("
-                + "rowid INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, "
-                + "id INTEGER NOT NULL UNIQUE, "
-                + "art TEXT NOT NULL"
-                + ")");
-
-        ddl.add("CREATE TABLE IF NOT EXISTS " + p + "entity_map ("
-                + "rowid INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, "
-                + "id INTEGER NOT NULL UNIQUE, "
-                + "entity VARCHAR(255) NOT NULL"
-                + ")");
-
-        ddl.add("CREATE TABLE IF NOT EXISTS " + p + "material_map ("
-                + "rowid INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, "
-                + "id INTEGER NOT NULL UNIQUE, "
-                + "material VARCHAR(255) NOT NULL"
-                + ")");
-
-        ddl.add("CREATE TABLE IF NOT EXISTS " + p + "blockdata_map ("
-                + "rowid INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, "
-                + "id INTEGER NOT NULL UNIQUE, "
-                + "data_hash CHAR(64) NOT NULL UNIQUE, "
-                + "data TEXT NOT NULL"
-                + ")");
-
-        ddl.add("CREATE TABLE IF NOT EXISTS " + p + "world ("
-                + "rowid INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, "
-                + "id INTEGER NOT NULL UNIQUE, "
-                + "world VARCHAR(255) NOT NULL"
-                + ")");
-
-        ddl.add("CREATE TABLE IF NOT EXISTS " + p + "schema_migrations (name TEXT PRIMARY KEY)");
-        ddl.add("CREATE TABLE IF NOT EXISTS " + p + "version ("
-                + "rowid INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, "
-                + "time BIGINT NOT NULL, "
-                + "version VARCHAR(64) NOT NULL"
-                + ")");
-
-        ddl.add("CREATE TABLE IF NOT EXISTS " + p + "database_lock ("
-                + "rowid INTEGER PRIMARY KEY, "
-                + "status SMALLINT NOT NULL DEFAULT 0, "
-                + "time BIGINT NOT NULL DEFAULT 0"
-                + ")");
-
-        if (options.createIndexes()) {
-            ddl.addAll(buildStandardIndexStatements(p));
-        }
-
-        return ddl;
-    }
-
-    /**
-     * Generates unified spatial &amp; secondary indexes across all PG tables.
-     * Spatial index column order is strictly {@code (wid, x, z, y, time DESC, rowid DESC)}.
-     * Grid indexes include {@code (x, y, z)} for heap-free, sort-free radius scans.
-     * Redundant per-event {@code _rowid_idx} and full-table {@code rolled_back} indexes are omitted.
-     */
-    public static List<String> buildStandardIndexStatements(String prefix) {
-        String p = validatePrefix(prefix);
-        List<String> idx = new ArrayList<>(48);
-
-        // co_block: spatial (wid, x, z, y, time DESC, rowid DESC) for point inspector, covering grid
-        // (wid, grid_x, grid_z, time DESC, rowid DESC) INCLUDE (x, y, z) for heap-free sort-free radius scans,
-        // plus user, type, partial rare-action index (a:click=2, a:kill=3, a:spawn=13), and block_rowid_idx
-        // for untimed entity_spawn.block_rowid orphan-purge & fallback lookups.
-        // Redundant (time DESC) and the other 5 event _rowid_idx are omitted because PRIMARY KEY (time, rowid) covers them.
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "block_spatial_idx ON " + p + "block (wid, x, z, y, time DESC, rowid DESC)");
-        idx.add(buildGridCoveringIndexDdl(p, "block"));
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "block_user_idx ON " + p + "block (\"user\", time DESC, rowid DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "block_type_idx ON " + p + "block (type, time DESC, rowid DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "block_rare_action_idx ON " + p + "block (action, time DESC, rowid DESC) WHERE action IN (2, 3, 13)");
-        idx.add(buildBlockRowidIndexDdl(p));
-
-        // co_container
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "container_spatial_idx ON " + p + "container (wid, x, z, y, time DESC, rowid DESC)");
-        idx.add(buildGridCoveringIndexDdl(p, "container"));
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "container_user_idx ON " + p + "container (\"user\", time DESC, rowid DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "container_type_idx ON " + p + "container (type, time DESC, rowid DESC)");
-
-        // co_entity_container
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_container_spatial_idx ON " + p + "entity_container (wid, x, z, y, time DESC, rowid DESC)");
-        idx.add(buildGridCoveringIndexDdl(p, "entity_container"));
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_container_spawn_idx ON " + p + "entity_container (entity_spawn_rowid, time DESC, rowid DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_container_user_idx ON " + p + "entity_container (\"user\", time DESC, rowid DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_container_type_idx ON " + p + "entity_container (type, time DESC, rowid DESC)");
-
-        // co_item
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "item_spatial_idx ON " + p + "item (wid, x, z, y, time DESC, rowid DESC)");
-        idx.add(buildGridCoveringIndexDdl(p, "item"));
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "item_user_idx ON " + p + "item (\"user\", time DESC, rowid DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "item_type_idx ON " + p + "item (type, time DESC, rowid DESC)");
-
-        // co_entity_interaction
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_interaction_spatial_idx ON " + p + "entity_interaction (wid, x, z, y, time DESC, rowid DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_interaction_spawn_idx ON " + p + "entity_interaction (entity_spawn_rowid, time DESC, rowid DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_interaction_user_idx ON " + p + "entity_interaction (\"user\", time DESC, rowid DESC)");
-
-        // co_chat & co_command (prefix index serves LOWER(LEFT(message, 64)) LIKE LOWER(...) queries without extensions)
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "chat_user_idx ON " + p + "chat (\"user\", time DESC, rowid DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "chat_spatial_idx ON " + p + "chat (wid, x, z, y, time DESC, rowid DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "chat_msg_prefix_idx ON " + p + "chat (LOWER(LEFT(message, 64)) text_pattern_ops, time DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "command_user_idx ON " + p + "command (\"user\", time DESC, rowid DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "command_spatial_idx ON " + p + "command (wid, x, z, y, time DESC, rowid DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "command_msg_prefix_idx ON " + p + "command (LOWER(LEFT(message, 64)) text_pattern_ops, time DESC)");
-
-        // co_session
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "session_user_idx ON " + p + "session (\"user\", time DESC, rowid DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "session_spatial_idx ON " + p + "session (wid, x, z, y, time DESC, rowid DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "session_action_idx ON " + p + "session (action, time DESC, rowid DESC)");
-
-        // co_sign (8 prefix indexes removed!)
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "sign_spatial_idx ON " + p + "sign (wid, x, z, y, time DESC, rowid DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "sign_user_idx ON " + p + "sign (\"user\", time DESC, rowid DESC)");
-
-        // co_rollback_state: (table_id, event_time DESC, event_rowid DESC) supports sort-free /co restore reverse lookups
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "rollback_state_time_idx ON " + p + "rollback_state (table_id, event_time DESC, event_rowid DESC)");
-
-        // co_entity_spawn: full spatial index serves /co near & radius lookups (which include removed=1 entities),
-        // while partial indexes WHERE removed = 0 accelerate active-entity tracking and purge checks.
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_spawn_spatial_idx ON " + p + "entity_spawn (current_wid, x, z)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_spawn_active_spatial_idx ON " + p + "entity_spawn (current_wid, x, z) WHERE removed = 0");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_spawn_active_block_idx ON " + p + "entity_spawn (block_rowid) WHERE removed = 0 AND block_rowid IS NOT NULL");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_spawn_block_rowid_idx ON " + p + "entity_spawn (block_rowid) WHERE block_rowid IS NOT NULL");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_spawn_active_kill_idx ON " + p + "entity_spawn (kill_rowid) WHERE removed = 0 AND kill_rowid IS NOT NULL");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_spawn_time_idx ON " + p + "entity_spawn (time DESC)");
-
-        // co_entity, co_skull, co_user & co_username_log
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "entity_time_idx ON " + p + "entity (time DESC)");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "skull_time_idx ON " + p + "skull (time DESC)");
-        idx.add(buildSkullProfileIndexDdl(p));
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "user_lower_idx ON " + p + "user (LOWER(\"user\"))");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "user_uuid_idx ON " + p + "user (uuid) WHERE uuid IS NOT NULL");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "username_log_uuid_user_idx ON " + p + "username_log (uuid, \"user\")");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "username_log_user_lower_idx ON " + p + "username_log (LOWER(\"user\"))");
-        idx.add("CREATE INDEX IF NOT EXISTS " + p + "username_log_uuid_time_idx ON " + p + "username_log (uuid, time DESC, rowid DESC)");
-
-        return idx;
-    }
-
-    public static String buildGridCoveringIndexDdl(String prefix, String table) {
-        String p = validatePrefix(prefix);
-        return "CREATE INDEX IF NOT EXISTS " + p + table + "_grid_idx ON " + p + table
-                + " (wid, grid_x, grid_z, time DESC, rowid DESC) INCLUDE (x, y, z)";
-    }
-
-    public static String buildBlockRowidIndexDdl(String prefix) {
-        String p = validatePrefix(prefix);
-        return "CREATE INDEX IF NOT EXISTS " + p + "block_rowid_idx ON " + p + "block (rowid)";
-    }
-
-    public static String buildSkullProfileIndexDdl(String prefix) {
-        String p = validatePrefix(prefix);
-        return "CREATE INDEX IF NOT EXISTS " + p + "skull_profile_id_idx ON " + p + "skull (profile_id) WHERE profile_id IS NOT NULL";
-    }
-
-    public static String buildTrgmMessageIndexDdl(String prefix, String table) {
-        return buildTrgmMessageIndexDdl(prefix, table, "gin_trgm_ops");
-    }
-
-    private static String buildTrgmMessageIndexDdl(String prefix, String table, String opClass) {
-        String p = validatePrefix(prefix);
-        return "CREATE INDEX IF NOT EXISTS " + p + table + "_msg_trgm_idx ON " + p + table + " USING gin (message " + opClass + ")";
-    }
-
-    /**
-     * Generates optional {@code pg_trgm} GIN indexes on {@code chat.message} and {@code command.message}
-     * using {@code USING gin (message gin_trgm_ops)} so {@code message ILIKE '%kw%'} matches the GIN index directly
-     * (applied automatically during initialization only when the {@code pg_trgm} extension is installed).
-     */
-    public static List<String> buildOptionalTrgmIndexStatements(String prefix) {
-        return buildOptionalTrgmIndexStatements(prefix, "gin_trgm_ops");
-    }
-
-    private static List<String> buildOptionalTrgmIndexStatements(String prefix, String opClass) {
-        return List.of(buildTrgmMessageIndexDdl(prefix, "chat", opClass), buildTrgmMessageIndexDdl(prefix, "command", opClass));
-    }
-
-    /**
-     * Generates storage parameter tuning DDL (append-only {@code fillfactor = 100} and insert-driven autovacuum
-     * on event tables, HOT-friendly {@code fillfactor = 85} on hot mutable OLTP tables) plus extended multivariate
-     * statistics on {@code entity_spawn}.
-     */
-    public static List<String> buildStorageParamsAndStatsStatements(String prefix) {
-        String p = validatePrefix(prefix);
-        List<String> sql = new ArrayList<>(ALL_EVENT_TABLES.size() + 3);
-        for (String table : ALL_EVENT_TABLES) {
-            sql.add("ALTER TABLE " + p + table + " SET (" + APPEND_ONLY_STORAGE_PARAMS + ")");
-        }
-        sql.add("ALTER TABLE " + p + "rollback_state SET (" + MUTABLE_OLTP_STORAGE_PARAMS + ")");
-        sql.add("ALTER TABLE " + p + "entity_spawn SET (" + MUTABLE_OLTP_STORAGE_PARAMS + ")");
-        sql.add("CREATE STATISTICS IF NOT EXISTS " + p + "entity_spawn_spatial_stats "
-                + "(dependencies, ndistinct, mcv) ON current_wid, x, z, removed FROM " + p + "entity_spawn");
-        return sql;
-    }
-
-    /**
-     * Returns the optimal chunk / partition time interval (in seconds) for each event table:
-     * <ul>
-     *   <li>{@code block}: {@code options.largeChunkSeconds()} (default 24h) to halve chunk &amp; lock-table pressure while keeping hot chunks compact.</li>
-     *   <li>{@code container}, {@code item}: 3 days (clamped to {@code [largeChunkSeconds, smallChunkSeconds]}) to reduce chunk/lock count and improve Hypercore segment density.</li>
-     *   <li>{@code entity_container} and all low-volume tables: {@code options.smallChunkSeconds()} (default 7d).</li>
-     * </ul>
-     */
-    public static long chunkIntervalSecondsForTable(String table, SchemaOptions options) {
-        Objects.requireNonNull(table, "table");
-        Objects.requireNonNull(options, "options");
-        if ("block".equals(table)) {
-            return options.largeChunkSeconds();
-        }
-        if ("container".equals(table) || "item".equals(table)) {
-            long target = Math.max(options.largeChunkSeconds(), DEFAULT_MEDIUM_CHUNK_SECONDS);
-            return Math.min(options.smallChunkSeconds(), target);
-        }
-        return options.smallChunkSeconds();
-    }
-
-    /**
-     * Generates TimescaleDB hypertable creation and Hypercore columnstore compression configuration statements.
-     */
-    public static List<String> buildTimescaleHypertableStatements(String prefix, SchemaOptions options) {
-        String p = validatePrefix(prefix);
-        List<String> sql = new ArrayList<>(18);
-
-        for (String table : LARGE_EVENT_TABLES) {
-            String full = p + table;
-            long chunkInterval = chunkIntervalSecondsForTable(table, options);
-            sql.add("SELECT create_hypertable('" + full + "', by_range('time', " + chunkInterval + "), if_not_exists => TRUE)");
-            sql.add("ALTER TABLE " + full + " SET ("
-                    + "timescaledb.compress, "
-                    + "timescaledb.compress_segmentby = 'wid, grid_x, grid_z', "
-                    + "timescaledb.compress_orderby = 'time DESC, rowid DESC, x, z'"
-                    + ")");
-        }
-
-        for (String table : SMALL_EVENT_TABLES) {
-            String full = p + table;
-            long chunkInterval = chunkIntervalSecondsForTable(table, options);
-            sql.add("SELECT create_hypertable('" + full + "', by_range('time', " + chunkInterval + "), if_not_exists => TRUE)");
-            sql.add("ALTER TABLE " + full + " SET ("
-                    + "timescaledb.compress, "
-                    + "timescaledb.compress_segmentby = 'wid', "
-                    + "timescaledb.compress_orderby = 'time DESC, rowid DESC'"
-                    + ")");
-        }
-
-        return sql;
-    }
-
-    /**
-     * Generates TimescaleDB 2.22+ Hypercore columnstore {@code timescaledb.sparse_index} DDL
-     * (and composite multi-column {@code bloom(col1, col2)} on TimescaleDB 2.26+):
-     * <ul>
-     *   <li>{@code block}, {@code container}, {@code item}: {@code bloom("user"), bloom(type), bloom(action), minmax(y)}
-     *       (plus {@code bloom("user", type), bloom("user", action)} on &ge; 2.26.0).</li>
-     *   <li>{@code entity_container}: {@code bloom("user"), bloom(type), bloom(action), bloom(entity_spawn_rowid), minmax(y)}
-     *       (plus {@code bloom("user", type), bloom("user", action)} on &ge; 2.26.0).</li>
-     *   <li>{@code entity_interaction}: {@code bloom("user"), bloom(action), bloom(entity_spawn_rowid), minmax(x), minmax(z), minmax(y)}
-     *       (plus {@code bloom("user", action)} on &ge; 2.26.0).</li>
-     *   <li>{@code sign}, {@code session}: {@code bloom("user"), bloom(action), minmax(x), minmax(z), minmax(y)}
-     *       (plus {@code bloom("user", action)} on &ge; 2.26.0).</li>
-     *   <li>{@code chat}, {@code command}: {@code bloom("user"), minmax(x), minmax(z), minmax(y)}.</li>
-     * </ul>
-     */
-    public static List<String> buildHypercoreSecondaryIndexStatements(String prefix) {
-        return buildHypercoreSecondaryIndexStatements(prefix, SPARSE_INDEX_MIN_VERSION);
-    }
-
-    /**
-     * Version-gated overload of {@link #buildHypercoreSecondaryIndexStatements(String)}:
-     * returns an empty list when {@code version} is known to be {@code < 2.22.0}, emits single-column bloom/minmax
-     * specs for {@code 2.22.0 <= version < 2.26.0} (or unknown {@code null} version), and adds composite
-     * {@code bloom("user", type)} and {@code bloom("user", action)} specs for {@code >= 2.26.0}.
-     */
-    public static List<String> buildHypercoreSecondaryIndexStatements(String prefix, TimescaleVersion version) {
-        String p = validatePrefix(prefix);
-        if (version == null || !version.isAtLeast(SPARSE_INDEX_MIN_VERSION)) {
-            return List.of();
-        }
-        boolean compositeBloom = version.isAtLeast(COMPOSITE_BLOOM_MIN_VERSION);
-        List<String> sql = new ArrayList<>(ALL_EVENT_TABLES.size());
-        for (String table : ALL_EVENT_TABLES) {
-            sql.add(buildHypercoreSparseIndexDdl(p, table, compositeBloom));
-        }
-        return sql;
-    }
-
-    private static String buildHypercoreSparseIndexDdl(String safePrefix, String table, boolean compositeBloom) {
-        String full = safePrefix + table;
-        String spec = switch (table) {
-            case "block", "container", "item" -> compositeBloom
-                    ? "bloom(\"user\"), bloom(type), bloom(action), bloom(\"user\", type), bloom(\"user\", action), minmax(y)"
-                    : "bloom(\"user\"), bloom(type), bloom(action), minmax(y)";
-            case "entity_container" -> compositeBloom
-                    ? "bloom(\"user\"), bloom(type), bloom(action), bloom(\"user\", type), bloom(\"user\", action), bloom(entity_spawn_rowid), minmax(y)"
-                    : "bloom(\"user\"), bloom(type), bloom(action), bloom(entity_spawn_rowid), minmax(y)";
-            case "entity_interaction" -> compositeBloom
-                    ? "bloom(\"user\"), bloom(action), bloom(\"user\", action), bloom(entity_spawn_rowid), minmax(x), minmax(z), minmax(y)"
-                    : "bloom(\"user\"), bloom(action), bloom(entity_spawn_rowid), minmax(x), minmax(z), minmax(y)";
-            case "sign", "session" -> compositeBloom
-                    ? "bloom(\"user\"), bloom(action), bloom(\"user\", action), minmax(x), minmax(z), minmax(y)"
-                    : "bloom(\"user\"), bloom(action), minmax(x), minmax(z), minmax(y)";
-            default -> "bloom(\"user\"), minmax(x), minmax(z), minmax(y)";
-        };
-        return "ALTER TABLE " + full + " SET (timescaledb.sparse_index = '" + spec + "')";
-    }
-
-    /**
-     * Generates TimescaleDB 2.17.1+ chunk-skipping DDL on {@code wid}, {@code user}, {@code type},
-     * {@code entity_spawn_rowid}, and {@code rowid} so whole compressed chunks outside a query's
-     * world, player, material, entity, or ID range are pruned before scan.
-     */
-    public static List<String> buildTimescaleChunkSkippingStatements(String prefix) {
-        return buildTimescaleChunkSkippingStatements(prefix, CHUNK_SKIPPING_MIN_VERSION);
-    }
-
-    /**
-     * Version-gated overload of {@link #buildTimescaleChunkSkippingStatements(String)}:
-     * returns an empty list when {@code version} is known to be {@code < 2.17.1}.
-     */
-    public static List<String> buildTimescaleChunkSkippingStatements(String prefix, TimescaleVersion version) {
-        String p = validatePrefix(prefix);
-        if (version == null || !version.isAtLeast(CHUNK_SKIPPING_MIN_VERSION)) {
-            return List.of();
-        }
-        List<String> sql = new ArrayList<>(32);
-        for (String table : LARGE_EVENT_TABLES) {
-            String full = p + table;
-            sql.add("SELECT enable_chunk_skipping('" + full + "', 'wid', if_not_exists => TRUE)");
-            sql.add("SELECT enable_chunk_skipping('" + full + "', 'user', if_not_exists => TRUE)");
-            sql.add("SELECT enable_chunk_skipping('" + full + "', 'type', if_not_exists => TRUE)");
-            if ("entity_container".equals(table)) {
-                sql.add("SELECT enable_chunk_skipping('" + full + "', 'entity_spawn_rowid', if_not_exists => TRUE)");
-            }
-            sql.add("SELECT enable_chunk_skipping('" + full + "', 'rowid', if_not_exists => TRUE)");
-        }
-        for (String table : SMALL_EVENT_TABLES) {
-            String full = p + table;
-            sql.add("SELECT enable_chunk_skipping('" + full + "', 'wid', if_not_exists => TRUE)");
-            sql.add("SELECT enable_chunk_skipping('" + full + "', 'user', if_not_exists => TRUE)");
-            if ("entity_interaction".equals(table)) {
-                sql.add("SELECT enable_chunk_skipping('" + full + "', 'entity_spawn_rowid', if_not_exists => TRUE)");
-                sql.add("SELECT enable_chunk_skipping('" + full + "', 'rowid', if_not_exists => TRUE)");
-            }
-            else if ("sign".equals(table)) {
-                sql.add("SELECT enable_chunk_skipping('" + full + "', 'rowid', if_not_exists => TRUE)");
-            }
-        }
-        return sql;
-    }
-
-    /**
      * Generates TimescaleDB automatic background compression policy statements.
      */
     public static List<String> buildTimescaleCompressionPolicyStatements(String prefix, SchemaOptions options) {
@@ -1480,7 +875,7 @@ public final class PostgresSchema {
 
     // Discover old parent indexes once, not once per partition. Match generated DDL by
     // BOTH index and table name before rebuilding a non-unique index whose last key is time.
-    private static Set<IndexTarget> findLegacyTimeIndexes(Statement statement) throws SQLException {
+    static Set<IndexTarget> findLegacyTimeIndexes(Statement statement) throws SQLException {
         Set<IndexTarget> indexes = new HashSet<>();
         String sql = "SELECT idx.relname,t.relname FROM pg_index i JOIN pg_class idx ON idx.oid=i.indexrelid "
                 + "JOIN pg_class t ON t.oid=i.indrelid JOIN pg_namespace n ON n.oid=t.relnamespace "
@@ -1515,7 +910,7 @@ public final class PostgresSchema {
         return optionalDdl(connection, statement, ddl);
     }
 
-    private record IndexTarget(String indexName, String tableName) {
+    record IndexTarget(String indexName, String tableName) {
     }
 
     static IndexTarget parseCreateIndexTarget(String ddl) {
@@ -1613,7 +1008,7 @@ public final class PostgresSchema {
         return rest.substring(0, end).trim().toLowerCase(Locale.ROOT);
     }
 
-    private static Set<String> allEventTableNamesLower(String safePrefix) {
+    static Set<String> allEventTableNamesLower(String safePrefix) {
         String lowerPrefix = safePrefix.toLowerCase(Locale.ROOT);
         Set<String> all = new HashSet<>(ALL_EVENT_TABLES.size());
         for (String table : ALL_EVENT_TABLES) {
@@ -1633,7 +1028,7 @@ public final class PostgresSchema {
         }
     }
 
-    private static Set<String> readCompressedHypertables(Connection connection) throws SQLException {
+    static Set<String> readCompressedHypertables(Connection connection) throws SQLException {
         String sql = "SELECT DISTINCT hypertable_name FROM timescaledb_information.chunks "
                 + "WHERE hypertable_schema = current_schema() AND is_compressed";
         Savepoint savepoint = null;
@@ -1774,7 +1169,7 @@ public final class PostgresSchema {
 
     // Extensions belong to a database, not a plugin schema. Resolve exactly the extension's
     // namespace even when it is not on the active target's search_path, without changing that path.
-    private static String trgmOperatorClass(Connection connection) throws SQLException {
+    static String trgmOperatorClass(Connection connection) throws SQLException {
         Savepoint sp = connection.getAutoCommit() ? null : connection.setSavepoint();
         try (Statement st = connection.createStatement(); ResultSet rs = st.executeQuery(
                 "SELECT pg_catalog.quote_ident(n.nspname) FROM pg_catalog.pg_extension e "
@@ -1792,7 +1187,7 @@ public final class PostgresSchema {
         }
     }
 
-    private static boolean optionalDdl(Connection connection, Statement statement, String ddl) throws SQLException {
+    static boolean optionalDdl(Connection connection, Statement statement, String ddl) throws SQLException {
         Savepoint savepoint = connection.getAutoCommit() ? null : connection.setSavepoint();
         try {
             statement.execute(ddl);
@@ -1864,81 +1259,93 @@ public final class PostgresSchema {
         return false;
     }
 
-    /** Opt-in maintenance on a dedicated disposable session; never use a pooled gameplay connection. */
+    static String catalogName(String value) {
+        if (value == null || !value.matches("[A-Za-z0-9_]+")) throw new IllegalArgumentException("Invalid catalog identifier");
+        return value;
+    }
+
+    static String validatePrefix(String prefix) {
+        if (prefix == null || prefix.isEmpty()) {
+            return "";
+        }
+        return net.coreprotect.database.TablePrefix.of(prefix).raw();
+    }
+
+    public static List<String> buildCoreDdlStatements(String prefix, DatabaseType effectiveMode, SchemaOptions options) {
+        return PostgresDdl.buildCoreDdlStatements(prefix, effectiveMode, options);
+    }
+
+    public static List<String> buildStandardIndexStatements(String prefix) {
+        return PostgresDdl.buildStandardIndexStatements(prefix);
+    }
+
+    public static String buildGridCoveringIndexDdl(String prefix, String table) {
+        return PostgresDdl.buildGridCoveringIndexDdl(prefix, table);
+    }
+
+    public static String buildBlockRowidIndexDdl(String prefix) {
+        return PostgresDdl.buildBlockRowidIndexDdl(prefix);
+    }
+
+    public static String buildSkullProfileIndexDdl(String prefix) {
+        return PostgresDdl.buildSkullProfileIndexDdl(prefix);
+    }
+
+    public static String buildTrgmMessageIndexDdl(String prefix, String table) {
+        return PostgresDdl.buildTrgmMessageIndexDdl(prefix, table);
+    }
+
+    private static String buildTrgmMessageIndexDdl(String prefix, String table, String opClass) {
+        return PostgresDdl.buildTrgmMessageIndexDdl(prefix, table, opClass);
+    }
+
+    public static List<String> buildOptionalTrgmIndexStatements(String prefix) {
+        return PostgresDdl.buildOptionalTrgmIndexStatements(prefix);
+    }
+
+    private static List<String> buildOptionalTrgmIndexStatements(String prefix, String opClass) {
+        return PostgresDdl.buildOptionalTrgmIndexStatements(prefix, opClass);
+    }
+
+    public static List<String> buildStorageParamsAndStatsStatements(String prefix) {
+        return PostgresDdl.buildStorageParamsAndStatsStatements(prefix);
+    }
+
+    public static long chunkIntervalSecondsForTable(String table, SchemaOptions options) {
+        return PostgresDdl.chunkIntervalSecondsForTable(table, options);
+    }
+
+    public static List<String> buildTimescaleHypertableStatements(String prefix, SchemaOptions options) {
+        return PostgresDdl.buildTimescaleHypertableStatements(prefix, options);
+    }
+
+    public static List<String> buildHypercoreSecondaryIndexStatements(String prefix) {
+        return PostgresDdl.buildHypercoreSecondaryIndexStatements(prefix);
+    }
+
+    public static List<String> buildHypercoreSecondaryIndexStatements(String prefix, TimescaleVersion version) {
+        return PostgresDdl.buildHypercoreSecondaryIndexStatements(prefix, version);
+    }
+
+    private static String buildHypercoreSparseIndexDdl(String safePrefix, String table, boolean compositeBloom) {
+        return PostgresDdl.buildHypercoreSparseIndexDdl(safePrefix, table, compositeBloom);
+    }
+
+    public static List<String> buildTimescaleChunkSkippingStatements(String prefix) {
+        return PostgresDdl.buildTimescaleChunkSkippingStatements(prefix);
+    }
+
+    public static List<String> buildTimescaleChunkSkippingStatements(String prefix, TimescaleVersion version) {
+        return PostgresDdl.buildTimescaleChunkSkippingStatements(prefix, version);
+    }
+
+
     public static int runDeferredCompressedUpgrades(
             Connection connection,
             String prefix,
             DatabaseType effectiveMode,
             SchemaOptions options) throws SQLException {
-        Objects.requireNonNull(connection, "connection");
-        Objects.requireNonNull(options, "options");
-        if (effectiveMode == null || !effectiveMode.isTimescaleDB() || !options.createIndexes()) {
-            return 0;
-        }
-        String safePrefix = validatePrefix(prefix);
-        TimescaleVersion timescaleVersion = detectTimescaleVersion(connection);
-        if (timescaleVersion == null || !timescaleVersion.isAtLeast(COMPRESSED_INDEX_MIN_VERSION)) {
-            LOGGER.info("Skipping automatic background compressed-hypertable index upgrades: detected TimescaleDB "
-                    + (timescaleVersion == null ? "unknown version" : timescaleVersion)
-                    + " (requires >= " + COMPRESSED_INDEX_MIN_VERSION + ").");
-            return 0;
-        }
-        PostgresMaintenance.LockCapacityDiagnostic lockDiag = PostgresMaintenance.checkTimescaleLockCapacity(connection);
-        if (lockDiag == null || lockDiag.insufficient()) {
-            LOGGER.warning("Skipping automatic background compressed-hypertable index upgrades because "
-                    + "lock capacity is unknown or insufficient for the current chunk count; "
-                    + "check catalog access and lock capacity, then retry during a maintenance window.");
-            return 0;
-        }
-
-        Set<String> compressedHypertables = readCompressedHypertables(connection);
-        compressedHypertables.retainAll(allEventTableNamesLower(safePrefix));
-        if (compressedHypertables.isEmpty()) return 0;
-        int executed = 0;
-        // This worker owns a dedicated, short-lived session. Fail closed if either guard cannot be set.
-        try (Statement statement = connection.createStatement()) {
-            statement.execute("SET lock_timeout = '5s'");
-            statement.execute("SET statement_timeout = '60s'");
-            String trgmOpClass = trgmOperatorClass(connection);
-            Set<IndexTarget> legacy = findLegacyTimeIndexes(statement);
-            List<String> ddlList = new ArrayList<>(buildCoreDdlStatements(safePrefix, effectiveMode, options));
-            if (trgmOpClass != null) ddlList.addAll(buildOptionalTrgmIndexStatements(safePrefix, trgmOpClass));
-            boolean allTimeIndexesAligned = true;
-            for (String ddl : ddlList) {
-                IndexTarget target = parseCreateIndexTarget(ddl);
-                if (target == null || !compressedHypertables.contains(target.tableName())) continue;
-                boolean timeRowId = ddl.endsWith("time DESC, rowid DESC)");
-                IndexDefinitionLookup actual = queryIndexDefinition(connection, target.indexName());
-                if (actual.status() == CatalogLookupStatus.FOUND && timeRowId && legacy.contains(target)) {
-                    if (rebuildIndexSafely(connection, statement, target.tableName(), target.indexName(), ddl,
-                            effectiveMode, timescaleVersion, compressedHypertables, true)) {
-                        executed++;
-                        actual = queryIndexDefinition(connection, target.indexName());
-                    }
-                }
-                else if (actual.status() == CatalogLookupStatus.NOT_FOUND && optionalDdl(connection, statement, ddl)) {
-                    executed++;
-                    if (timeRowId) actual = queryIndexDefinition(connection, target.indexName());
-                }
-                if (timeRowId && (actual.status() != CatalogLookupStatus.FOUND || !actual.definition().replace("\"", "")
-                        .toLowerCase(Locale.ROOT).endsWith("time desc, rowid desc)"))) {
-                    allTimeIndexesAligned = false;
-                    LOGGER.warning("Index " + target.indexName() + " not verified; maintenance remains pending.");
-                }
-            }
-            // The ledger is a receipt, not a substitute for checking the active target's catalog.
-            String timeIndexMigration = "pg_compressed_time_rowid_v1";
-            if (allTimeIndexesAligned && !loadAppliedMigrations(connection, safePrefix).contains(timeIndexMigration)
-                    && recordMigrationApplied(connection, statement, safePrefix, timeIndexMigration)) {
-                executed++;
-            }
-            executed += runSchemaUpgradeMigrations(connection, statement, safePrefix, effectiveMode, options,
-                    timescaleVersion, compressedHypertables, trgmOpClass, true);
-        }
-        if (executed > 0) {
-            LOGGER.info("Completed " + executed + " automatic background PostgreSQL/TimescaleDB schema upgrade statement(s).");
-        }
-        return executed;
+        return PostgresMigrations.runDeferredCompressedUpgrades(connection, prefix, effectiveMode, options);
     }
 
     static int runSchemaUpgradeMigrations(
@@ -1950,8 +1357,7 @@ public final class PostgresSchema {
             TimescaleVersion timescaleVersion,
             Set<String> compressedHypertables,
             boolean pgTrgmInstalled) throws SQLException {
-        return runSchemaUpgradeMigrations(connection, statement, safePrefix, effectiveMode, options,
-                timescaleVersion, compressedHypertables, pgTrgmInstalled ? trgmOperatorClass(connection) : null, false);
+        return PostgresMigrations.runSchemaUpgradeMigrations(connection, statement, safePrefix, effectiveMode, options, timescaleVersion, compressedHypertables, pgTrgmInstalled);
     }
 
     static int runSchemaUpgradeMigrations(
@@ -1964,620 +1370,37 @@ public final class PostgresSchema {
             Set<String> compressedHypertables,
             String trgmOpClass,
             boolean allowCompressedOnlineDdl) throws SQLException {
-        Set<String> applied = loadAppliedMigrations(connection, safePrefix);
-        int executed = 0;
-
-        // 1. TimescaleDB 24h block chunk interval migration (online; applies to future chunks without rewriting old chunks)
-        if (effectiveMode.isTimescaleDB() && !applied.contains(MIGRATION_BLOCK_CHUNK_24H)) {
-            String sql = "SELECT set_chunk_time_interval('" + safePrefix + "block', " + options.largeChunkSeconds() + ")";
-            if (optionalDdl(connection, statement, sql)) {
-                executed++;
-                if (recordMigrationApplied(connection, statement, safePrefix, MIGRATION_BLOCK_CHUNK_24H)) {
-                    executed++;
-                }
-            }
-        }
-
-        // 2. Drop obsolete per-event _rowid_idx on the 5 non-block event tables (block_rowid_idx is retained for
-        //    untimed entity_spawn.block_rowid orphan-purge & fallback lookups; snapshots use (time, rowid) pairs).
-        //    Defer drops on compressed TimescaleDB hypertables to async background upgrade so startup stays fast.
-        if (options.createIndexes() && !applied.contains(MIGRATION_DROP_ROWID_IDX)) {
-            boolean allDropped = true;
-            String lowerPrefix = safePrefix.toLowerCase(Locale.ROOT);
-            for (String table : ROWID_INDEX_DROP_TABLES) {
-                String indexName = safePrefix + table + "_rowid_idx";
-                String dropSql = "DROP INDEX IF EXISTS " + indexName;
-                boolean tableCompressed = effectiveMode.isTimescaleDB()
-                        && compressedHypertables.contains(lowerPrefix + table);
-                if (tableCompressed && !allowCompressedOnlineDdl) {
-                    IndexDefinitionLookup existing = queryIndexDefinition(connection, indexName);
-                    if (existing.status() == CatalogLookupStatus.ERROR) {
-                        allDropped = false;
-                    }
-                    else if (existing.status() == CatalogLookupStatus.FOUND) {
-                        LOGGER.info("Deferred dropping obsolete index " + indexName + " on compressed hypertable "
-                                + safePrefix + table + " to an opt-in maintenance window. Manual fallback SQL: " + dropSql + ";");
-                        allDropped = false;
-                    }
-                    // NOT_FOUND: already absent on this compressed hypertable; nothing to drop.
-                }
-                else if (optionalDdl(connection, statement, dropSql)) {
-                    executed++;
-                }
-                else {
-                    allDropped = false;
-                }
-            }
-            if (allDropped && recordMigrationApplied(connection, statement, safePrefix, MIGRATION_DROP_ROWID_IDX)) {
-                executed++;
-            }
-        }
-
-        // 2b. Ensure block_rowid_idx exists (restores it automatically on DBs that ran an earlier build where it was dropped).
-        //     Never build block_rowid_idx on an already-compressed TimescaleDB hypertable during synchronous startup;
-        //     execute in the async background upgrade worker when TimescaleDB >= 2.18.
-        if (options.createIndexes() && !applied.contains(MIGRATION_RESTORE_BLOCK_ROWID_IDX)) {
-            String blockTableLower = safePrefix.toLowerCase(Locale.ROOT) + "block";
-            String blockRowidIdxName = safePrefix + "block_rowid_idx";
-            String restoreDdl = buildBlockRowidIndexDdl(safePrefix);
-            boolean blockCompressed = effectiveMode.isTimescaleDB() && compressedHypertables.contains(blockTableLower);
-            if (blockCompressed) {
-                IndexDefinitionLookup existing = queryIndexDefinition(connection, blockRowidIdxName);
-                if (existing.status() == CatalogLookupStatus.FOUND) {
-                    if (recordMigrationApplied(connection, statement, safePrefix, MIGRATION_RESTORE_BLOCK_ROWID_IDX)) {
-                        executed++;
-                    }
-                }
-                else if (existing.status() == CatalogLookupStatus.NOT_FOUND) {
-                    if (allowCompressedOnlineDdl && timescaleVersion != null && timescaleVersion.isAtLeast(COMPRESSED_INDEX_MIN_VERSION)) {
-                        if (optionalDdl(connection, statement, restoreDdl)) {
-                            executed++;
-                            if (recordMigrationApplied(connection, statement, safePrefix, MIGRATION_RESTORE_BLOCK_ROWID_IDX)) {
-                                executed++;
-                            }
-                        }
-                    }
-                    else {
-                        LOGGER.warning("Deferred restoring " + blockRowidIdxName + " on compressed hypertable "
-                                + safePrefix + "block during startup (eligible for opt-in maintenance on TimescaleDB >= 2.18, "
-                                + "or run manually: " + restoreDdl + ";)");
-                    }
-                }
-            }
-            else if (optionalDdl(connection, statement, restoreDdl)) {
-                executed++;
-                if (recordMigrationApplied(connection, statement, safePrefix, MIGRATION_RESTORE_BLOCK_ROWID_IDX)) {
-                    executed++;
-                }
-            }
-        }
-
-        // 3. Partial skull(profile_id) index accelerating #optimize orphan GC
-        if (options.createIndexes() && !applied.contains(MIGRATION_SKULL_PROFILE_IDX)) {
-            if (optionalDdl(connection, statement, buildSkullProfileIndexDdl(safePrefix))) {
-                executed++;
-                if (recordMigrationApplied(connection, statement, safePrefix, MIGRATION_SKULL_PROFILE_IDX)) {
-                    executed++;
-                }
-            }
-        }
-
-        // 4. Upgrade existing non-covering _grid_idx -> covering (wid, grid_x, grid_z, time DESC, rowid DESC) INCLUDE (x, y, z)
-        if (options.createIndexes() && !applied.contains(MIGRATION_GRID_COVERING_IDX)) {
-            boolean allGridAligned = true;
-            for (String table : LARGE_EVENT_TABLES) {
-                String fullTable = safePrefix + table;
-                String indexName = safePrefix + table + "_grid_idx";
-                String createDdl = buildGridCoveringIndexDdl(safePrefix, table);
-                IndexDefinitionLookup lookup = queryIndexDefinition(connection, indexName);
-                if (lookup.status() == CatalogLookupStatus.ERROR) {
-                    allGridAligned = false;
-                }
-                else if (lookup.status() == CatalogLookupStatus.FOUND) {
-                    if (!isGridCoveringIndexUpToDate(lookup.definition())) {
-                        if (rebuildIndexSafely(connection, statement, fullTable, indexName, createDdl,
-                                effectiveMode, timescaleVersion, compressedHypertables, allowCompressedOnlineDdl)) {
-                            executed++;
-                        }
-                        else {
-                            allGridAligned = false;
-                        }
-                    }
-                }
-                else {
-                    allGridAligned = false;
-                }
-            }
-            if (allGridAligned && recordMigrationApplied(connection, statement, safePrefix, MIGRATION_GRID_COVERING_IDX)) {
-                executed++;
-            }
-        }
-
-        // 5. Fix dead pg_trgm GIN index on LOWER(message) -> USING gin (message gin_trgm_ops)
-        if (options.createIndexes() && trgmOpClass != null && !applied.contains(MIGRATION_TRGM_MESSAGE_IDX)) {
-            boolean allTrgmAligned = true;
-            for (String table : List.of("chat", "command")) {
-                String fullTable = safePrefix + table;
-                String indexName = safePrefix + table + "_msg_trgm_idx";
-                String createDdl = buildTrgmMessageIndexDdl(safePrefix, table, trgmOpClass);
-                IndexDefinitionLookup lookup = queryIndexDefinition(connection, indexName);
-                if (lookup.status() == CatalogLookupStatus.ERROR) {
-                    allTrgmAligned = false;
-                }
-                else if (lookup.status() == CatalogLookupStatus.FOUND) {
-                    if (isLegacyLowerTrgmIndex(lookup.definition())) {
-                        if (rebuildIndexSafely(connection, statement, fullTable, indexName, createDdl,
-                                effectiveMode, timescaleVersion, compressedHypertables, allowCompressedOnlineDdl)) {
-                            executed++;
-                        }
-                        else {
-                            allTrgmAligned = false;
-                        }
-                    }
-                }
-                else {
-                    allTrgmAligned = false;
-                }
-            }
-            if (allTrgmAligned && recordMigrationApplied(connection, statement, safePrefix, MIGRATION_TRGM_MESSAGE_IDX)) {
-                executed++;
-            }
-        }
-
-        // 6. Append-only storage params, hot OLTP table storage params, and entity_spawn extended statistics
-        if (!applied.contains(MIGRATION_STORAGE_PARAMS_AND_STATS)) {
-            boolean coreParamsSucceeded = true;
-            List<String> paramStatements = buildStorageParamsAndStatsStatements(safePrefix);
-            int eventTableCount = ALL_EVENT_TABLES.size();
-            for (int i = 0; i < paramStatements.size(); i++) {
-                String ddl = paramStatements.get(i);
-                boolean isEventTableAlter = i < eventTableCount;
-                // Native PG17 partitioned parents reject storage parameters (SQLSTATE 42809);
-                // skip parent ALTER TABLE on PG17 and apply directly to existing child partitions below.
-                if (isEventTableAlter && effectiveMode == DatabaseType.POSTGRESQL) {
-                    continue;
-                }
-                if (optionalDdl(connection, statement, ddl)) {
-                    executed++;
-                }
-                else {
-                    coreParamsSucceeded = false;
-                }
-            }
-            if (effectiveMode == DatabaseType.POSTGRESQL) {
-                List<String> childPartitions = findExistingNativeChildPartitions(connection, safePrefix);
-                if (childPartitions == null) {
-                    coreParamsSucceeded = false;
-                }
-                else {
-                    for (String childPartition : childPartitions) {
-                        String childAlter = "ALTER TABLE " + childPartition + " SET (" + APPEND_ONLY_STORAGE_PARAMS + ")";
-                        if (optionalDdl(connection, statement, childAlter)) {
-                            executed++;
-                        }
-                        else {
-                            coreParamsSucceeded = false;
-                        }
-                    }
-                }
-            }
-            if (coreParamsSucceeded && recordMigrationApplied(connection, statement, safePrefix, MIGRATION_STORAGE_PARAMS_AND_STATS)) {
-                executed++;
-            }
-        }
-
-        return executed;
+        return PostgresMigrations.runSchemaUpgradeMigrations(connection, statement, safePrefix, effectiveMode, options, timescaleVersion, compressedHypertables, trgmOpClass, allowCompressedOnlineDdl);
     }
 
     static boolean isGridCoveringIndexUpToDate(String indexDef) {
-        if (indexDef == null || indexDef.isBlank()) {
-            return false;
-        }
-        String normalized = indexDef.toLowerCase(Locale.ROOT).replaceAll("\\s+", " ");
-        int includePos = normalized.indexOf("include (");
-        if (includePos < 0) {
-            return false;
-        }
-        int closePos = normalized.indexOf(')', includePos);
-        if (closePos < 0) {
-            return false;
-        }
-        String keyPart = normalized.substring(0, includePos);
-        if (!keyPart.contains("rowid desc")) {
-            return false;
-        }
-        String includeCols = normalized.substring(includePos + "include (".length(), closePos);
-        boolean hasX = false;
-        boolean hasY = false;
-        boolean hasZ = false;
-        for (String col : includeCols.split(",")) {
-            String trimmed = col.trim().replace("\"", "");
-            if ("x".equals(trimmed)) {
-                hasX = true;
-            }
-            else if ("y".equals(trimmed)) {
-                hasY = true;
-            }
-            else if ("z".equals(trimmed)) {
-                hasZ = true;
-            }
-        }
-        return hasX && hasY && hasZ;
+        return PostgresMigrations.isGridCoveringIndexUpToDate(indexDef);
     }
 
     static boolean isLegacyLowerTrgmIndex(String indexDef) {
-        if (indexDef == null || indexDef.isBlank()) {
-            return false;
-        }
-        String lower = indexDef.toLowerCase(Locale.ROOT);
-        return lower.contains("lower(") && lower.contains("gin_trgm_ops");
+        return PostgresMigrations.isLegacyLowerTrgmIndex(indexDef);
     }
 
-    private static boolean rebuildIndexSafely(
-            Connection connection,
-            Statement statement,
-            String fullTable,
-            String indexName,
-            String createDdl,
-            DatabaseType effectiveMode,
-            TimescaleVersion timescaleVersion,
-            Set<String> compressedHypertables,
-            boolean allowCompressedOnlineDdl) throws SQLException {
-        // Atomic DO block: if CREATE INDEX fails (e.g. lock exhaustion), PostgreSQL rolls back the DROP INDEX
-        // too so the old index stays 100% intact. Never run heavy index rebuilds on compressed hypertables
-        // synchronously during startup; defer to the async background upgrade worker instead.
-        String delimiter = "$upgrade$";
-        while (createDdl.contains(delimiter)) delimiter = "$x" + delimiter.substring(1);
-        String atomicRebuild = "DO " + delimiter + " BEGIN DROP INDEX IF EXISTS " + indexName + "; " + createDdl + "; END " + delimiter;
-        if (!allowCompressedOnlineDdl && effectiveMode.isTimescaleDB()
-                && compressedHypertables.contains(fullTable.toLowerCase(Locale.ROOT))) {
-            String versionNote = timescaleVersion != null ? " (TimescaleDB " + timescaleVersion + ")" : "";
-            LOGGER.warning("Deferred rebuilding index " + indexName + " on compressed hypertable "
-                    + fullTable + versionNote + " to an opt-in maintenance window (normal plugin functionality "
-                    + "and data integrity are unaffected). Manual fallback SQL: " + atomicRebuild + ";");
-            return false;
-        }
-        Savepoint savepoint = connection.getAutoCommit() ? null : connection.setSavepoint();
-        try {
-            statement.execute(atomicRebuild);
-            if (savepoint != null) {
-                connection.releaseSavepoint(savepoint);
-            }
-            LOGGER.info("Automatically upgraded index " + indexName + " on " + fullTable + ".");
-            return true;
-        }
-        catch (SQLException failure) {
-            if (savepoint != null) {
-                try {
-                    connection.rollback(savepoint);
-                    connection.releaseSavepoint(savepoint);
-                }
-                catch (SQLException ignored) {
-                }
-            }
-            boolean compressed = effectiveMode.isTimescaleDB()
-                    && (compressedHypertables.contains(fullTable.toLowerCase(Locale.ROOT))
-                        || isCompressedChunkIndexError(failure));
-            if (compressed) {
-                String versionNote = timescaleVersion != null ? " (TimescaleDB " + timescaleVersion + ")" : "";
-                LOGGER.warning("Skipped online rebuild of index " + indexName + " on compressed hypertable "
-                        + fullTable + versionNote + "; existing index preserved and migration remains pending: "
-                        + failure.getMessage() + ". Upgrade to TimescaleDB >= 2.18 or run in a maintenance window: "
-                        + "SELECT decompress_chunk(c, if_compressed => true) FROM show_chunks('" + fullTable + "') c; "
-                        + atomicRebuild + "; "
-                        + "SELECT compress_chunk(c, if_not_compressed => true) FROM show_chunks('" + fullTable + "') c;");
-            }
-            else {
-                LOGGER.warning("Failed to rebuild index " + indexName + " on " + fullTable
-                        + "; existing index preserved and migration remains pending: " + failure.getMessage());
-            }
-            return false;
-        }
-    }
 
-    private static boolean isCompressedChunkIndexError(SQLException e) {
-        String msg = e.getMessage();
-        if (msg == null) {
-            return false;
-        }
-        String lower = msg.toLowerCase(Locale.ROOT);
-        return lower.contains("compressed") || lower.contains("columnstore");
-    }
-
-    private static Set<String> loadAppliedMigrations(Connection connection, String safePrefix) {
-        String sql = "SELECT name FROM " + safePrefix + "schema_migrations";
-        Savepoint savepoint = null;
-        try {
-            if (!connection.getAutoCommit()) {
-                savepoint = connection.setSavepoint();
-            }
-            Set<String> applied = new HashSet<>();
-            try (Statement statement = connection.createStatement();
-                 ResultSet rs = statement.executeQuery(sql)) {
-                while (rs != null && rs.next()) {
-                    String name = rs.getString(1);
-                    if (name != null && !name.isBlank()) {
-                        applied.add(name.trim());
-                    }
-                }
-            }
-            if (savepoint != null) {
-                connection.releaseSavepoint(savepoint);
-            }
-            return applied;
-        }
-        catch (SQLException ignored) {
-            if (savepoint != null) {
-                try {
-                    connection.rollback(savepoint);
-                    connection.releaseSavepoint(savepoint);
-                }
-                catch (SQLException ignored2) {
-                }
-            }
-            return Set.of();
-        }
-    }
-
-    private static boolean recordMigrationApplied(
-            Connection connection,
-            Statement statement,
-            String safePrefix,
-            String migrationName) throws SQLException {
-        String safeMigration = catalogName(migrationName);
-        String sql = "INSERT INTO " + safePrefix + "schema_migrations (name) VALUES ('" + safeMigration + "') ON CONFLICT DO NOTHING";
-        return optionalDdl(connection, statement, sql);
-    }
-
-    private enum CatalogLookupStatus {
-        FOUND,
-        NOT_FOUND,
-        ERROR
-    }
-
-    private record IndexDefinitionLookup(CatalogLookupStatus status, String definition) {
-        static IndexDefinitionLookup found(String definition) {
-            return new IndexDefinitionLookup(CatalogLookupStatus.FOUND, definition);
-        }
-
-        static IndexDefinitionLookup notFound() {
-            return new IndexDefinitionLookup(CatalogLookupStatus.NOT_FOUND, null);
-        }
-
-        static IndexDefinitionLookup error() {
-            return new IndexDefinitionLookup(CatalogLookupStatus.ERROR, null);
-        }
-    }
-
-    private static IndexDefinitionLookup queryIndexDefinition(Connection connection, String indexName) {
-        String safeName = catalogName(indexName).toLowerCase(Locale.ROOT);
-        String sql = "SELECT pg_get_indexdef(idx.oid) FROM pg_class idx "
-                + "JOIN pg_namespace n ON n.oid = idx.relnamespace "
-                + "WHERE n.nspname = current_schema() AND idx.relkind IN ('i', 'I') AND idx.relname = '" + safeName + "' LIMIT 1";
-        Savepoint savepoint = null;
-        try {
-            if (!connection.getAutoCommit()) {
-                savepoint = connection.setSavepoint();
-            }
-            String def = null;
-            try (Statement statement = connection.createStatement();
-                 ResultSet rs = statement.executeQuery(sql)) {
-                if (rs != null && rs.next()) {
-                    def = rs.getString(1);
-                }
-            }
-            if (savepoint != null) {
-                connection.releaseSavepoint(savepoint);
-            }
-            return def != null ? IndexDefinitionLookup.found(def) : IndexDefinitionLookup.notFound();
-        }
-        catch (SQLException failure) {
-            if (savepoint != null) {
-                try {
-                    connection.rollback(savepoint);
-                    connection.releaseSavepoint(savepoint);
-                }
-                catch (SQLException ignored2) {
-                }
-            }
-            LOGGER.warning("Failed to inspect index " + safeName + "; migration will retry on next startup: "
-                    + failure.getMessage());
-            return IndexDefinitionLookup.error();
-        }
-    }
-
-    /**
-     * Lists existing native PostgreSQL child partitions for all event tables in {@code current_schema()}.
-     * Returns an empty list when truly zero child partitions exist, or {@code null} on {@link SQLException}
-     * so callers can defer recording migration completion until a subsequent startup succeeds.
-     */
-    private static List<String> findExistingNativeChildPartitions(Connection connection, String safePrefix) {
-        String p = safePrefix.toLowerCase(Locale.ROOT);
-        StringBuilder inList = new StringBuilder();
-        for (int i = 0; i < ALL_EVENT_TABLES.size(); i++) {
-            if (i > 0) {
-                inList.append(',');
-            }
-            inList.append('\'').append(p).append(ALL_EVENT_TABLES.get(i)).append('\'');
-        }
-        String sql = "SELECT c.relname FROM pg_inherits i "
-                + "JOIN pg_class c ON c.oid = i.inhrelid "
-                + "JOIN pg_class parent ON parent.oid = i.inhparent "
-                + "JOIN pg_namespace n ON n.oid = parent.relnamespace "
-                + "WHERE n.nspname = current_schema() AND c.relkind = 'r' AND parent.relname IN (" + inList + ")";
-        Savepoint savepoint = null;
-        try {
-            if (!connection.getAutoCommit()) {
-                savepoint = connection.setSavepoint();
-            }
-            List<String> children = new ArrayList<>();
-            try (Statement statement = connection.createStatement();
-                 ResultSet rs = statement.executeQuery(sql)) {
-                while (rs != null && rs.next()) {
-                    String name = rs.getString(1);
-                    if (name != null && !name.isBlank()) {
-                        children.add(catalogName(name.trim()));
-                    }
-                }
-            }
-            if (savepoint != null) {
-                connection.releaseSavepoint(savepoint);
-            }
-            return children;
-        }
-        catch (SQLException failure) {
-            if (savepoint != null) {
-                try {
-                    connection.rollback(savepoint);
-                    connection.releaseSavepoint(savepoint);
-                }
-                catch (SQLException ignored2) {
-                }
-            }
-            LOGGER.warning("Failed to list native child partitions; storage parameter migration will retry on next startup: "
-                    + failure.getMessage());
-            return null;
-        }
-    }
-
-    /**
-     * Generates native PostgreSQL 17 declarative range partition DDL covering {@code [now - 1 chunk, now + precreateDays]}
-     * plus a {@code _default} catch-all partition per event table so writes never fail on partition boundaries.
-     */
     public static List<String> buildNativePartitionStatements(String prefix, long nowEpochSeconds, SchemaOptions options) {
-        String p = validatePrefix(prefix);
-        List<String> sql = new ArrayList<>();
-        long horizonSeconds = options.nativePartitionPrecreateDays() * 86_400L;
-
-        for (String table : ALL_EVENT_TABLES) {
-            long step = chunkIntervalSecondsForTable(table, options);
-            appendPartitionsForTable(sql, p + table, nowEpochSeconds, step, Math.max(horizonSeconds, step * 2L));
-        }
-        return sql;
+        return NativePartitions.buildNativePartitionStatements(prefix, nowEpochSeconds, options);
     }
 
-    private static void appendPartitionsForTable(List<String> out, String fullTable, long nowSeconds, long stepSeconds, long horizonSeconds) {
-        long start = Math.floorDiv(nowSeconds, stepSeconds) * stepSeconds - stepSeconds;
-        long end = nowSeconds + horizonSeconds;
-        for (long from = start; from < end; from += stepSeconds) {
-            long to = from + stepSeconds;
-            String partName = partitionName(fullTable, from);
-            out.add("CREATE TABLE IF NOT EXISTS " + partName + " PARTITION OF " + fullTable
-                    + " FOR VALUES FROM (" + from + ") TO (" + to + ") WITH (" + APPEND_ONLY_STORAGE_PARAMS + ")");
-        }
-        out.add("CREATE TABLE IF NOT EXISTS " + fullTable + "_default PARTITION OF " + fullTable
-                + " DEFAULT WITH (" + APPEND_ONLY_STORAGE_PARAMS + ")");
-    }
-
-    /**
-     * Generates native PostgreSQL 17 declarative range partition DDL covering {@code [minEpochSeconds, maxEpochSeconds]}
-     * for a single event table using the same step interval and naming scheme as {@link #buildNativePartitionStatements}.
-     */
     public static List<String> buildNativePartitionStatementsForRange(
             String prefix, String table, long minEpochSeconds, long maxEpochSeconds, SchemaOptions options) {
-        String p = validatePrefix(prefix);
-        Objects.requireNonNull(table, "table");
-        Objects.requireNonNull(options, "options");
-        if (maxEpochSeconds < minEpochSeconds) {
-            return List.of();
-        }
-        long stepSeconds = chunkIntervalSecondsForTable(table, options);
-        long start = Math.floorDiv(minEpochSeconds, stepSeconds) * stepSeconds;
-        long end = Math.floorDiv(maxEpochSeconds, stepSeconds) * stepSeconds;
-        String fullTable = p + table;
-        List<String> sql = new ArrayList<>();
-        for (long from = start; from <= end; from += stepSeconds) {
-            long to = from + stepSeconds;
-            String partName = partitionName(fullTable, from);
-            sql.add("CREATE TABLE IF NOT EXISTS " + partName + " PARTITION OF " + fullTable
-                    + " FOR VALUES FROM (" + from + ") TO (" + to + ") WITH (" + APPEND_ONLY_STORAGE_PARAMS + ")");
-        }
-        return sql;
+        return NativePartitions.buildNativePartitionStatementsForRange(prefix, table, minEpochSeconds, maxEpochSeconds, options);
     }
 
     public static String partitionName(String fullTable, long rangeStartEpochSeconds) {
-        return fullTable + "_p_" + PARTITION_SUFFIX_FMT.format(Instant.ofEpochSecond(rangeStartEpochSeconds));
+        return NativePartitions.partitionName(fullTable, rangeStartEpochSeconds);
     }
 
-    /**
-     * Ensures upcoming native PG 17 partitions exist (safe to call periodically from maintenance tasks).
-     * Gracefully guards against {@code _default} partition data conflicts ({@code SQLSTATE 23514}) and
-     * legacy range-overlap errors ({@code SQLSTATE 42P17}, e.g. during 12h &rarr; 24h interval upgrades)
-     * so remaining partitions still get created without aborting maintenance or startup.
-     */
     public static int ensureNativePartitions(Connection connection, String prefix, long nowEpochSeconds, SchemaOptions options) throws SQLException {
-        List<String> statements = buildNativePartitionStatements(prefix, nowEpochSeconds, options);
-        try (Statement stmt = connection.createStatement()) {
-            return executeNativePartitionStatements(connection, stmt, statements);
-        }
+        return NativePartitions.ensureNativePartitions(connection, prefix, nowEpochSeconds, options);
     }
 
     private static int executeNativePartitionStatements(Connection connection, Statement stmt, List<String> statements) throws SQLException {
-        int executed = 0;
-        for (String sql : statements) {
-            Savepoint savepoint = connection.getAutoCommit() ? null : connection.setSavepoint();
-            try {
-                stmt.execute(sql);
-                if (savepoint != null) {
-                    connection.releaseSavepoint(savepoint);
-                }
-                executed++;
-            }
-            catch (SQLException e) {
-                if (savepoint != null) {
-                    try {
-                        connection.rollback(savepoint);
-                        connection.releaseSavepoint(savepoint);
-                    }
-                    catch (SQLException ignored) {
-                    }
-                }
-                if (isDefaultPartitionConflict(e)) {
-                    LOGGER.warning("Skipped native partition creation because existing rows in a _default partition "
-                            + "overlap the requested range (remaining partitions will still be created): "
-                            + e.getMessage() + " | DDL: " + sql);
-                }
-                else if (isPartitionRangeOverlap(e)) {
-                    LOGGER.info("Skipped native partition whose range overlaps an existing partition "
-                            + "(expected during 12h -> 24h partition interval transition): " + e.getMessage());
-                }
-                else {
-                    throw e;
-                }
-            }
-        }
-        return executed;
+        return NativePartitions.executeNativePartitionStatements(connection, stmt, statements);
     }
 
-    private static boolean isDefaultPartitionConflict(SQLException e) {
-        if ("23514".equals(e.getSQLState())) {
-            return true;
-        }
-        String msg = e.getMessage();
-        return msg != null && msg.toLowerCase(Locale.ROOT).contains("default partition");
-    }
-
-    private static boolean isPartitionRangeOverlap(SQLException e) {
-        if ("42P17".equals(e.getSQLState())) {
-            return true;
-        }
-        String msg = e.getMessage();
-        if (msg == null) {
-            return false;
-        }
-        String lower = msg.toLowerCase(Locale.ROOT);
-        return lower.contains("would overlap partition") || lower.contains("overlap");
-    }
-
-    private static String catalogName(String value) {
-        if (value == null || !value.matches("[A-Za-z0-9_]+")) throw new IllegalArgumentException("Invalid catalog identifier");
-        return value;
-    }
-
-    static String validatePrefix(String prefix) {
-        if (prefix == null || prefix.isEmpty()) {
-            return "";
-        }
-        return net.coreprotect.database.TablePrefix.of(prefix).raw();
-    }
 }
