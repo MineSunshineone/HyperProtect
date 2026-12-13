@@ -3,6 +3,7 @@ package net.coreprotect.consumer;
 import java.nio.file.Path;
 import java.util.function.Consumer;
 
+import top.minesunshineone.hyperprotect.config.MemoryPolicy;
 import top.minesunshineone.hyperprotect.ingest.AuditIngestQueue;
 import top.minesunshineone.hyperprotect.ingest.SpillCodec;
 
@@ -13,9 +14,9 @@ import top.minesunshineone.hyperprotect.ingest.SpillCodec;
  */
 public final class BoundedDiskSpillQueue {
 
-    public static final double DEFAULT_QUEUE_MEMORY_PERCENT = 0.0015; // 0.15% of max heap (160G -> 240 MB)
-    public static final int DEFAULT_MIN_MEMORY_MB = 32;
-    public static final int DEFAULT_MAX_MEMORY_MB = 512;
+    public static final double DEFAULT_QUEUE_MEMORY_PERCENT = MemoryPolicy.AUTO_QUEUE_FRACTION;
+    public static final int DEFAULT_MIN_MEMORY_MB = MemoryPolicy.AUTO_QUEUE_MIN_MIB;
+    public static final int DEFAULT_MAX_MEMORY_MB = MemoryPolicy.AUTO_QUEUE_MAX_MIB;
     private static final int ESTIMATED_BYTES_PER_RECORD = 512;
     private static final int MIN_CAPACITY = 4096;
     private static final int MAX_CAPACITY = 1 << 20; // 1,048,576
@@ -31,7 +32,7 @@ public final class BoundedDiskSpillQueue {
     public BoundedDiskSpillQueue(Path spillDirectory) {
         this(computeHeapScaledCapacity(Runtime.getRuntime().maxMemory(), DEFAULT_QUEUE_MEMORY_PERCENT, DEFAULT_MIN_MEMORY_MB, DEFAULT_MAX_MEMORY_MB),
                 spillDirectory,
-                computeHeapScaledMemoryBytes(Runtime.getRuntime().maxMemory(), DEFAULT_QUEUE_MEMORY_PERCENT, DEFAULT_MIN_MEMORY_MB, DEFAULT_MAX_MEMORY_MB) * 4L);
+                computeHeapScaledMemoryBytes(Runtime.getRuntime().maxMemory(), DEFAULT_QUEUE_MEMORY_PERCENT, DEFAULT_MIN_MEMORY_MB, DEFAULT_MAX_MEMORY_MB) * MemoryPolicy.AUTO.spillMultiplier());
     }
 
     public BoundedDiskSpillQueue(int maxInMemoryCapacity, Path spillDirectory, long maxSpillBytes) {

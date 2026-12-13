@@ -23,6 +23,7 @@ import net.coreprotect.command.CommandThrottle;
 import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.config.MemoryConfig;
+import top.minesunshineone.hyperprotect.config.MemoryPolicy;
 import top.minesunshineone.hyperprotect.farm.MachineContainerCoalescer;
 import net.coreprotect.listener.player.PlayerDropItemListener;
 import net.coreprotect.listener.block.BlockFadeListener;
@@ -39,10 +40,6 @@ public class CacheHandler implements Runnable {
     private static final long HOPPER_CACHE_TTL_MILLIS = 60_000L;
     private static final long THROTTLE_CACHE_TTL_MILLIS = 60_000L;
     static final int POSTGRES_MAINTENANCE_INTERVAL_TICKS = 21_600; // 6 hours
-    private static final double DEFAULT_CACHE_MEMORY_PERCENT = 0.0008; // 0.08% of max heap
-    private static final long MIN_CACHE_MEMORY_BYTES = 16L * 1024L * 1024L;
-    private static final long MAX_CACHE_MEMORY_BYTES = 256L * 1024L * 1024L;
-
     private static volatile double cacheScale = computeCacheScale(Runtime.getRuntime().maxMemory());
 
     private static final Cache<String, Object[]> LOOKUP_CAFFEINE = buildBoundedCache(scaledCap(32_768), 30, TimeUnit.SECONDS);
@@ -100,9 +97,7 @@ public class CacheHandler implements Runnable {
     private volatile boolean cancelled;
 
     static double computeCacheScale(long maxHeapBytes) {
-        long targetBytes = Math.round(Math.max(0L, maxHeapBytes) * DEFAULT_CACHE_MEMORY_PERCENT);
-        long clamped = Math.max(MIN_CACHE_MEMORY_BYTES, Math.min(MAX_CACHE_MEMORY_BYTES, targetBytes));
-        return (double) clamped / (double) MIN_CACHE_MEMORY_BYTES; // 1.0x at 16MB .. 16.0x at 256MB
+        return MemoryPolicy.AUTO.cache().bytes(maxHeapBytes) / (16.0 * MemoryConfig.MIB);
     }
 
     private static long scaledCap(long baseEntries) {

@@ -8,6 +8,7 @@ import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.YamlConfiguration;
 
 import net.coreprotect.consumer.BoundedDiskSpillQueue;
+import top.minesunshineone.hyperprotect.config.MemoryPolicy;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresTuningGenerator;
 import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
 
@@ -36,38 +37,17 @@ public final class MemoryConfig {
     private static final long BASE_CACHE_REFERENCE_BYTES = 16L * MIB;
 
     public enum Profile {
-        AUTO("auto", 0.0015d, 32L, 512L, 4L, 0.0008d, 16L, 256L, 0.0004d, 4L, 64L),
-        LOW("low", 0.0008d, 16L, 128L, 2L, 0.0004d, 8L, 64L, 0.0002d, 2L, 16L),
-        BALANCED("balanced", 0.0015d, 32L, 256L, 4L, 0.0008d, 16L, 128L, 0.0004d, 4L, 32L),
-        HIGH("high", 0.0030d, 64L, 1024L, 4L, 0.0016d, 32L, 512L, 0.0008d, 8L, 128L);
+        AUTO("auto", MemoryPolicy.AUTO),
+        LOW("low", MemoryPolicy.LOW),
+        BALANCED("balanced", MemoryPolicy.BALANCED),
+        HIGH("high", MemoryPolicy.HIGH);
 
         private final String key;
-        private final double queueFraction;
-        private final long queueMinMb;
-        private final long queueMaxMb;
-        private final long spillMultiplier;
-        private final double cacheFraction;
-        private final long cacheMinMb;
-        private final long cacheMaxMb;
-        private final double dedupFraction;
-        private final long dedupMinMb;
-        private final long dedupMaxMb;
+        private final MemoryPolicy policy;
 
-        Profile(String key,
-                double queueFraction, long queueMinMb, long queueMaxMb, long spillMultiplier,
-                double cacheFraction, long cacheMinMb, long cacheMaxMb,
-                double dedupFraction, long dedupMinMb, long dedupMaxMb) {
+        Profile(String key, MemoryPolicy policy) {
             this.key = key;
-            this.queueFraction = queueFraction;
-            this.queueMinMb = queueMinMb;
-            this.queueMaxMb = queueMaxMb;
-            this.spillMultiplier = spillMultiplier;
-            this.cacheFraction = cacheFraction;
-            this.cacheMinMb = cacheMinMb;
-            this.cacheMaxMb = cacheMaxMb;
-            this.dedupFraction = dedupFraction;
-            this.dedupMinMb = dedupMinMb;
-            this.dedupMaxMb = dedupMaxMb;
+            this.policy = policy;
         }
 
         public String key() {
@@ -121,21 +101,22 @@ public final class MemoryConfig {
         this.dedupCacheSpec = normalizeSpec(dedupCacheSpec);
         this.farmTrackerSpec = normalizeSpec(farmTrackerSpec);
 
-        long defaultQueueBytes = proportionalBytes(this.maxHeapBytes, this.profile.queueFraction, this.profile.queueMinMb, this.profile.queueMaxMb);
+        MemoryPolicy policy = this.profile.policy;
+        long defaultQueueBytes = policy.queue().bytes(this.maxHeapBytes);
         long rawQueueBytes = parseSizeSpec(this.queueSpec, this.maxHeapBytes, defaultQueueBytes, false);
         this.queueBytes = clampLong(rawQueueBytes, MIN_QUEUE_BYTES, Math.min(MAX_QUEUE_BYTES, Math.max(MIN_QUEUE_BYTES, this.maxHeapBytes / 4L)));
         this.queueCapacity = BoundedDiskSpillQueue.computeCapacityFromBytes(this.queueBytes);
 
-        long defaultSpillBytes = this.queueBytes * this.profile.spillMultiplier;
+        long defaultSpillBytes = this.queueBytes * policy.spillMultiplier();
         long rawSpillBytes = parseSizeSpec(this.diskSpillSpec, this.maxHeapBytes, defaultSpillBytes, true);
         this.diskSpillBytes = rawSpillBytes <= 0L ? 0L : clampLong(rawSpillBytes, MIN_SPILL_BYTES, MAX_SPILL_BYTES);
 
-        long defaultCacheBytes = proportionalBytes(this.maxHeapBytes, this.profile.cacheFraction, this.profile.cacheMinMb, this.profile.cacheMaxMb);
+        long defaultCacheBytes = policy.cache().bytes(this.maxHeapBytes);
         long rawCacheBytes = parseSizeSpec(this.cacheSpec, this.maxHeapBytes, defaultCacheBytes, false);
         this.cacheBytes = clampLong(rawCacheBytes, MIN_CACHE_BYTES, Math.min(MAX_CACHE_BYTES, Math.max(MIN_CACHE_BYTES, this.maxHeapBytes / 4L)));
         this.cacheScale = Math.max(0.25d, Math.min(32.0d, (double) this.cacheBytes / (double) BASE_CACHE_REFERENCE_BYTES));
 
-        long defaultDedupBytes = proportionalBytes(this.maxHeapBytes, this.profile.dedupFraction, this.profile.dedupMinMb, this.profile.dedupMaxMb);
+        long defaultDedupBytes = policy.dedup().bytes(this.maxHeapBytes);
         long rawDedupBytes = parseSizeSpec(this.dedupCacheSpec, this.maxHeapBytes, defaultDedupBytes, false);
         this.dedupCacheBytes = clampLong(rawDedupBytes, MIN_DEDUP_BYTES, Math.min(MAX_DEDUP_BYTES, Math.max(MIN_DEDUP_BYTES, this.maxHeapBytes / 8L)));
 
@@ -377,11 +358,6 @@ public final class MemoryConfig {
                 cacheBytes,
                 dedupCacheBytes,
                 10_000);
-    }
-
-    private static long proportionalBytes(long maxHeapBytes, double fraction, long minMb, long maxMb) {
-        long target = Math.round(Math.max(0L, maxHeapBytes) * Math.max(0.0d, fraction));
-        return clampLong(target, minMb * MIB, maxMb * MIB);
     }
 
     private static String normalizeSpec(String raw) {

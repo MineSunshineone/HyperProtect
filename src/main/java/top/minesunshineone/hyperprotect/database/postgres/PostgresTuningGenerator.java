@@ -3,6 +3,7 @@ package top.minesunshineone.hyperprotect.database.postgres;
 import java.util.Locale;
 
 import net.coreprotect.database.DatabaseType;
+import top.minesunshineone.hyperprotect.config.MemoryPolicy;
 
 /**
  * Proportional, self-adapting memory and concurrency configuration generator for PostgreSQL 17,
@@ -206,7 +207,10 @@ public final class PostgresTuningGenerator {
      * ({@code Runtime.getRuntime().maxMemory()}).
      */
     public static PluginMemoryBudget computePluginMemoryBudget(long jvmMaxHeapBytes) {
-        return computePluginMemoryBudget(jvmMaxHeapBytes, 0.15d, 32L, 512L, 0.08d, 16L, 256L, 10_000);
+        long heap = Math.max(256L * MIB, jvmMaxHeapBytes);
+        MemoryPolicy policy = MemoryPolicy.AUTO;
+        return new PluginMemoryBudget(heap, policy.queue().bytes(heap), policy.cache().bytes(heap),
+                policy.dedup().bytes(heap), 10_000);
     }
 
     public static PluginMemoryBudget computePluginMemoryBudget(

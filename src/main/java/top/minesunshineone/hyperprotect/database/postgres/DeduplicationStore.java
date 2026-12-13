@@ -17,6 +17,8 @@ import java.util.Objects;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 
+import top.minesunshineone.hyperprotect.config.MemoryPolicy;
+
 import net.coreprotect.utility.serialize.BinaryCodecSupport;
 
 /**
@@ -32,10 +34,6 @@ import net.coreprotect.utility.serialize.BinaryCodecSupport;
  * with strict clamp bounds — never hardcoded fixed GB/MB values.
  */
 public final class DeduplicationStore {
-
-    private static final long MIN_CACHE_BYTES = 4L * 1024L * 1024L; // 4 MB
-    private static final long MAX_CACHE_BYTES = 64L * 1024L * 1024L; // 64 MB
-    private static final double DEFAULT_HEAP_FRACTION = 0.0004d; // 0.04% of max heap (e.g. 64MB on 160G, 4MB on 8G)
 
     private record Namespace(String url, String schema, String prefix) {}
     private record ScopedKey<K>(Namespace namespace, K value) {}
@@ -122,8 +120,7 @@ public final class DeduplicationStore {
     }
 
     public static long computeProportionalCacheBytes(long jvmMaxHeapBytes) {
-        long proportional = (long) (Math.max(0L, jvmMaxHeapBytes) * DEFAULT_HEAP_FRACTION);
-        return Math.max(MIN_CACHE_BYTES, Math.min(MAX_CACHE_BYTES, proportional));
+        return MemoryPolicy.AUTO.dedup().bytes(jvmMaxHeapBytes);
     }
 
     public long maxCacheWeightBytes() {

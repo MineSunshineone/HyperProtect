@@ -150,13 +150,13 @@ memory:
   # Preset profile: auto (adapts to -Xmx) | low | balanced | high
   profile: auto
   # All entries below accept: auto (follows profile) | percentage (e.g. 0.2%) | fixed size (e.g. 128M, 512M, 1G)
-  # Write buffer queue cap (spills to disk when exceeded)
+  # Queue target: auto = 0.30% of heap (32-512 MiB). Changes to record capacity require a restart.
   queue: auto
-  # Disk spill cap for the write queue (set 0 to disable disk spill)
+  # Disk spill: auto = 4x queue target (2x on low); 0 disables spill. Not a restart log.
   disk-spill: auto
-  # Runtime event and lookup cache cap
+  # Runtime event and lookup cache sizing target: auto = 0.12% of heap (16-256 MiB)
   cache: auto
-  # PostgreSQL item/blockstate deduplication cache cap
+  # PostgreSQL deduplication cache weight: auto = 0.10% of heap (8-256 MiB)
   dedup-cache: auto
 
 # === Fine-Grained Machine & Mob Logging Toggles ===
