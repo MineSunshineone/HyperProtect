@@ -2,9 +2,6 @@ package net.coreprotect.config;
 
 import java.io.BufferedReader;
 import java.io.File;
-import java.net.URI;
-import java.net.URISyntaxException;
-import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -57,10 +54,6 @@ import org.bukkit.plugin.PluginManager;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 
-import net.coreprotect.model.lookup.InspectSessionStore;
-import net.coreprotect.model.lookup.LookupSession;
-import net.coreprotect.model.lookup.LookupSessionStore;
-import net.coreprotect.model.rollback.SavedRollbackStore;
 import net.coreprotect.CoreProtect;
 import net.coreprotect.bukkit.BukkitAdapter;
 import net.coreprotect.command.CommandExecutorPool;
@@ -70,24 +63,24 @@ import net.coreprotect.consumer.Consumer;
 import net.coreprotect.consumer.ContainerSnapshots;
 import net.coreprotect.consumer.Queue;
 import net.coreprotect.consumer.process.Process;
-import net.coreprotect.database.ConsumerWriteBatch;
 import net.coreprotect.database.ConsumerWriteBatch.ReferenceKind;
+import net.coreprotect.database.ConsumerWriteBatch;
 import net.coreprotect.database.Database;
 import net.coreprotect.database.DatabaseMappingCache;
 import net.coreprotect.database.DatabaseType;
 import net.coreprotect.database.QueryGuard;
 import net.coreprotect.database.RelationalConsumerWriteBatch;
 import net.coreprotect.database.RelationalDatabaseLock;
-import top.minesunshineone.hyperprotect.database.postgres.PostgresSchema;
-import top.minesunshineone.hyperprotect.database.postgres.PostgresTuningGenerator;
 import net.coreprotect.database.statement.UserStatement;
-import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
-import top.minesunshineone.hyperprotect.farm.FarmControlEngine;
 import net.coreprotect.language.LanguageService;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.language.Selector;
 import net.coreprotect.listener.ListenerHandler;
 import net.coreprotect.model.BlockGroup;
+import net.coreprotect.model.lookup.InspectSessionStore;
+import net.coreprotect.model.lookup.LookupSession;
+import net.coreprotect.model.lookup.LookupSessionStore;
+import net.coreprotect.model.rollback.SavedRollbackStore;
 import net.coreprotect.paper.PaperAdapter;
 import net.coreprotect.patch.Patch;
 import net.coreprotect.services.CoreProtectRuntime;
@@ -101,6 +94,12 @@ import net.coreprotect.utility.EntitySpawnTracking;
 import net.coreprotect.utility.ErrorReporter;
 import net.coreprotect.utility.Throwables;
 import net.coreprotect.utility.VersionUtils;
+
+import top.minesunshineone.hyperprotect.config.ConnectionPoolSettings;
+import top.minesunshineone.hyperprotect.database.postgres.PostgresSchema;
+import top.minesunshineone.hyperprotect.database.postgres.PostgresTuningGenerator;
+import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
+import top.minesunshineone.hyperprotect.farm.FarmControlEngine;
 
 public class ConfigHandler {
 
@@ -1646,103 +1645,6 @@ public class ConfigHandler {
         }
     }
 
-    public static String mysqlJdbcUrl() {
-        return mysqlJdbcUrl(host, port, database);
-    }
-
-    public static String mysqlJdbcUrl(String host, int port, String database) {
-        if (port < 1 || port > 65535) {
-            throw new IllegalArgumentException("MySQL port must be between 1 and 65535");
-        }
-        if (database == null || database.isBlank() || database.indexOf('\0') >= 0) {
-            throw new IllegalArgumentException("MySQL database must be nonempty and cannot contain NUL characters");
-        }
-        String formattedHost = formatMysqlHost(host);
-        String encodedDatabase = URLEncoder.encode(database, StandardCharsets.UTF_8).replace("+", "%20");
-        return "jdbc:mysql://" + formattedHost + ":" + port + "/" + encodedDatabase;
-    }
-
-    private static String formatMysqlHost(String host) {
-        if (host == null || host.isBlank()) {
-            throw new IllegalArgumentException("MySQL host must be a hostname or IP address");
-        }
-        for (int i = 0; i < host.length(); i++) {
-            char c = host.charAt(i);
-            if (Character.isWhitespace(c) || Character.isISOControl(c)) {
-                throw new IllegalArgumentException("MySQL host must be a hostname or IP address");
-            }
-        }
-        if (host.indexOf(':') >= 0 || host.indexOf('[') >= 0 || host.indexOf(']') >= 0) {
-            String ipv6Literal;
-            if (host.startsWith("[") && host.endsWith("]")) {
-                ipv6Literal = host.substring(1, host.length() - 1);
-            }
-            else if (host.indexOf('[') >= 0 || host.indexOf(']') >= 0) {
-                throw new IllegalArgumentException("MySQL host must be a hostname or IP address");
-            }
-            else {
-                ipv6Literal = host;
-            }
-            if (ipv6Literal.isEmpty() || ipv6Literal.indexOf(':') < 0) {
-                throw new IllegalArgumentException("MySQL host must be a hostname or IP address");
-            }
-            for (int i = 0; i < ipv6Literal.length(); i++) {
-                char c = ipv6Literal.charAt(i);
-                if (c == '[' || c == ']' || c == '?' || c == '#' || c == '/' || c == '\\' || c == '@' || c == ',' || c == '(' || c == ')') {
-                    throw new IllegalArgumentException("MySQL host must be a hostname or IP address");
-                }
-            }
-            try {
-                String bracketed = "[" + ipv6Literal + "]";
-                URI endpoint = new URI("mysql", null, bracketed, 3306, null, null, null);
-                if (!bracketed.equals(endpoint.getHost())) {
-                    throw new IllegalArgumentException("MySQL host must be a hostname or IP address");
-                }
-                return bracketed;
-            }
-            catch (URISyntaxException exception) {
-                throw new IllegalArgumentException("MySQL host must be a hostname or IP address", exception);
-            }
-        }
-        for (int i = 0; i < host.length(); i++) {
-            char c = host.charAt(i);
-            if (c == '?' || c == '#' || c == '/' || c == '\\' || c == '@' || c == ':' || c == ',' || c == '(' || c == ')' || c == '[' || c == ']' || c == '%') {
-                throw new IllegalArgumentException("MySQL host must be a hostname or IP address");
-            }
-        }
-        return host;
-    }
-
-    public static Properties mysqlConnectionProperties() {
-        Config global = Config.getGlobal();
-        Properties properties = new Properties();
-        properties.setProperty("characterEncoding", "UTF-8");
-        properties.setProperty("connectionCollation", "utf8mb4_unicode_ci");
-        properties.setProperty("allowLoadLocalInfile", "false");
-        properties.setProperty("allowUrlInLocalInfile", "false");
-        properties.setProperty("autoDeserialize", "false");
-        properties.setProperty("connectTimeout", "10000");
-        properties.setProperty("allowPublicKeyRetrieval",
-                Boolean.toString(global != null && global.MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL));
-        if (global != null && global.ENABLE_SSL) {
-            properties.setProperty("useSSL", "true");
-        }
-        else {
-            properties.setProperty("sslMode", "PREFERRED");
-        }
-        return properties;
-    }
-
-    public static int mysqlHikariMaximumPoolSize() {
-        int configured = Math.max(1, ConfigHandler.maximumPoolSize);
-        Config global = Config.getGlobal();
-        boolean lockEnabled = global == null || global.DATABASE_LOCK;
-        if (lockEnabled && configured >= 2) {
-            return configured - 1;
-        }
-        return configured;
-    }
-
     public static final long HIKARI_MAX_LIFETIME_MS = 1_200_000L; // 20 minutes (15-25 min optimal window)
     public static final long HIKARI_KEEPALIVE_MS = 300_000L; // 5 minutes
     /** Server-side read statement_timeout (35s): unblocks #summary (30s JDBC queryTimeout) while normal lookups enforce 15s via QueryGuard. */
@@ -1755,223 +1657,88 @@ public class ConfigHandler {
     public static final int PG_PREPARED_STATEMENT_CACHE_QUERIES = 512;
     public static final int PG_PREPARED_STATEMENT_CACHE_SIZE_MIB = 16;
 
+    public static String mysqlJdbcUrl() {
+        return ConnectionPoolSettings.mysqlJdbcUrl();
+    }
+
+    public static String mysqlJdbcUrl(String host, int port, String database) {
+        return ConnectionPoolSettings.mysqlJdbcUrl(host, port, database);
+    }
+
+    public static Properties mysqlConnectionProperties() {
+        return ConnectionPoolSettings.mysqlConnectionProperties();
+    }
+
+    public static int mysqlHikariMaximumPoolSize() {
+        return ConnectionPoolSettings.mysqlHikariMaximumPoolSize();
+    }
+
     public static int writePoolMaximumSize() {
-        int configured = Math.max(1, ConfigHandler.maximumPoolSize);
-        if (configured <= 2) {
-            return configured;
-        }
-        return Math.max(2, Math.min(4, configured / 2));
+        return ConnectionPoolSettings.writePoolMaximumSize();
     }
 
     public static int readPoolMaximumSize() {
-        int configured = Math.max(1, ConfigHandler.maximumPoolSize);
-        int writeSize = writePoolMaximumSize();
-        return Math.max(2, configured - writeSize);
+        return ConnectionPoolSettings.readPoolMaximumSize();
     }
 
     public static HikariConfig createMysqlHikariConfig() {
-        HikariConfig config = new HikariConfig();
-        configureMysqlDriver(config);
-
-        config.setPoolName("HyperProtect-MySQL-Write");
-        config.setJdbcUrl(mysqlJdbcUrl());
-        config.setUsername(ConfigHandler.username);
-        config.setPassword(getMysqlPassword());
-        config.setMaximumPoolSize(Math.max(1, mysqlHikariMaximumPoolSize() - mysqlReadPoolSize()));
-        config.setConnectionTimeout(10_000L);
-        config.setMaxLifetime(HIKARI_MAX_LIFETIME_MS);
-        config.setKeepaliveTime(HIKARI_KEEPALIVE_MS);
-        config.setDataSourceProperties(mysqlConnectionProperties());
-        applyMysqlPerformanceProperties(config);
-        return config;
+        return ConnectionPoolSettings.createMysqlHikariConfig();
     }
 
-    private static int mysqlReadPoolSize() {
-        return Math.min(readPoolMaximumSize(), Math.max(0, mysqlHikariMaximumPoolSize() - 1));
+    static int mysqlReadPoolSize() {
+        return ConnectionPoolSettings.mysqlReadPoolSize();
     }
 
     public static HikariConfig createMysqlReadOnlyHikariConfig() {
-        HikariConfig config = new HikariConfig();
-        configureMysqlDriver(config);
-
-        config.setPoolName("HyperProtect-MySQL-Read");
-        config.setJdbcUrl(mysqlJdbcUrl());
-        config.setUsername(ConfigHandler.username);
-        config.setPassword(getMysqlPassword());
-        config.setReadOnly(true);
-        config.setMaximumPoolSize(Math.max(1, mysqlReadPoolSize()));
-        config.setConnectionTimeout(10_000L);
-        config.setMaxLifetime(HIKARI_MAX_LIFETIME_MS);
-        config.setKeepaliveTime(HIKARI_KEEPALIVE_MS);
-        Properties props = mysqlConnectionProperties();
-        props.setProperty("socketTimeout", Integer.toString(READ_STATEMENT_TIMEOUT_MS));
-        props.setProperty("sessionVariables", "max_execution_time=" + READ_STATEMENT_TIMEOUT_MS + ",lock_wait_timeout=" + (READ_LOCK_TIMEOUT_MS / 1000));
-        config.setDataSourceProperties(props);
-        applyMysqlPerformanceProperties(config);
-        return config;
-    }
-
-    private static void configureMysqlDriver(HikariConfig config) {
-        try {
-            Class.forName("com.mysql.cj.jdbc.Driver");
-            config.setDriverClassName("com.mysql.cj.jdbc.Driver");
-        }
-        catch (Exception e) {
-            config.setDriverClassName("com.mysql.jdbc.Driver");
-        }
-    }
-
-    private static void applyMysqlPerformanceProperties(HikariConfig config) {
-        config.addDataSourceProperty("cachePrepStmts", "true");
-        config.addDataSourceProperty("prepStmtCacheSize", "250");
-        config.addDataSourceProperty("prepStmtCacheSqlLimit", "2048");
-        config.addDataSourceProperty("useServerPrepStmts", "true");
-        config.addDataSourceProperty("useLocalSessionState", "true");
-        config.addDataSourceProperty("rewriteBatchedStatements", "true");
-        config.addDataSourceProperty("cacheServerConfiguration", "true");
-        config.addDataSourceProperty("maintainTimeStats", "false");
+        return ConnectionPoolSettings.createMysqlReadOnlyHikariConfig();
     }
 
     public static String postgresJdbcUrl() {
-        return postgresJdbcUrl(postgresHost, postgresPort, postgresDatabase);
+        return ConnectionPoolSettings.postgresJdbcUrl();
     }
 
     public static String postgresJdbcUrl(String host, int port, String database) {
-        if (port < 1 || port > 65535) {
-            throw new IllegalArgumentException("PostgreSQL port must be between 1 and 65535");
-        }
-        if (database == null || database.isBlank() || database.indexOf('\0') >= 0) {
-            throw new IllegalArgumentException("PostgreSQL database must be nonempty and cannot contain NUL characters");
-        }
-        String formattedHost = formatMysqlHost(host);
-        String encodedDatabase = URLEncoder.encode(database, StandardCharsets.UTF_8).replace("+", "%20");
-        return "jdbc:postgresql://" + formattedHost + ":" + port + "/" + encodedDatabase;
+        return ConnectionPoolSettings.postgresJdbcUrl(host, port, database);
     }
 
     public static Properties postgresConnectionProperties() {
-        Properties properties = new Properties();
-        if (postgresUsername != null) {
-            properties.setProperty("user", postgresUsername);
-        }
-        String resolvedPassword = getPostgresPassword();
-        if (resolvedPassword != null && !resolvedPassword.isEmpty()) {
-            properties.setProperty("password", resolvedPassword);
-        }
-        properties.setProperty("connectTimeout", "10");
-        properties.setProperty("socketTimeout", "60");
-        properties.setProperty("tcpKeepAlive", "true");
-        properties.setProperty("reWriteBatchedInserts", "true");
-        properties.setProperty("preparedStatementCacheQueries", Integer.toString(PG_PREPARED_STATEMENT_CACHE_QUERIES));
-        properties.setProperty("preparedStatementCacheSizeMiB", Integer.toString(PG_PREPARED_STATEMENT_CACHE_SIZE_MIB));
-        properties.setProperty("ApplicationName", "HyperProtect");
-        if (postgresSslMode != null && !postgresSslMode.isBlank()) {
-            properties.setProperty("sslmode", postgresSslMode.strip());
-        }
-        if (postgresSchema != null && !postgresSchema.isBlank()) {
-            properties.setProperty("currentSchema", postgresSchema.strip());
-        }
-        return properties;
-    }
-
-    // No TimescaleDB startup parameter until the extension and its catalog have been checked.
-    // In particular, a failed repair must override even a database/role default of ON.
-    private static String chunkSkippingOption(DatabaseType mode) {
-        var init = postgresInitResult;
-        if (mode != DatabaseType.POSTGRESQL_TIMESCALEDB || init == null || !init.effectiveMode().isTimescaleDB()
-                || init.timescaleVersion() == null || !init.timescaleVersion().isAtLeast(PostgresSchema.CHUNK_SKIPPING_MIN_VERSION)) {
-            return "";
-        }
-        return " -c timescaledb.enable_chunk_skipping=" + (init.chunkSkippingEnabled() ? "on" : "off");
+        return ConnectionPoolSettings.postgresConnectionProperties();
     }
 
     public static String buildPostgresWriteOptions(boolean asyncCommit) {
-        return buildPostgresWriteOptions(asyncCommit, databaseType);
+        return ConnectionPoolSettings.buildPostgresWriteOptions(asyncCommit);
     }
 
     public static String buildPostgresWriteOptions(boolean asyncCommit, DatabaseType mode) {
-        StringBuilder options = new StringBuilder();
-        options.append("-c idle_in_transaction_session_timeout=").append(WRITE_IDLE_IN_TX_TIMEOUT_MS);
-        if (asyncCommit) {
-            options.append(" -c synchronous_commit=off");
-        }
-        return options.append(chunkSkippingOption(mode)).toString();
+        return ConnectionPoolSettings.buildPostgresWriteOptions(asyncCommit, mode);
     }
 
     public static String buildPostgresReadOnlyOptions(DatabaseType mode) {
-        StringBuilder options = new StringBuilder();
-        options.append("-c jit=off")
-                .append(" -c plan_cache_mode=force_custom_plan")
-                .append(" -c statement_timeout=").append(READ_STATEMENT_TIMEOUT_MS)
-                .append(" -c lock_timeout=").append(READ_LOCK_TIMEOUT_MS)
-                .append(" -c idle_in_transaction_session_timeout=").append(READ_IDLE_IN_TX_TIMEOUT_MS);
-        return options.append(chunkSkippingOption(mode)).toString();
+        return ConnectionPoolSettings.buildPostgresReadOnlyOptions(mode);
     }
 
     public static String buildPostgresMaintenanceOptions(DatabaseType mode) {
-        StringBuilder options = new StringBuilder();
-        options.append("-c jit=off")
-                .append(" -c plan_cache_mode=force_custom_plan")
-                .append(" -c statement_timeout=0");
-        return options.append(chunkSkippingOption(mode)).toString();
+        return ConnectionPoolSettings.buildPostgresMaintenanceOptions(mode);
     }
 
     public static Properties postgresMaintenanceProperties() {
-        return postgresMaintenanceProperties(ConfigHandler.databaseType);
+        return ConnectionPoolSettings.postgresMaintenanceProperties();
     }
 
     public static Properties postgresMaintenanceProperties(DatabaseType mode) {
-        Properties properties = postgresConnectionProperties();
-        properties.setProperty("ApplicationName", "HyperProtect-Maintenance");
-        properties.setProperty("socketTimeout", "0");
-        properties.setProperty("options", buildPostgresMaintenanceOptions(mode));
-        return properties;
+        return ConnectionPoolSettings.postgresMaintenanceProperties(mode);
     }
 
     public static HikariConfig createPostgresHikariConfig() {
-        HikariConfig config = new HikariConfig();
-        config.setDriverClassName(org.postgresql.Driver.class.getName());
-        config.setPoolName("HyperProtect-PostgreSQL-Write");
-        config.setJdbcUrl(postgresJdbcUrl());
-        config.setUsername(ConfigHandler.postgresUsername);
-        config.setPassword(getPostgresPassword());
-        config.setMaximumPoolSize(writePoolMaximumSize());
-        config.setConnectionTimeout(10_000L);
-        config.setMaxLifetime(HIKARI_MAX_LIFETIME_MS);
-        config.setKeepaliveTime(HIKARI_KEEPALIVE_MS);
-        Properties props = postgresConnectionProperties();
-        props.remove("user");
-        props.remove("password");
-        props.setProperty("ApplicationName", "HyperProtect-Write");
-        props.setProperty("options", buildPostgresWriteOptions(postgresAsyncCommit));
-        config.setDataSourceProperties(props);
-        return config;
+        return ConnectionPoolSettings.createPostgresHikariConfig();
     }
 
     public static HikariConfig createPostgresReadOnlyHikariConfig() {
-        return createPostgresReadOnlyHikariConfig(ConfigHandler.databaseType);
+        return ConnectionPoolSettings.createPostgresReadOnlyHikariConfig();
     }
 
     public static HikariConfig createPostgresReadOnlyHikariConfig(DatabaseType mode) {
-        HikariConfig config = new HikariConfig();
-        config.setDriverClassName(org.postgresql.Driver.class.getName());
-        config.setPoolName("HyperProtect-PostgreSQL-Read");
-        config.setJdbcUrl(postgresJdbcUrl());
-        config.setUsername(ConfigHandler.postgresUsername);
-        config.setPassword(getPostgresPassword());
-        config.setReadOnly(true);
-        config.setMaximumPoolSize(readPoolMaximumSize());
-        config.setConnectionTimeout(10_000L);
-        config.setMaxLifetime(HIKARI_MAX_LIFETIME_MS);
-        config.setKeepaliveTime(HIKARI_KEEPALIVE_MS);
-        Properties props = postgresConnectionProperties();
-        props.remove("user");
-        props.remove("password");
-        props.setProperty("ApplicationName", "HyperProtect-Read");
-        props.setProperty("socketTimeout", Integer.toString(READ_SOCKET_TIMEOUT_SECONDS));
-        props.setProperty("cancelSignalTimeout", "5");
-        props.setProperty("options", buildPostgresReadOnlyOptions(mode));
-        config.setDataSourceProperties(props);
-        return config;
+        return ConnectionPoolSettings.createPostgresReadOnlyHikariConfig(mode);
     }
 
     private static boolean initializeDatabase(boolean startup) throws SQLException {
