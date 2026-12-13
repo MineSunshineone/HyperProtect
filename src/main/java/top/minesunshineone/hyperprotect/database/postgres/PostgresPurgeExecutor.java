@@ -18,6 +18,7 @@ import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.database.Database;
 import net.coreprotect.database.DatabaseType;
 import net.coreprotect.database.PurgeFilter;
+import net.coreprotect.database.TablePrefix;
 import net.coreprotect.model.action.LookupActions;
 
 /**
@@ -501,7 +502,7 @@ public final class PostgresPurgeExecutor {
         try (Statement stmt = connection.createStatement()) {
             for (String table : targets) {
                 checkCancelled(cancellationCheck);
-                String safeFullTable = PostgresSchema.validatePrefix(p + table);
+                String safeFullTable = TablePrefix.quoteIdentifier(p + table, DatabaseType.POSTGRESQL);
                 stmt.execute(commandPrefix + safeFullTable);
                 if (renewLock != null) {
                     renewLock.run();
@@ -796,8 +797,9 @@ public final class PostgresPurgeExecutor {
     }
 
     static void detachAndDropPartition(Connection connection, String parentTable, String childPartition) throws SQLException {
-        String parent = PostgresSchema.validatePrefix(parentTable);
-        String child = quoteIdentifier(PostgresSchema.validatePrefix(childPartition)); // exact catalog spelling
+        // Both names are complete identifiers, not the shorter configured table prefix.
+        String parent = TablePrefix.quoteIdentifier(parentTable, DatabaseType.POSTGRESQL);
+        String child = TablePrefix.quoteIdentifier(childPartition, DatabaseType.POSTGRESQL);
         String detach = "ALTER TABLE " + parent + " DETACH PARTITION " + child;
         // Our parents have DEFAULT partitions, precluding DETACH CONCURRENTLY. Keep DETACH (or
         // FINALIZE for an interrupted legacy purge) and DROP in a single statement/transaction.
