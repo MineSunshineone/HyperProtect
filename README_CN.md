@@ -28,8 +28,8 @@
 ## 核心特性
 
 - **100% 无缝替代 CoreProtect**：保留 `provides: [CoreProtect]`、`net.coreprotect.CoreProtectAPI`、所有 `/co` 与 `/hp` 命令及 `coreprotect.*` / `hyperprotect.*` 权限，所有依赖 CoreProtectAPI 的第三方插件可直接无缝联动。
-- **现代高性能存储引擎**：原生支持 **PostgreSQL 17 + TimescaleDB**（Hypercore 列式压缩、128×128 空间网格索引、追加写事件表配合独立 `hp_rollback_state`、`drop_chunks` 秒级清理）、**PostgreSQL 17** 原生分区表，以及 **MySQL 8+** 兼容。
-- **高吞吐低占用写入管线**：无锁 MPSC 队列与有界磁盘溢出缓冲、按堆内存自适应的预算管理（`memory.profile: auto`）、二进制 `COPY` / `UNNEST` 批量写入、LZ4 二进制编码与 SHA-256 元数据/头颅去重。
+- **现代高性能存储引擎**：原生支持 **PostgreSQL 17 + TimescaleDB**（Hypercore 列式压缩、128×128 空间网格索引、追加写事件表配合独立 `hp_rollback_state`、按条件使用 `drop_chunks` 清理过期块）、**PostgreSQL 17** 原生分区表，以及 **MySQL 8+** 兼容。
+- **高吞吐低占用写入管线**：有界多生产者队列与异步磁盘溢写、按堆内存自适应的预算管理（`memory.profile: auto`）、二进制 `COPY` / `UNNEST` 批量写入、LZ4 二进制编码与 SHA-256 元数据/头颅去重。
 - **Paper 与 Folia 1.21–26.4 原生适配**：区域安全的异步查询、游标分页与直达跳页、6 ms 协作式 Folia 区域分片回滚，完整覆盖 1.21–26.4 全部方块与实体。
 - **零 NMS CraftEngine 与 WorldEdit 联动**：软依赖支持 **CraftEngine** 自定义方块、家具、物品及本地化中文名称，完整兼容 **WorldEdit / FAWE** 操作记录。
 - **智能默认配置与 `x9999` 容器合并**：默认开启生产级防刷屏策略，支持红石机器容器高频交互 `x9999` 智能合并（贵重/带 NBT/自定义物品保持精确逐条记录），保留经典 `#tnt` / `#creeper` / `#bed` 爆炸归因。
@@ -42,10 +42,10 @@
 
 ### 为什么更快？
 
-- **无锁队列 + 二进制 `COPY` 批量写入**：采用无锁 MPSC 队列（支持有界磁盘溢出）搭配 Hi-Lo 序列号预分配，走 PostgreSQL 原生 **Binary `COPY`** / `UNNEST` 批写，彻底告别逐行 `INSERT` 网络往返与主线程抖动。
+- **有界队列与批量写入**：新事件和待重试批次共用主队列容量。队列满时，可编码的记录异步溢写到磁盘，无法编码的活对象使用独立的有界备用队列。PostgreSQL 使用 Hi-Lo 预分配 ID，并以二进制 `COPY` / `UNNEST` 批写。
 - **时间分片 + 128×128 空间网格索引**：所有事件表按时间自动切块（12h / 3d / 7d），配合 `(wid, grid_x, grid_z, time DESC, rowid DESC)` 与 `(wid, x, z, y, time DESC, rowid DESC)` 索引。`/co i`、`/co l`、`/co near` 可直接按时间裁剪分片、下推 `grid_x`/`grid_z` 精准命中索引；首页先探查近期热块，第 2 页起通过标量 `time <= ?` 游标继续裁剪历史分片。
 - **延迟关联 + 跳过无谓全表扫描**：查询内层直查基表、不展开视图，仅对最终返回的一页结果延迟关联元数据与回滚表；`#rolledback` 与容器/告示牌还原直接从体量极小的 `hp_rollback_state` 反查驱动。
-- **秒级在线清理**：`/hp purge` 直接调用 TimescaleDB `drop_chunks`（按块安全检测活跃实体引用）或 PG17 原子执行的分区分离与删除 整块卸载过期数据，替代耗时数小时的 `DELETE` 锁表扫描。
+- **在线清理**：在 PG17 和 TimescaleDB 上，`/hp purge t:30d` 和自动保留期清理允许审计写入继续。符合条件的完整过期分区或块可整段删除；部分过期数据和活跃实体引用需要额外处理。筛选清理、锁等待及 `#optimize` 的影响见[配置指南](docs/config_CN.md)。
 
 ### 为什么更省存储？
 
@@ -64,7 +64,7 @@
 | **写入管线** | 批量 `INSERT` | **Binary `COPY`** / `UNNEST` + Hi-Lo 预分配 | **Binary `COPY`** / `UNNEST` + Hi-Lo 预分配 |
 | **回滚状态更新** | 原地 `UPDATE` 事件表 | 事件表纯追加 + 独立 `hp_rollback_state` | 事件表纯追加 + 独立 `hp_rollback_state`（不触发解压重写） |
 | **NBT / 头颅存储** | 每行重复存储 | LZ4 压缩 + SHA-256 字典去重 | LZ4 压缩 + SHA-256 字典去重 |
-| **在线清理（`/hp purge`）** | 逐行 `DELETE` 扫描锁表 | 在同一事务中分离并删除分区 | 按块安全秒级 `drop_chunks` |
+| **在线清理（`/hp purge`）** | 逐行 `DELETE` 扫描锁表 | 在同一事务中分离并删除分区 | 按条件使用 `drop_chunks` |
 
 ### 真实生产大库压测（55 亿行，335 天历史）
 
@@ -137,7 +137,7 @@ Hey Claude, help me migrate my HyperProtect PostgreSQL 17 database to TimescaleD
 | `/hp rollback <参数>`（`/hp rb`、`/co rb`） | 回滚记录（支持 `#preview` 预览、`/hp apply`、`/hp cancel`、`/hp undo`）。 |
 | `/hp restore <参数>`（`/hp rs`、`/co rs`） | 还原已被回滚的记录。 |
 | `/hp status`（`/co status`） | 查看数据库后端、写入队列水位、读写连接池、内存预算及 CraftEngine / WorldEdit 联动状态。 |
-| `/hp purge t:<时间>`（`/co purge`） | 在线清理历史数据（TimescaleDB 使用 `drop_chunks`，PG17 使用 `DETACH PARTITION`）。 |
+| `/hp purge t:<时间>`（`/co purge`） | 按截止时间清理历史。PG 和 TimescaleDB 无筛选时可在线执行，带筛选时暂停写入。 |
 | `/hp migrate` | 将旧版 CoreProtect MySQL 数据流式迁移至 PostgreSQL / TimescaleDB：`/hp migrate start [prefix:co_] [t:90d] [filter:clean\|none]`（支持 `status` / `stop` / `reset`）。 |
 
 ## 统计信息 (bStats)

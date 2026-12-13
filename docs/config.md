@@ -16,6 +16,31 @@ Existing MySQL databases are checked in the background for the entity lookup ind
 
 `timescaledb-index-maintenance` defaults to `false`. Enable it only during a maintenance window when audit writes can briefly wait, then run `/hp reload`. The task checks only the active database, schema and table prefix. If an upgrade fails, retry in a later maintenance window. Turn the option off and reload when finished. It does not change retention and has no effect on native PostgreSQL or MySQL.
 
+## Ingestion and rollback budgets
+
+- `memory.queue` sets the main record capacity, estimated at 512 bytes per event. It is not a hard heap limit. Uncommitted retries keep their slots and run before newer ordinary events. `memory.disk-spill` bounds temporary spill data; set it to `0` to disable spilling. **Spill files are not a write-ahead log and do not support restart or crash recovery.**
+- Live objects that cannot be encoded safely share a separate bounded reserve with priority retries. When the main queue and available spill space fill up, noncritical machine events are dropped and counted. If the reserve also fills up, critical submissions fail explicitly. Check pending, spilled and dropped counts in `/hp status` and investigate database and disk health.
+
+`memory.profile` sets the targets for entries left on `auto`. Fractions refer to the JVM maximum heap (`-Xmx`); ranges in parentheses are in MiB. These are on-demand targets, not startup allocations.
+
+| Profile | Write queue | Runtime caches | PG deduplication | Initial rollback or restore window |
+| --- | --- | --- | --- | --- |
+| `auto` (default) | 0.30% (32–512) | 0.12% (16–256) | 0.10% (8–256) | 1/16 (16–2,048) |
+| `low` | 0.08% (16–128) | 0.04% (8–64) | 0.02% (2–16) | 1/32 (8–512) |
+| `balanced` | 0.15% (32–256) | 0.08% (16–128) | 0.04% (4–32) | 1/20 (16–1,024) |
+| `high` | 0.50% (64–512) | 0.20% (32–512) | 0.20% (16–512) | 1/8 (32–4,096) |
+
+- Queue slots round up to a power of two, capped at 1,048,576. `memory.disk-spill: auto` allows four times the queue byte target (twice for `low`). Runtime caches scale by entry count and deduplication caches by weight; neither measures actual h- With `memory.rollback: auto`, the table specifies an **initial window, not a hard per-operation ceiling**. Main and item queries share the budget. When the window fills, a fresh heap check allows another window if space is available. For example, `auto` on an 8 GiB heap starts at 512 MiB and can grow beyond it without switching to `high`.
+- To enforce a ceiling, use a size such as `1G` or a percentage such as `50%`. Values are clamped to 4 MiB through the maximum heap, not one quarter of it. An explicit value equal to the initial window is still a hard ceiling.
+- All modes reserve 1/32 of the maximum heap (8–256 MiB) for the server. Headroom is checked at admission, roughly every 4 MiB of estimated charges, on renewal and before dispatching world work. A transient low sample does not permanently reduce subsequent allowances. Insufficient headroom or hitting an explicit ceiling aborts before world changes, never by truncating results. This guard covers read and grouping costs, not the whole JVM.
+the limit.
+- `/hp status` includes buffered rows in the main watermark; retries and deferred rows are a subset, and the reserve is separate. The memory line shows targets and, when lower, the rollback allowance for a new operation. PostgreSQL deduplication statistics aggregate requests, hit rate (`—` before the first request) and evictions across six shared caches. Batch-local maps are excluded; explicit clears are not evictions. Counters survive reloads.
+- `/hp reload` applies spill limits, caches and future rollback budgets. If the main queue slot count changes, the plugin shows both the live and requested capacities. **Restart the server** to switch capacities without discarding the backlog. No restart is needed if both byte targets round to the same slot count.
+
+## Writes during retention
+
+On PostgreSQL and TimescaleDB, cutoff-only retention (`/hp purge t:30d` or `auto-purge`) does not pause the entire writer. Database locks can still delay individual writes. World, radius, event filters and two-sided time ranges require exclusive maintenance. With `#optimize`, collecting unused deduplication entries also requires write isolation. Do not overlap purges with rollback, restore or reload.
+
 ## Optional: merge old compressed block chunks
 
 **Disabled by default.** On TimescaleDB 2.26 or later, HyperProtect can merge small historical chunks of the active `<prefix>block` table. This can reduce query planning time when inspecting a single coordinate across the full history. Merging changes how rows are partitioned on disk: it does not delete or aggregate events, resize new chunks, change the compression window, enable index maintenance, or affect other tables.

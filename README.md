@@ -28,8 +28,8 @@
 ## Key Enhancements Beyond CoreProtect
 
 - **Complete CoreProtect Drop-in Compatibility**: Keeps `provides: [CoreProtect]`, `net.coreprotect.CoreProtectAPI`, all `/co` & `/hp` commands, and `coreprotect.*` + `hyperprotect.*` permissions so third-party plugins work without modification.
-- **Modern Storage Backends**: Native **PostgreSQL 17 + TimescaleDB** (Hypercore columnar compression, 128×128 spatial grid pruning, append-only event tables with separate `hp_rollback_state`, instant `drop_chunks` purge), **PostgreSQL 17** declarative partitioning, and **MySQL 8+** compatibility.
-- **High-Throughput, Low-Footprint Pipeline**: Lock-free MPSC queue with bounded disk spill, proportional heap-aware memory budgets (`memory.profile: auto`), binary `COPY` / `UNNEST` batching, LZ4 binary codecs, and SHA-256 metadata/skull deduplication.
+- **Modern Storage Backends**: Native **PostgreSQL 17 + TimescaleDB** (Hypercore columnar compression, 128×128 spatial grid pruning, append-only event tables with separate `hp_rollback_state`, `drop_chunks` for eligible expired chunks), **PostgreSQL 17** declarative partitioning, and **MySQL 8+** compatibility.
+- **High-Throughput, Low-Footprint Pipeline**: Bounded MPSC queue with asynchronous disk spill, proportional heap-aware memory budgets (`memory.profile: auto`), binary `COPY` / `UNNEST` batching, LZ4 binary codecs, and SHA-256 metadata/skull deduplication.
 - **Paper & Folia 1.21–26.4 Native**: Region-safe async lookups, keyset pagination with direct page jumps, cooperative 6 ms Folia region-scheduled rollbacks, and full 1.21–26.4 block/entity coverage.
 - **Zero-NMS CraftEngine & WorldEdit**: Soft-depend integration for **CraftEngine** custom blocks, furniture, items, and localized names, plus **WorldEdit / FAWE** logging.
 - **Smart Defaults & `x9999` Coalescing**: Optional `x9999` bulk machine-container merging while keeping valuable/NBT/custom items exact, plus classic `#tnt`/`#creeper`/`#bed` explosion attribution.
@@ -42,10 +42,10 @@ Traditional CoreProtect deployments on MySQL/SQLite suffer from massive single-t
 
 ### Why It's Fast
 
-- **Binary `COPY` Batch Pipeline**: A lock-free MPSC queue (with bounded disk spill) batches events into PostgreSQL **Binary `COPY`** / `UNNEST` writes with Hi-Lo ID pre-allocation, eliminating per-row `INSERT` overhead and server tick spikes.
+- **Bounded Ingestion and Batch Writes**: New events and retained retries share the main queue capacity. Eligible overflow is staged for asynchronous disk writes; live objects use a separate bounded reserve. PostgreSQL batches use binary `COPY` / `UNNEST` and Hi-Lo ID allocation.
 - **Time Partitioning + 128×128 Spatial Grid Indexing**: Tables are chunked by `time` (12h / 3d / 7d) and indexed on `(wid, grid_x, grid_z, time DESC, rowid DESC)` and `(wid, x, z, y, time DESC, rowid DESC)`. `/co i`, `/co l`, and `/co near` prune chunks by time, push `grid_x`/`grid_z` (`=` / `ANY`), probe hot chunks first on Page 1, and use scalar `time <= ?` keyset cursors on Page 2+ so queries avoid scanning cold history.
 - **Deferred Joins & Base-Table Reads**: Lookup and inspector queries read base hypertables directly and defer `hp_item_meta_map` / `hp_rollback_state` joins to only the final page rows; `#rolledback` and container/sign restores reverse-drive directly from the tiny `hp_rollback_state` table.
-- **Millisecond Online Purges**: `/hp purge` drops expired chunks via TimescaleDB `drop_chunks` (per-chunk active-entity safe) or an atomic PostgreSQL 17 partition detach and drop, replacing hours of table-locking `DELETE` scans.
+- **Online Retention**: On PG17 and TimescaleDB, `/hp purge t:30d` and scheduled retention allow audit writes to continue. Eligible expired partitions or chunks can be dropped as a unit. Partial ranges and active entity references need additional checks. See [configuration](docs/config.md) for scoped purges, lock waits and `#optimize`.
 
 ### Why It Saves Storage
 
@@ -64,7 +64,7 @@ Traditional CoreProtect deployments on MySQL/SQLite suffer from massive single-t
 | **Write Pipeline** | Batched `INSERT` | **Binary `COPY`** / `UNNEST` + Hi-Lo IDs | **Binary `COPY`** / `UNNEST` + Hi-Lo IDs |
 | **Rollback Writes** | In-place `UPDATE` on event rows | Append-only events + `hp_rollback_state` | Append-only events + `hp_rollback_state` (zero chunk rewrites) |
 | **NBT & Skull Storage** | Duplicated per row | LZ4 + SHA-256 deduplication dictionaries | LZ4 + SHA-256 deduplication dictionaries |
-| **Online Purge (`/hp purge`)** | Row-by-row `DELETE` scans | Atomic partition detach and drop | Instant per-chunk `drop_chunks` |
+| **Online Purge (`/hp purge`)** | Row-by-row `DELETE` scans | Atomic partition detach and drop | `drop_chunks` for eligible chunks |
 
 ### Real-World Benchmark (5.5B Rows, 335 Days History)
 
@@ -137,7 +137,7 @@ Commands accept `/hp`, `/hyperprotect`, `/co`, `/core`, or `/coreprotect` (full 
 | `/hp rollback <params>` (`/hp rb`, `/co rb`) | Roll back changes (supports `#preview`, `/hp apply`, `/hp cancel`, `/hp undo`). |
 | `/hp restore <params>` (`/hp rs`, `/co rs`) | Restore previously rolled-back changes. |
 | `/hp status` (`/co status`) | Show database backend, queue watermark, connection pools, memory budget, and CraftEngine/WorldEdit status. |
-| `/hp purge t:<time>` (`/co purge`) | Online purge of old history (`drop_chunks` on TimescaleDB, `DETACH PARTITION` on PG17). |
+| `/hp purge t:<time>` (`/co purge`) | Remove old history. Cutoff-only purges can run online on PG and TimescaleDB; scoped purges pause writes. |
 | `/hp migrate` | Stream legacy CoreProtect MySQL data into PostgreSQL/TimescaleDB: `/hp migrate start [prefix:co_] [t:90d] [filter:clean\|none]` (`status` / `stop` / `reset` supported). |
 
 ## Metrics (bStats)
