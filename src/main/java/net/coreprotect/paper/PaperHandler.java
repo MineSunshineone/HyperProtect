@@ -89,14 +89,14 @@ public class PaperHandler extends PaperAdapter {
 
     @Override
     public void prefetchChunk(World world, int chunkX, int chunkZ) {
-        if (!world.isChunkLoaded(chunkX, chunkZ)) {
+        if (!isOwnedByCurrentRegion(world, chunkX, chunkZ) || !world.isChunkLoaded(chunkX, chunkZ)) {
             world.getChunkAtAsync(chunkX, chunkZ);
         }
     }
 
     @Override
     public CompletableFuture<org.bukkit.Chunk> prefetchChunkAsync(World world, int chunkX, int chunkZ) {
-        if (world.isChunkLoaded(chunkX, chunkZ)) {
+        if (isOwnedByCurrentRegion(world, chunkX, chunkZ) && world.isChunkLoaded(chunkX, chunkZ)) {
             return CompletableFuture.completedFuture(world.getChunkAt(chunkX, chunkZ));
         }
         return world.getChunkAtAsync(chunkX, chunkZ);
@@ -306,6 +306,20 @@ public class PaperHandler extends PaperAdapter {
     }
 
     @Override
+    public boolean sendInspectorActionBar(Player player, String prefix, String suffix) {
+        if (!supportsAdventure || player == null) {
+            return false;
+        }
+        try {
+            return PaperComponentChat.sendInspectorActionBar(player, prefix, suffix);
+        }
+        catch (LinkageError e) {
+            disableAdventure(e);
+            return false;
+        }
+    }
+
+    @Override
     public boolean isOwnedByCurrentRegion(Entity entity) {
         return !ConfigHandler.isFolia || Bukkit.isOwnedByCurrentRegion(entity);
     }
@@ -331,6 +345,9 @@ public class PaperHandler extends PaperAdapter {
     @Override
     public void scheduleSyncDelayedTask(Plugin plugin, Runnable task, Runnable retiredTask, Object regionData, long delayTicks) {
         if (regionData instanceof Location location) {
+            if (location.getWorld() == null) {
+                throw new java.util.concurrent.RejectedExecutionException("Region world unavailable");
+            }
             if (delayTicks <= 0L) {
                 plugin.getServer().getRegionScheduler().run(plugin, location, value -> task.run());
             }
@@ -341,7 +358,9 @@ public class PaperHandler extends PaperAdapter {
         else if (regionData instanceof Entity entity) {
             var scheduled = delayTicks <= 0L ? entity.getScheduler().run(plugin, value -> task.run(), retiredTask)
                     : entity.getScheduler().runDelayed(plugin, value -> task.run(), retiredTask, delayTicks);
-            if (scheduled == null && retiredTask != null) retiredTask.run();
+            if (scheduled == null) {
+                throw new java.util.concurrent.RejectedExecutionException("Entity already retired");
+            }
         }
         else {
             if (delayTicks <= 0L) {
@@ -355,13 +374,21 @@ public class PaperHandler extends PaperAdapter {
 
     @Override
     public Object scheduleSyncRepeatingTask(Plugin plugin, Runnable task, Object regionData, long delayTicks, long periodTicks) {
+        return scheduleSyncRepeatingTask(plugin, task, null, regionData, delayTicks, periodTicks);
+    }
+
+    @Override
+    public Object scheduleSyncRepeatingTask(Plugin plugin, Runnable task, Runnable retiredTask, Object regionData, long delayTicks, long periodTicks) {
         long initialDelay = Math.max(1L, delayTicks);
         long period = Math.max(1L, periodTicks);
         if (regionData instanceof Location location) {
+            if (location.getWorld() == null) {
+                return null;
+            }
             return plugin.getServer().getRegionScheduler().runAtFixedRate(plugin, location, value -> task.run(), initialDelay, period);
         }
         else if (regionData instanceof Entity entity) {
-            return entity.getScheduler().runAtFixedRate(plugin, value -> task.run(), null, initialDelay, period);
+            return entity.getScheduler().runAtFixedRate(plugin, value -> task.run(), retiredTask, initialDelay, period);
         }
         else {
             return plugin.getServer().getGlobalRegionScheduler().runAtFixedRate(plugin, value -> task.run(), initialDelay, period);

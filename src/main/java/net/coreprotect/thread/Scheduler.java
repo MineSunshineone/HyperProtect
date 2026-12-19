@@ -1,5 +1,7 @@
 package net.coreprotect.thread;
 
+import java.util.concurrent.RejectedExecutionException;
+
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Entity;
 import org.bukkit.scheduler.BukkitTask;
@@ -54,48 +56,80 @@ public class Scheduler {
         }
     }
 
+    private static boolean hasInvalidLocationWorld(Object regionData) {
+        if (regionData instanceof org.bukkit.Location location) {
+            try {
+                return location.getWorld() == null;
+            }
+            catch (IllegalArgumentException ignored) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public static void scheduleSyncDelayedTask(CoreProtect plugin, Runnable task, Object regionData, int delay) {
         scheduleSyncDelayedTask(plugin, task, null, regionData, delay);
     }
 
     public static void scheduleSyncDelayedTask(CoreProtect plugin, Runnable task, Runnable retiredTask, Object regionData, int delay) {
-        if (ConfigHandler.isFolia) {
-            if (PaperAdapter.ADAPTER != null) {
+        if (plugin == null || task == null || !plugin.isEnabled() || hasInvalidLocationWorld(regionData)
+                || (ConfigHandler.isFolia ? PaperAdapter.ADAPTER == null : plugin.getServer() == null)) {
+            if (retiredTask == null) throw new RejectedExecutionException("Cannot schedule sync task");
+            retiredTask.run();
+            return;
+        }
+        try {
+            if (ConfigHandler.isFolia) {
                 PaperAdapter.ADAPTER.scheduleSyncDelayedTask(plugin, task, retiredTask, regionData, delay);
             }
-        }
-        else {
-            if (delay <= 0) {
+            else if (delay <= 0) {
                 plugin.getServer().getScheduler().runTask(plugin, task);
             }
             else {
                 plugin.getServer().getScheduler().runTaskLater(plugin, task, delay);
             }
         }
+        catch (RuntimeException failure) {
+            // Callers without a retirement callback use their catch block to finish pending futures.
+            if (retiredTask == null) throw failure;
+            retiredTask.run();
+        }
     }
 
     public static Object scheduleSyncRepeatingTask(CoreProtect plugin, Runnable task, Object regionData, int delay, int period) {
-        if (ConfigHandler.isFolia) {
-            return PaperAdapter.ADAPTER != null ? PaperAdapter.ADAPTER.scheduleSyncRepeatingTask(plugin, task, regionData, delay, period) : null;
+        if (plugin == null || task == null || hasInvalidLocationWorld(regionData)) {
+            return null;
         }
-        else {
-            return plugin.getServer().getScheduler().runTaskTimer(plugin, task, Math.max(0L, delay), Math.max(1L, period));
+        try {
+            if (ConfigHandler.isFolia) {
+                return PaperAdapter.ADAPTER != null ? PaperAdapter.ADAPTER.scheduleSyncRepeatingTask(plugin, task, regionData, delay, period) : null;
+            }
+            else {
+                if (plugin.getServer() == null || !plugin.isEnabled()) {
+                    return null;
+                }
+                return plugin.getServer().getScheduler().runTaskTimer(plugin, task, Math.max(0L, delay), Math.max(1L, period));
+            }
+        }
+        catch (RuntimeException failure) {
+            return null;
         }
     }
 
     public static void scheduleAsyncDelayedTask(CoreProtect plugin, Runnable task, int delay) {
+        if (plugin == null || task == null || !plugin.isEnabled()
+                || (ConfigHandler.isFolia ? PaperAdapter.ADAPTER == null : plugin.getServer() == null)) {
+            throw new RejectedExecutionException("Cannot schedule async task");
+        }
         if (ConfigHandler.isFolia) {
-            if (PaperAdapter.ADAPTER != null) {
-                PaperAdapter.ADAPTER.scheduleAsyncDelayedTask(plugin, task, delay);
-            }
+            PaperAdapter.ADAPTER.scheduleAsyncDelayedTask(plugin, task, delay);
+        }
+        else if (delay <= 0) {
+            plugin.getServer().getScheduler().runTaskAsynchronously(plugin, task);
         }
         else {
-            if (delay <= 0) {
-                plugin.getServer().getScheduler().runTaskAsynchronously(plugin, task);
-            }
-            else {
-                plugin.getServer().getScheduler().runTaskLaterAsynchronously(plugin, task, delay);
-            }
+            plugin.getServer().getScheduler().runTaskLaterAsynchronously(plugin, task, delay);
         }
     }
 

@@ -66,6 +66,10 @@ public interface PaperInterface {
 
     public Object scheduleSyncRepeatingTask(Plugin plugin, Runnable task, Object regionData, long delayTicks, long periodTicks);
 
+    default Object scheduleSyncRepeatingTask(Plugin plugin, Runnable task, Runnable retiredTask, Object regionData, long delayTicks, long periodTicks) {
+        return scheduleSyncRepeatingTask(plugin, task, regionData, delayTicks, periodTicks);
+    }
+
     public void scheduleAsyncDelayedTask(Plugin plugin, Runnable task, long delayTicks);
 
     public boolean cancelScheduledTask(Object task);
@@ -117,6 +121,10 @@ public interface PaperInterface {
     }
 
     default boolean sendLink(CommandSender sender, String label, String display, String suffix, String url) {
+        return false;
+    }
+
+    default boolean sendInspectorActionBar(Player player, String prefix, String suffix) {
         return false;
     }
 

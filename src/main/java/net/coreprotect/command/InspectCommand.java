@@ -13,45 +13,54 @@ import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 
-import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
-import net.kyori.adventure.text.Component;
-import net.kyori.adventure.text.format.NamedTextColor;
 import net.coreprotect.CoreProtect;
 import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.language.Selector;
 import net.coreprotect.model.lookup.PageRequest;
+import net.coreprotect.paper.PaperAdapter;
 import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.Color;
 
 public class InspectCommand {
-    private static final ConcurrentMap<UUID, AtomicReference<ScheduledTask>> indicators = new ConcurrentHashMap<>();
+    private static final ConcurrentMap<UUID, AtomicReference<Object>> indicators = new ConcurrentHashMap<>();
 
-    private static void updateIndicator(Player player, boolean enabled) {
+    static void updateIndicator(Player player, boolean enabled) {
         var id = player.getUniqueId();
         if (id == null) return;
         if (!enabled) {
             var slot = indicators.remove(id);
-            ScheduledTask previous = slot == null ? null : slot.get();
-            if (previous != null) previous.cancel();
+            Object previous = slot == null ? null : slot.get();
+            if (previous != null) PaperAdapter.ADAPTER.cancelScheduledTask(previous);
             return;
         }
         CoreProtect plugin = CoreProtect.getInstance();
-        if (plugin == null) return;
-        var slot = new AtomicReference<ScheduledTask>();
+        if (plugin == null || !plugin.isEnabled()) return;
+        var slot = new AtomicReference<Object>();
         if (indicators.putIfAbsent(id, slot) != null) return;
         try {
-            slot.set(player.getScheduler().runAtFixedRate(plugin, task -> {
-                if (indicators.get(id) != slot || !Boolean.TRUE.equals(ConfigHandler.inspecting.get(player.getName())) || !player.hasPermission("coreprotect.inspect")) {
+            Object scheduled = PaperAdapter.ADAPTER.scheduleSyncRepeatingTask(plugin, () -> {
+                if (indicators.get(id) != slot
+                        || !player.isOnline()
+                        || !Boolean.TRUE.equals(ConfigHandler.inspecting.get(player.getName()))
+                        || !player.hasPermission("coreprotect.inspect")) {
                     indicators.remove(id, slot);
-                    task.cancel();
+                    Object active = slot.get();
+                    if (active != null) PaperAdapter.ADAPTER.cancelScheduledTask(active);
                 }
                 else if (Config.getGlobal().INSPECTOR_ACTION_BAR) {
-                    player.sendActionBar(Component.text("HyperProtect", NamedTextColor.DARK_AQUA)
-                            .append(Component.text(" - " + Phrase.build(Phrase.INSPECTOR_TOGGLED, Selector.FIRST), NamedTextColor.WHITE)));
+                    PaperAdapter.ADAPTER.sendInspectorActionBar(
+                            player,
+                            "HyperProtect",
+                            " - " + Phrase.build(Phrase.INSPECTOR_TOGGLED, Selector.FIRST));
                 }
-            }, () -> indicators.remove(id, slot), 1L, 40L));
+            }, () -> indicators.remove(id, slot), player, 1L, 40L);
+            slot.set(scheduled);
+            // A concurrent toggle or entity retirement can win before the scheduler returns.
+            if (scheduled != null && indicators.get(id) != slot) {
+                PaperAdapter.ADAPTER.cancelScheduledTask(scheduled);
+            }
         }
         finally {
             if (slot.get() == null) indicators.remove(id, slot);

@@ -37,6 +37,16 @@ public final class PaperComponentChat {
         return true;
     }
 
+    static boolean sendInspectorActionBar(Player player, String prefix, String suffix) {
+        if (!(player instanceof Audience)) {
+            return false;
+        }
+        Component bar = Component.text(prefix == null ? "" : prefix, NamedTextColor.DARK_AQUA)
+                .append(Component.text(suffix == null ? "" : suffix, NamedTextColor.WHITE));
+        ((Audience) player).sendActionBar(bar);
+        return true;
+    }
+
     public static Component buildComponent(String string, String bypass, boolean isConsole, boolean linkUrls) {
         String resolvedMessage = isConsole ? Chat.downsampleDarkAqua(string) : string;
         String resolvedBypass = isConsole ? Chat.downsampleDarkAqua(bypass) : bypass;
