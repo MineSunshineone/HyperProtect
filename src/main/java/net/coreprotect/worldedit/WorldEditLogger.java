@@ -149,6 +149,8 @@ public class WorldEditLogger extends Queue {
         }
 
         String user = actor.getName();
+        top.minesunshineone.hyperprotect.farm.FarmControlEngine.active().onPlayerBlockMutation(
+                location.getWorld(), location.getBlockX(), location.getBlockY(), location.getBlockZ());
         if (config.CONTAINER_TRANSACTIONS && (BlockGroup.CONTAINERS.contains(oldType) || BlockGroup.CONTAINERS.contains(newType))) {
             InventoryChangeListener.flushCapturedContainerTransactions(location);
         }

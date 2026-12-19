@@ -58,6 +58,25 @@ public final class CraftEngineListener implements Listener {
     private final BlockInspector blockInspector = new BlockInspector();
     private final ContainerInspector containerInspector = new ContainerInspector();
     private final InteractionInspector interactionInspector = new InteractionInspector();
+    private final java.util.concurrent.ConcurrentHashMap<FurnitureIdentityKey, Runnable> pendingFurniturePlacements = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static final class FurnitureIdentityKey {
+        private final BukkitFurniture furniture;
+
+        private FurnitureIdentityKey(BukkitFurniture furniture) {
+            this.furniture = furniture;
+        }
+
+        @Override
+        public int hashCode() {
+            return System.identityHashCode(furniture);
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            return obj instanceof FurnitureIdentityKey other && other.furniture == this.furniture;
+        }
+    }
 
     public CraftEngineListener(CraftEngineHook hook) {
         this.hook = hook;
@@ -246,18 +265,32 @@ public final class CraftEngineListener implements Listener {
             logFurniturePlace(user, furniture, loc);
             return;
         }
+        Location fallbackLoc = loc.clone();
+        String fallbackMarker = encodeFurnitureMarker(furniture, fallbackLoc);
+        FurnitureIdentityKey key = new FurnitureIdentityKey(furniture);
+        pendingFurniturePlacements.put(key, () -> {
+            Location current = (furniture.isValid() && furniture.location() != null) ? furniture.location() : fallbackLoc;
+            String marker = furniture.isValid() ? encodeFurnitureMarker(furniture, current) : fallbackMarker;
+            byte[] pdcBytes = hook.captureStrippedFurniturePdcBytes(furniture);
+            Location blockLoc = current.getBlock().getLocation();
+            CraftEngineMetaBlockState state = new CraftEngineMetaBlockState(blockLoc, null, null, CraftEngineFurnitureData.wrapPdcMeta(pdcBytes));
+            Queue.queueBlockPlace(user, state, null, null, null, -1, 0, marker);
+        });
         // Defer 1 tick on the same region so CE's post-event loadCustomDataFromItem() and EventTrigger.PLACE complete
-        Scheduler.runTask(plugin, () -> {
+        Scheduler.scheduleSyncDelayedTask(plugin, () -> {
+            Runnable pending = pendingFurniturePlacements.remove(key);
+            if (pending == null) {
+                return;
+            }
             try {
                 if (furniture.isValid()) {
-                    Location current = furniture.location() != null ? furniture.location() : loc;
-                    logFurniturePlace(user, furniture, current);
+                    pending.run();
                 }
             }
             catch (RuntimeException e) {
                 ErrorReporter.report(e);
             }
-        }, loc);
+        }, () -> pendingFurniturePlacements.remove(key), loc, 0);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -266,6 +299,16 @@ public final class CraftEngineListener implements Listener {
         Location loc = event.location();
         if (loc == null || loc.getWorld() == null) {
             return;
+        }
+        // Flush same-tick pending placement before logging break to prevent 0-tick place+break rollback duplication.
+        Runnable pendingPlace = pendingFurniturePlacements.remove(new FurnitureIdentityKey(furniture));
+        if (pendingPlace != null) {
+            try {
+                pendingPlace.run();
+            }
+            catch (RuntimeException e) {
+                ErrorReporter.report(e);
+            }
         }
         World world = loc.getWorld();
         Config config = Config.getConfig(world);
@@ -300,6 +343,9 @@ public final class CraftEngineListener implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onFurnitureInteract(FurnitureInteractEvent event) {
+        if (isInspecting(event.player())) {
+            return;
+        }
         BukkitFurniture furniture = event.furniture();
         Location loc = event.location();
         if (loc == null || loc.getWorld() == null) {

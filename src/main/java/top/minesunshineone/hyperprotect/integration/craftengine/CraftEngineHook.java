@@ -352,28 +352,42 @@ public final class CraftEngineHook implements CraftEngineProvider {
             World world = location.getWorld();
             int chunkX = location.getBlockX() >> 4;
             int chunkZ = location.getBlockZ() >> 4;
-            if (!world.isChunkLoaded(chunkX, chunkZ)) {
-                return false;
-            }
-            Chunk chunk = world.getChunkAt(chunkX, chunkZ);
+            double localX = location.getX() - (chunkX << 4);
+            double localZ = location.getZ() - (chunkZ << 4);
+            int minOffsetX = localX <= 1.0d ? -1 : 0;
+            int maxOffsetX = localX >= 15.0d ? 1 : 0;
+            int minOffsetZ = localZ <= 1.0d ? -1 : 0;
+            int maxOffsetZ = localZ >= 15.0d ? 1 : 0;
+
             BukkitFurniture bestMatch = null;
             double bestDistSq = Double.MAX_VALUE;
-            for (Entity entity : chunk.getEntities()) {
-                BukkitFurniture furniture = CraftEngineFurniture.getLoadedFurnitureByMetaEntity(entity);
-                if (furniture == null || !furniture.isValid()) {
-                    continue;
-                }
-                if (!targetId.equals(furniture.id().asString().toLowerCase(Locale.ROOT))) {
-                    continue;
-                }
-                Location fLoc = furniture.location();
-                if (fLoc == null || !world.equals(fLoc.getWorld())) {
-                    continue;
-                }
-                double distSq = fLoc.distanceSquared(location);
-                if (distSq <= 1.0d && distSq < bestDistSq) {
-                    bestDistSq = distSq;
-                    bestMatch = furniture;
+            for (int dx = minOffsetX; dx <= maxOffsetX; dx++) {
+                for (int dz = minOffsetZ; dz <= maxOffsetZ; dz++) {
+                    int scanChunkX = chunkX + dx;
+                    int scanChunkZ = chunkZ + dz;
+                    if (!net.coreprotect.utility.WorldUtils.ownsBlock(world, scanChunkX << 4, scanChunkZ << 4)
+                            || !world.isChunkLoaded(scanChunkX, scanChunkZ)) {
+                        continue;
+                    }
+                    Chunk chunk = world.getChunkAt(scanChunkX, scanChunkZ);
+                    for (Entity entity : chunk.getEntities()) {
+                        BukkitFurniture furniture = CraftEngineFurniture.getLoadedFurnitureByMetaEntity(entity);
+                        if (furniture == null || !furniture.isValid()) {
+                            continue;
+                        }
+                        if (!targetId.equals(furniture.id().asString().toLowerCase(Locale.ROOT))) {
+                            continue;
+                        }
+                        Location fLoc = furniture.location();
+                        if (fLoc == null || !world.equals(fLoc.getWorld())) {
+                            continue;
+                        }
+                        double distSq = fLoc.distanceSquared(location);
+                        if (distSq <= 1.0d && distSq < bestDistSq) {
+                            bestDistSq = distSq;
+                            bestMatch = furniture;
+                        }
+                    }
                 }
             }
             if (bestMatch == null) {

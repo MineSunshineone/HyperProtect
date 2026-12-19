@@ -32,11 +32,15 @@ public class CoreProtectEditSessionEvent {
     public void onEditSessionEvent(EditSessionEvent event) {
         if (event.getActor() != null && event.getWorld() != null && event.getStage() == Stage.BEFORE_CHANGE) {
             if (isFAWE) {
-                event.setExtent(FastAsyncWorldEditLogger.wrap(event.getActor(), event.getWorld(), event.getExtent()));
+                try {
+                    event.setExtent(FastAsyncWorldEditLogger.wrap(event.getActor(), event.getWorld(), event.getExtent()));
+                    return;
+                }
+                catch (RuntimeException | LinkageError e) {
+                    ErrorReporter.report(e);
+                }
             }
-            else {
-                event.setExtent(new CoreProtectLogger(event.getActor(), event.getWorld(), event.getExtent()));
-            }
+            event.setExtent(new CoreProtectLogger(event.getActor(), event.getWorld(), event.getExtent()));
         }
     }
 
@@ -46,7 +50,8 @@ public class CoreProtectEditSessionEvent {
         }
 
         try {
-            isFAWE = (Bukkit.getServer().getPluginManager().getPlugin("FastAsyncWorldEdit") != null);
+            org.bukkit.plugin.Plugin fawe = Bukkit.getServer().getPluginManager().getPlugin("FastAsyncWorldEdit");
+            isFAWE = (fawe != null && fawe.isEnabled());
             WorldEdit.getInstance().getEventBus().register(event);
             initialized = true;
             ConfigHandler.worldeditEnabled = true;
