@@ -219,11 +219,20 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
         return (short) value;
     }
 
+    public static long toPostgresEpochSeconds(int rawTime) {
+        if (rawTime >= 0) {
+            return rawTime;
+        }
+        // Small negative values (e.g. -1 sentinels) clamp to 0 rather than wrapping to year 2106;
+        // post-2038 wrapped unsigned 32-bit epoch values (< -86400) widen cleanly via unsigned conversion.
+        return rawTime < -86_400 ? Integer.toUnsignedLong(rawTime) : 0L;
+    }
+
     @Override
     public void addBlock(int batchCount, int time, int userId, int worldId, int x, int y, int z, int type, int data, byte[] meta, byte[] blockData, int action, int rolledBack) throws Exception {
         long rowId = hiLo.nextId(connection, blockSequenceName);
         blockBuffer.add(new BlockRow(
-                rowId, Integer.toUnsignedLong(time), userId, smallint(worldId), x, y, z,
+                rowId, toPostgresEpochSeconds(time), userId, smallint(worldId), x, y, z,
                 type, data, meta, blockData, smallint(action), smallint(rolledBack)));
         if (blockBuffer.size() >= flushThreshold) {
             flushDeferred(this::flushBlocks);
@@ -253,7 +262,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
             throw new IllegalArgumentException("Pre-allocated block rowId must be positive: " + rowId);
         }
         blockBuffer.add(new BlockRow(
-                rowId, Integer.toUnsignedLong(time), userId, smallint(worldId), x, y, z,
+                rowId, toPostgresEpochSeconds(time), userId, smallint(worldId), x, y, z,
                 type, data, meta, blockData, smallint(action), smallint(rolledBack)));
         // rowId is allocated client-side via Hi-Lo and no FK or same-tx SELECT requires premature
         // visibility before commit; preserve full binary COPY batches and per-flush savepoints.
@@ -269,12 +278,21 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
             try (var reserve = connection.prepareStatement("SELECT nextval(pg_get_serial_sequence(?, 'rowid')) FROM generate_series(1,32)")) {
                 reserve.setString(1, prefix + "skull");
                 try (var rs = reserve.executeQuery()) {
-                    while (rs.next()) skullIds.add(Math.toIntExact(rs.getLong(1)));
+                    while (rs.next()) {
+                        long nextId = rs.getLong(1);
+                        if (rs.wasNull() || nextId <= 0L) {
+                            throw new SQLException("Unable to allocate skull rowid from pg_get_serial_sequence for " + prefix + "skull");
+                        }
+                        skullIds.add(Math.toIntExact(nextId));
+                    }
                 }
+            }
+            if (skullIds.isEmpty()) {
+                throw new SQLException("Skull sequence reservation returned no IDs for " + prefix + "skull");
             }
         }
         int id = skullIds.removeFirst();
-        skullBuffer.add(new SkullRow(id, Integer.toUnsignedLong(time), new DeduplicationStore.SkullProfile(
+        skullBuffer.add(new SkullRow(id, toPostgresEpochSeconds(time), new DeduplicationStore.SkullProfile(
                 BinaryCodecSupport.sanitizePostgresText(owner), cleanSkin == null ? null : cleanSkin.getBytes(java.nio.charset.StandardCharsets.UTF_8))));
         if (skullBuffer.size() >= flushThreshold) flushDeferred(this::flushSkulls);
         return id;
@@ -284,7 +302,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     public void addContainer(int batchCount, int time, int userId, int worldId, int x, int y, int z, int type, int data, int amount, byte[] metadata, int action, int rolledBack) throws Exception {
         long rowId = hiLo.nextId(connection, containerSequenceName);
         containerBuffer.add(new ContainerRow(
-                rowId, Integer.toUnsignedLong(time), userId, smallint(worldId), x, y, z,
+                rowId, toPostgresEpochSeconds(time), userId, smallint(worldId), x, y, z,
                 type, data, amount, metadata, smallint(action), smallint(rolledBack)));
         if (containerBuffer.size() >= flushThreshold) {
             flushDeferred(this::flushContainers);
@@ -295,7 +313,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     public void addEntityContainer(int batchCount, int time, int userId, int entitySpawnRowId, int worldId, int x, int y, int z, int type, int data, int amount, byte[] metadata, int action, int rolledBack) throws Exception {
         long rowId = hiLo.nextId(connection, entityContainerSequenceName);
         entityContainerBuffer.add(new EntityContainerRow(
-                rowId, Integer.toUnsignedLong(time), userId, entitySpawnRowId, smallint(worldId), x, y, z,
+                rowId, toPostgresEpochSeconds(time), userId, entitySpawnRowId, smallint(worldId), x, y, z,
                 type, data, amount, metadata, smallint(action), smallint(rolledBack)));
         if (entityContainerBuffer.size() >= flushThreshold) {
             flushDeferred(this::flushEntityContainers);
@@ -306,7 +324,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     public void addItem(int batchCount, int time, int userId, int worldId, int x, int y, int z, int type, byte[] data, int amount, int action, int rolledBack) throws Exception {
         long rowId = hiLo.nextId(connection, itemSequenceName);
         itemBuffer.add(new ItemRow(
-                rowId, Integer.toUnsignedLong(time), userId, smallint(worldId), x, y, z,
+                rowId, toPostgresEpochSeconds(time), userId, smallint(worldId), x, y, z,
                 type, data, amount, smallint(action), smallint(rolledBack)));
         if (itemBuffer.size() >= flushThreshold) {
             flushDeferred(this::flushItems);
@@ -387,7 +405,14 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     @Override
     public void close() throws Exception {
         clearBuffers();
-        inTransaction = false;
+        if (inTransaction) {
+            inTransaction = false;
+            try {
+                delegate.rollback();
+            }
+            catch (RuntimeException ignored) {
+            }
+        }
         delegate.close();
     }
 

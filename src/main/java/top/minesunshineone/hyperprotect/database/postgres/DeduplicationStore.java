@@ -57,10 +57,22 @@ public final class DeduplicationStore {
     private static Namespace cacheNamespace(Connection connection, String prefix) throws SQLException {
         // A savepoint or transaction rollback can invalidate even an ID read back from INSERT RETURNING.
         // Cache only durable rows, and never interpret an ID from another database/schema/table prefix.
-        if (!connection.getAutoCommit()) {
+        if (!connection.getAutoCommit() || isInExplicitPostgresTransaction(connection)) {
             return null;
         }
         return currentNamespace(connection, prefix);
+    }
+
+    private static boolean isInExplicitPostgresTransaction(Connection connection) {
+        try {
+            if (connection.isWrapperFor(org.postgresql.core.BaseConnection.class)) {
+                org.postgresql.core.BaseConnection pgConn = connection.unwrap(org.postgresql.core.BaseConnection.class);
+                return pgConn != null && pgConn.getTransactionState() != org.postgresql.core.TransactionState.IDLE;
+            }
+        }
+        catch (SQLException | AbstractMethodError | RuntimeException ignored) {
+        }
+        return false;
     }
 
     public record SkullProfile(String owner, byte[] skinRaw) {
@@ -88,32 +100,38 @@ public final class DeduplicationStore {
 
     public DeduplicationStore(long maxCacheWeightBytes) {
         this.maxCacheWeightBytes = Math.max(256L * 1024L, maxCacheWeightBytes);
-        long blockStateBudget = Math.max(64L * 1024L, this.maxCacheWeightBytes / 4);
-        long itemMetaBudget = Math.max(128L * 1024L, this.maxCacheWeightBytes / 2);
-        long skullBudget = Math.max(64L * 1024L, this.maxCacheWeightBytes / 4);
+        long total = this.maxCacheWeightBytes;
+        // Allocate 80% of weight budget to active write-dedup hash caches (itemMetaIdByHash 65%, skullProfileIdByHash 15%)
+        // while keeping bounded slices for auxiliary reverse/blockstate caches.
+        long blockStateIdWeight = Math.max(8L * 1024L, (total * 2L) / 100L);
+        long blockStateValWeight = Math.max(20L * 1024L, (total * 8L) / 100L);
+        long itemMetaIdWeight = Math.max(128L * 1024L, (total * 65L) / 100L);
+        long itemMetaValWeight = Math.max(16L * 1024L, (total * 5L) / 100L);
+        long skullIdWeight = Math.max(32L * 1024L, (total * 15L) / 100L);
+        long skullValWeight = Math.max(16L * 1024L, (total * 5L) / 100L);
 
         this.blockStateIdByHash = Caffeine.newBuilder().recordStats()
-                .maximumWeight(blockStateBudget / 2)
+                .maximumWeight(blockStateIdWeight)
                 .weigher((ScopedKey<ByteArrayKey> k, Integer v) -> 64)
                 .build();
         this.blockStateById = Caffeine.newBuilder().recordStats()
-                .maximumWeight(blockStateBudget / 2)
+                .maximumWeight(blockStateValWeight)
                 .weigher((ScopedKey<Integer> k, String v) -> 48 + (v == null ? 0 : v.length() * 2))
                 .build();
         this.itemMetaIdByHash = Caffeine.newBuilder().recordStats()
-                .maximumWeight(itemMetaBudget / 3)
+                .maximumWeight(itemMetaIdWeight)
                 .weigher((ScopedKey<ByteArrayKey> k, Long v) -> 64)
                 .build();
         this.itemMetaById = Caffeine.newBuilder().recordStats()
-                .maximumWeight((itemMetaBudget * 2) / 3)
+                .maximumWeight(itemMetaValWeight)
                 .weigher((ScopedKey<Long> k, byte[] v) -> 48 + (v == null ? 0 : v.length))
                 .build();
         this.skullProfileIdByHash = Caffeine.newBuilder().recordStats()
-                .maximumWeight(skullBudget / 2)
+                .maximumWeight(skullIdWeight)
                 .weigher((ScopedKey<ByteArrayKey> k, Integer v) -> 64)
                 .build();
         this.skullProfileById = Caffeine.newBuilder().recordStats()
-                .maximumWeight(skullBudget / 2)
+                .maximumWeight(skullValWeight)
                 .weigher((ScopedKey<Integer> k, SkullProfile v) -> 64
                         + (v == null || v.owner() == null ? 0 : v.owner().length() * 2)
                         + (v == null || v.skinRaw == null ? 0 : v.skinRaw.length))
@@ -141,16 +159,19 @@ public final class DeduplicationStore {
     public void resize(long newMaxCacheWeightBytes) {
         long clamped = Math.max(256L * 1024L, newMaxCacheWeightBytes);
         this.maxCacheWeightBytes = clamped;
-        long blockStateBudget = Math.max(64L * 1024L, clamped / 4);
-        long itemMetaBudget = Math.max(128L * 1024L, clamped / 2);
-        long skullBudget = Math.max(64L * 1024L, clamped / 4);
+        long blockStateIdWeight = Math.max(8L * 1024L, (clamped * 2L) / 100L);
+        long blockStateValWeight = Math.max(20L * 1024L, (clamped * 8L) / 100L);
+        long itemMetaIdWeight = Math.max(128L * 1024L, (clamped * 65L) / 100L);
+        long itemMetaValWeight = Math.max(16L * 1024L, (clamped * 5L) / 100L);
+        long skullIdWeight = Math.max(32L * 1024L, (clamped * 15L) / 100L);
+        long skullValWeight = Math.max(16L * 1024L, (clamped * 5L) / 100L);
 
-        blockStateIdByHash.policy().eviction().ifPresent(e -> e.setMaximum(blockStateBudget / 2));
-        blockStateById.policy().eviction().ifPresent(e -> e.setMaximum(blockStateBudget / 2));
-        itemMetaIdByHash.policy().eviction().ifPresent(e -> e.setMaximum(itemMetaBudget / 3));
-        itemMetaById.policy().eviction().ifPresent(e -> e.setMaximum((itemMetaBudget * 2) / 3));
-        skullProfileIdByHash.policy().eviction().ifPresent(e -> e.setMaximum(skullBudget / 2));
-        skullProfileById.policy().eviction().ifPresent(e -> e.setMaximum(skullBudget / 2));
+        blockStateIdByHash.policy().eviction().ifPresent(e -> e.setMaximum(blockStateIdWeight));
+        blockStateById.policy().eviction().ifPresent(e -> e.setMaximum(blockStateValWeight));
+        itemMetaIdByHash.policy().eviction().ifPresent(e -> e.setMaximum(itemMetaIdWeight));
+        itemMetaById.policy().eviction().ifPresent(e -> e.setMaximum(itemMetaValWeight));
+        skullProfileIdByHash.policy().eviction().ifPresent(e -> e.setMaximum(skullIdWeight));
+        skullProfileById.policy().eviction().ifPresent(e -> e.setMaximum(skullValWeight));
     }
 
     /**

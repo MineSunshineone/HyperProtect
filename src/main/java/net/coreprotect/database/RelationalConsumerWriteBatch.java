@@ -128,6 +128,7 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
         boolean transactionStarted = false;
         try {
             Database.beginTransaction(transactionStatement, databaseType);
+            inTransaction = true;
             if (managesConfigHandlerCache) {
                 activeMappingTransaction = ConfigHandler.pushMappingTransaction(
                         this, mappingStaging, connection, databaseType, stagedReferences, stagedMaxima);
@@ -136,11 +137,13 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
         }
         finally {
             if (!transactionStarted) {
+                inTransaction = false;
                 closeLeaseScope(null);
             }
         }
     }
 
+    private boolean inTransaction;
     private boolean writesCommitted;
 
     /** False for an acknowledged rollback even if commit() reports handled successfully. */
@@ -224,6 +227,7 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
             return false;
         }
         finally {
+            inTransaction = false;
             deferredFlushFailure = null;
             clearMappingTransactionState(writesCommitted);
             clearUserCacheUpdates();
@@ -262,6 +266,7 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
             rolledBack = Database.rollbackTransaction(transactionStatement, databaseType);
         }
         finally {
+            inTransaction = false;
             deferredFlushFailure = null;
             clearMappingTransactionState(false);
             clearUserCacheUpdates();
@@ -378,7 +383,7 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
             Identity identity = changed ? UserStatement.storeIdentity(connection, previous, user, uuid, time, tables, databaseType) : previous;
             if (retainHistory == 1 && (changed || !hasUsernameHistory(user, uuid))) {
                 PreparedStatement statement = usernameHistoryInsertStatement();
-                statement.setInt(1, time);
+                bindTime(statement, 1, time);
                 statement.setString(2, uuid);
                 statement.setString(3, user);
                 statement.executeUpdate();
@@ -560,7 +565,7 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
         if (skullStatement == null) {
             skullStatement = own(Database.prepareStatement(connection, Database.SKULL, true, tables, databaseType));
         }
-        skullStatement.setInt(1, time);
+        bindTime(skullStatement, 1, time);
         skullStatement.setString(2, sanitizeText(owner));
         skullStatement.setString(3, sanitizeText(skin));
         return Math.toIntExact(executeReturningId(skullStatement, "skull insert"));
@@ -569,7 +574,7 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
     @Override
     public void addContainer(int batchCount, int time, int userId, int worldId, int x, int y, int z, int type, int data, int amount, byte[] metadata, int action, int rolledBack) throws Exception {
         PreparedStatement statement = batchStatement(Database.CONTAINER, CONTAINER_BATCH);
-        statement.setInt(1, time);
+        bindTime(statement, 1, time);
         statement.setInt(2, userId);
         statement.setInt(3, worldId);
         statement.setInt(4, x);
@@ -587,7 +592,7 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
     @Override
     public void addEntityContainer(int batchCount, int time, int userId, int entitySpawnRowId, int worldId, int x, int y, int z, int type, int data, int amount, byte[] metadata, int action, int rolledBack) throws Exception {
         PreparedStatement statement = batchStatement(Database.ENTITY_CONTAINER, ENTITY_CONTAINER_BATCH);
-        statement.setInt(1, time);
+        bindTime(statement, 1, time);
         statement.setInt(2, userId);
         statement.setInt(3, entitySpawnRowId);
         statement.setInt(4, worldId);
@@ -606,7 +611,7 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
     @Override
     public void addItem(int batchCount, int time, int userId, int worldId, int x, int y, int z, int type, byte[] data, int amount, int action, int rolledBack) throws Exception {
         PreparedStatement statement = batchStatement(Database.ITEM, ITEM_BATCH);
-        statement.setInt(1, time);
+        bindTime(statement, 1, time);
         statement.setInt(2, userId);
         statement.setInt(3, worldId);
         statement.setInt(4, x);
@@ -637,7 +642,7 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
     @Override
     public void addSession(int batchCount, int time, int userId, int worldId, int x, int y, int z, int action) throws Exception {
         PreparedStatement statement = batchStatement(Database.SESSION, SESSION_BATCH);
-        statement.setInt(1, time);
+        bindTime(statement, 1, time);
         statement.setInt(2, userId);
         statement.setInt(3, worldId);
         statement.setInt(4, x);
@@ -653,7 +658,7 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
             throw new IllegalArgumentException("Sign data must contain eight lines");
         }
         PreparedStatement statement = batchStatement(Database.SIGN, SIGN_BATCH);
-        statement.setInt(1, time);
+        bindTime(statement, 1, time);
         statement.setInt(2, userId);
         statement.setInt(3, worldId);
         statement.setInt(4, x);
@@ -676,7 +681,7 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
         if (entityStatement == null) {
             entityStatement = own(Database.prepareStatement(connection, Database.ENTITY, true, tables, databaseType));
         }
-        entityStatement.setInt(1, time);
+        bindTime(entityStatement, 1, time);
         setNullableBytes(entityStatement, 2, data);
         return Math.toIntExact(executeReturningId(entityStatement, "entity insert"));
     }
@@ -684,7 +689,7 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
     @Override
     public int addEntitySpawn(int time, Long blockRowId, Integer killRowId, UUID uuid, int originWorldId, int currentWorldId, double originX, double originY, double originZ, double currentX, double currentY, double currentZ, float yaw, float pitch, byte[] data, int removed) throws Exception {
         PreparedStatement statement = entitySpawnStatement();
-        statement.setInt(1, time);
+        bindTime(statement, 1, time);
         setNullableLong(statement, 2, blockRowId);
         setNullableInt(statement, 3, killRowId);
         setUuidParameter(statement, 4, uuid);
@@ -769,7 +774,7 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
     @Override
     public void addEntityInteraction(int time, int userId, int entitySpawnRowId, int worldId, int x, int y, int z, int type, int action, byte[] metadata, int rolledBack) throws Exception {
         PreparedStatement statement = batchStatement(Database.ENTITY_INTERACTION, ENTITY_INTERACTION_BATCH);
-        statement.setInt(1, time);
+        bindTime(statement, 1, time);
         statement.setInt(2, userId);
         statement.setInt(3, entitySpawnRowId);
         statement.setInt(4, worldId);
@@ -819,6 +824,13 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
 
     @Override
     public void close() throws Exception {
+        if (inTransaction) {
+            try {
+                rollback();
+            }
+            catch (RuntimeException ignored) {
+            }
+        }
         clearMappingTransactionState(false);
         Exception failure = null;
         try {
@@ -928,7 +940,7 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
             String savepointName = "hp_rel_batch_" + index;
             boolean usedSavepoint = false;
             try {
-                if (Consumer.transacting) {
+                if (inTransaction || Consumer.transacting) {
                     transactionStatement.execute("SAVEPOINT " + savepointName);
                     usedSavepoint = true;
                 }
@@ -1000,8 +1012,17 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
         }
     }
 
+    private void bindTime(PreparedStatement statement, int index, int time) throws SQLException {
+        if (databaseType.isPostgreSQL()) {
+            statement.setLong(index, top.minesunshineone.hyperprotect.database.postgres.PostgresCopyWriteBatch.toPostgresEpochSeconds(time));
+        }
+        else {
+            statement.setInt(index, time);
+        }
+    }
+
     private void setBlock(PreparedStatement statement, int time, int userId, int worldId, int x, int y, int z, int type, int data, byte[] meta, byte[] blockData, int action, int rolledBack) throws SQLException {
-        statement.setInt(1, time);
+        bindTime(statement, 1, time);
         statement.setInt(2, userId);
         statement.setInt(3, worldId);
         statement.setInt(4, x);
