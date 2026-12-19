@@ -447,7 +447,8 @@ public final class PostgresSchema {
             }
 
             if (effectiveMode.isTimescaleDB()) {
-                for (String tsDdl : buildTimescaleHypertableStatements(safePrefix, options)) {
+                String tsExtPrefix = timescaleExtensionPrefix(connection);
+                for (String tsDdl : PostgresDdl.buildTimescaleHypertableStatements(safePrefix, options, tsExtPrefix)) {
                     statement.execute(tsDdl);
                     executed++;
                 }
@@ -456,12 +457,12 @@ public final class PostgresSchema {
                 }
                 // Existing registrations also affect upgrades that defer index creation.
                 chunkSkippingEnabled = applyTimescaleChunkSkipping(connection, statement, safePrefix,
-                        timescaleVersion, options.createIndexes());
+                        timescaleVersion, options.createIndexes(), tsExtPrefix);
                 HotWindows windows = configuredHotSeconds == null ? new HotWindows(options.compressAfterSeconds(), options.smallChunkSeconds())
                         : HotWindows.resolve(connection, safePrefix, configuredHotSeconds);
                 LOGGER.info("TimescaleDB hot window: large=" + windows.large() + "s (managed schedule=" + windows.largeSchedule()
                         + "), small=" + windows.small() + "s (managed schedule=" + windows.smallSchedule() + ")");
-                for (String policyDdl : buildTimescaleCompressionPolicyStatements(safePrefix, windows)) {
+                for (String policyDdl : buildTimescaleCompressionPolicyStatements(safePrefix, windows, tsExtPrefix)) {
                     statement.execute(policyDdl);
                     executed++;
                 }
@@ -640,7 +641,7 @@ public final class PostgresSchema {
      * Generates TimescaleDB automatic background compression policy statements.
      */
     public static List<String> buildTimescaleCompressionPolicyStatements(String prefix, SchemaOptions options) {
-        return buildTimescaleCompressionPolicyStatements(prefix, new HotWindows(options.compressAfterSeconds(), options.smallChunkSeconds()));
+        return buildTimescaleCompressionPolicyStatements(prefix, new HotWindows(options.compressAfterSeconds(), options.smallChunkSeconds()), "");
     }
 
     public static void refreshAutoHotWindow(Connection connection, String prefix) throws SQLException {
@@ -648,8 +649,9 @@ public final class PostgresSchema {
     }
 
     public static void refreshHotWindow(Connection connection, String prefix, int configuredSeconds) throws SQLException {
+        String tsExtPrefix = timescaleExtensionPrefix(connection);
         HotWindows windows = HotWindows.resolve(connection, prefix, configuredSeconds);
-        try (Statement s = connection.createStatement(); ResultSet updates = s.executeQuery(windows.reconcileSql(prefix))) {
+        try (Statement s = connection.createStatement(); ResultSet updates = s.executeQuery(windows.reconcileSql(prefix, tsExtPrefix))) {
             if (updates.next()) {
                 LOGGER.info("TimescaleDB updated hot window: large=" + windows.large() + "s (managed schedule=" + windows.largeSchedule()
                         + "), small=" + windows.small() + "s (managed schedule=" + windows.smallSchedule() + ")");
@@ -657,8 +659,9 @@ public final class PostgresSchema {
         }
     }
 
-    private static List<String> buildTimescaleCompressionPolicyStatements(String prefix, HotWindows windows) {
+    private static List<String> buildTimescaleCompressionPolicyStatements(String prefix, HotWindows windows, String extPrefix) {
         String p = validatePrefix(prefix);
+        String ext = extPrefix == null ? "" : extPrefix;
         List<String> sql = new ArrayList<>(1 + 2 * ALL_EVENT_TABLES.size());
         // Event time is BIGINT epoch seconds; policy creation can succeed without a clock,
         // but the background worker cannot determine which chunks are old enough.
@@ -666,7 +669,7 @@ public final class PostgresSchema {
         sql.add("CREATE OR REPLACE FUNCTION " + clock + "() RETURNS BIGINT LANGUAGE SQL STABLE AS "
                 + "$$ SELECT floor(extract(epoch FROM CURRENT_TIMESTAMP))::bigint $$");
         for (String table : ALL_EVENT_TABLES) {
-            sql.add("SELECT set_integer_now_func('" + p + table + "', '" + clock + "', replace_if_exists => TRUE)");
+            sql.add("SELECT " + ext + "set_integer_now_func('" + p + table + "', '" + clock + "', replace_if_exists => TRUE)");
         }
         // Only a positive return value identifies a policy we just created. Never claim
         // ownership of an existing job merely because its interval looks familiar.
@@ -675,13 +678,13 @@ public final class PostgresSchema {
         for (String table : ALL_EVENT_TABLES) {
             long seconds = LARGE_EVENT_TABLES.contains(table) ? windows.large() : windows.small();
             String interval = HotWindows.scheduleInterval(seconds);
-            sql.add("WITH added AS (SELECT add_compression_policy('" + p + table + "', compress_after => BIGINT '"
+            sql.add("WITH added AS (SELECT " + ext + "add_compression_policy('" + p + table + "', compress_after => BIGINT '"
                     + seconds + "', schedule_interval => INTERVAL '" + interval + "', if_not_exists => TRUE) AS id) "
                     + "INSERT INTO " + p + "compression_schedule (table_name,job_id,last_interval) "
                     + "SELECT '" + p + table + "',id,INTERVAL '" + interval + "' FROM added WHERE id > 0 "
                     + "ON CONFLICT (table_name) DO UPDATE SET job_id=excluded.job_id,last_interval=excluded.last_interval");
         }
-        sql.add(windows.reconcileSql(p));
+        sql.add(windows.reconcileSql(p, ext));
         return sql;
     }
 
@@ -1187,6 +1190,55 @@ public final class PostgresSchema {
         }
     }
 
+    /**
+     * Resolves the quoted schema prefix (e.g. {@code "public".}) where the {@code timescaledb} extension is installed
+     * so function/procedure calls succeed even when {@code currentSchema} excludes {@code public}.
+     */
+    static String timescaleExtensionPrefix(Connection connection) {
+        if (connection == null) {
+            return "";
+        }
+        Savepoint sp = null;
+        try {
+            if (!connection.getAutoCommit()) {
+                sp = connection.setSavepoint();
+            }
+            try (Statement st = connection.createStatement()) {
+                if (st != null) {
+                    try (ResultSet rs = st.executeQuery(
+                            "SELECT pg_catalog.quote_ident(n.nspname) FROM pg_catalog.pg_extension e "
+                                    + "JOIN pg_catalog.pg_namespace n ON n.oid=e.extnamespace WHERE e.extname='timescaledb'")) {
+                        if (rs != null && rs.next()) {
+                            String quotedSchema = rs.getString(1);
+                            if (quotedSchema != null && !quotedSchema.isBlank()) {
+                                if (sp != null) {
+                                    connection.releaseSavepoint(sp);
+                                    sp = null;
+                                }
+                                return quotedSchema + ".";
+                            }
+                        }
+                    }
+                }
+            }
+            if (sp != null) {
+                connection.releaseSavepoint(sp);
+                sp = null;
+            }
+        }
+        catch (SQLException ignored) {
+            if (sp != null) {
+                try {
+                    connection.rollback(sp);
+                    connection.releaseSavepoint(sp);
+                }
+                catch (SQLException ignored2) {
+                }
+            }
+        }
+        return "";
+    }
+
     static boolean optionalDdl(Connection connection, Statement statement, String ddl) throws SQLException {
         Savepoint savepoint = connection.getAutoCommit() ? null : connection.setSavepoint();
         try {
@@ -1238,12 +1290,17 @@ public final class PostgresSchema {
 
     static boolean applyTimescaleChunkSkipping(Connection connection, Statement statement, String prefix,
             TimescaleVersion version, boolean registerColumns) throws SQLException {
+        return applyTimescaleChunkSkipping(connection, statement, prefix, version, registerColumns, timescaleExtensionPrefix(connection));
+    }
+
+    static boolean applyTimescaleChunkSkipping(Connection connection, Statement statement, String prefix,
+            TimescaleVersion version, boolean registerColumns, String extPrefix) throws SQLException {
         if (version == null || !version.isAtLeast(CHUNK_SKIPPING_MIN_VERSION)) {
             return false;
         }
         if (optionalDdl(connection, statement, "SET timescaledb.enable_chunk_skipping = on")) {
             if (registerColumns) {
-                for (String ddl : buildTimescaleChunkSkippingStatements(prefix, version)) {
+                for (String ddl : PostgresDdl.buildTimescaleChunkSkippingStatements(prefix, version, extPrefix)) {
                     optionalDdl(connection, statement, ddl);
                 }
             }
@@ -1262,6 +1319,13 @@ public final class PostgresSchema {
     static String catalogName(String value) {
         if (value == null || !value.matches("[A-Za-z0-9_]+")) throw new IllegalArgumentException("Invalid catalog identifier");
         return value;
+    }
+
+    static String quotePartitionIdentifier(String identifier) {
+        if (identifier == null || !identifier.matches("^[A-Za-z_][A-Za-z0-9_-]{0,62}$")) {
+            throw new IllegalArgumentException("Invalid partition SQL identifier");
+        }
+        return "\"" + identifier + "\"";
     }
 
     static String validatePrefix(String prefix) {

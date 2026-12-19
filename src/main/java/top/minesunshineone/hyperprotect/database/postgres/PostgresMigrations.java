@@ -125,7 +125,8 @@ final class PostgresMigrations {
 
         // 1. TimescaleDB 24h block chunk interval migration (online; applies to future chunks without rewriting old chunks)
         if (effectiveMode.isTimescaleDB() && !applied.contains(MIGRATION_BLOCK_CHUNK_24H)) {
-            String sql = "SELECT set_chunk_time_interval('" + safePrefix + "block', " + options.largeChunkSeconds() + ")";
+            String extPrefix = PostgresSchema.timescaleExtensionPrefix(connection);
+            String sql = "SELECT " + extPrefix + "set_chunk_time_interval('" + safePrefix + "block', " + options.largeChunkSeconds() + ")";
             if (optionalDdl(connection, statement, sql)) {
                 executed++;
                 if (recordMigrationApplied(connection, statement, safePrefix, MIGRATION_BLOCK_CHUNK_24H)) {
@@ -572,7 +573,13 @@ final class PostgresMigrations {
                 while (rs != null && rs.next()) {
                     String name = rs.getString(1);
                     if (name != null && !name.isBlank()) {
-                        children.add(catalogName(name.trim()));
+                        String trimmed = name.trim();
+                        try {
+                            children.add(PostgresSchema.quotePartitionIdentifier(trimmed));
+                        }
+                        catch (IllegalArgumentException invalidName) {
+                            LOGGER.warning("Skipping custom child partition with non-standard identifier during storage-param migration: " + trimmed);
+                        }
                     }
                 }
             }

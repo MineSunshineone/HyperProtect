@@ -70,7 +70,12 @@ record HotWindows(long large, long small) {
     }
 
     String reconcileSql(String prefix) {
+        return reconcileSql(prefix, "");
+    }
+
+    String reconcileSql(String prefix, String extPrefix) {
         String p = PostgresSchema.validatePrefix(prefix).toLowerCase(Locale.ROOT);
+        String ext = extPrefix == null ? "" : extPrefix;
         StringJoiner targets = new StringJoiner(",");
         for (String table : PostgresSchema.ALL_EVENT_TABLES) {
             long seconds = PostgresSchema.LARGE_EVENT_TABLES.contains(table) ? large : small;
@@ -89,7 +94,7 @@ record HotWindows(long large, long small) {
                     LEFT JOIN %scompression_schedule m ON m.table_name=j.hypertable_name AND m.job_id=j.job_id
                     WHERE j.hypertable_schema=current_schema() AND j.proc_name='policy_compression'
                 ), changed AS MATERIALIZED (
-                    SELECT job_id, managed, desired, alter_job(job_id,
+                    SELECT job_id, managed, desired, %salter_job(job_id,
                         schedule_interval => CASE WHEN managed AND schedule_interval <> desired THEN desired END,
                         config => CASE WHEN config ? 'compress_after' AND config->>'compress_after' IS DISTINCT FROM seconds::text
                             THEN jsonb_set(config, '{compress_after}', to_jsonb(seconds)) END,
@@ -105,6 +110,6 @@ record HotWindows(long large, long small) {
                     DELETE FROM %scompression_schedule m USING policies p
                     WHERE m.table_name=p.hypertable_name AND NOT p.managed
                 ) SELECT job_id FROM changed
-                """.formatted(targets, p, p, p);
+                """.formatted(targets, p, ext, p, p);
     }
 }

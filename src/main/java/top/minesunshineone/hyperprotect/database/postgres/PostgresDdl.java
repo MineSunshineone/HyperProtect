@@ -486,13 +486,18 @@ final class PostgresDdl {
      * Generates TimescaleDB hypertable creation and Hypercore columnstore compression configuration statements.
      */
     static List<String> buildTimescaleHypertableStatements(String prefix, SchemaOptions options) {
+        return buildTimescaleHypertableStatements(prefix, options, "");
+    }
+
+    static List<String> buildTimescaleHypertableStatements(String prefix, SchemaOptions options, String extPrefix) {
         String p = validatePrefix(prefix);
+        String ext = extPrefix == null ? "" : extPrefix;
         List<String> sql = new ArrayList<>(18);
 
         for (String table : LARGE_EVENT_TABLES) {
             String full = p + table;
             long chunkInterval = chunkIntervalSecondsForTable(table, options);
-            sql.add("SELECT create_hypertable('" + full + "', by_range('time', " + chunkInterval + "), if_not_exists => TRUE)");
+            sql.add("SELECT " + ext + "create_hypertable('" + full + "', " + ext + "by_range('time', " + chunkInterval + "), if_not_exists => TRUE)");
             sql.add("ALTER TABLE " + full + " SET ("
                     + "timescaledb.compress, "
                     + "timescaledb.compress_segmentby = 'wid, grid_x, grid_z', "
@@ -503,7 +508,7 @@ final class PostgresDdl {
         for (String table : SMALL_EVENT_TABLES) {
             String full = p + table;
             long chunkInterval = chunkIntervalSecondsForTable(table, options);
-            sql.add("SELECT create_hypertable('" + full + "', by_range('time', " + chunkInterval + "), if_not_exists => TRUE)");
+            sql.add("SELECT " + ext + "create_hypertable('" + full + "', " + ext + "by_range('time', " + chunkInterval + "), if_not_exists => TRUE)");
             sql.add("ALTER TABLE " + full + " SET ("
                     + "timescaledb.compress, "
                     + "timescaledb.compress_segmentby = 'wid', "
@@ -535,8 +540,8 @@ final class PostgresDdl {
 
     /**
      * Version-gated overload of {@link #buildHypercoreSecondaryIndexStatements(String)}:
-     * returns an empty list when {@code version} is known to be {@code < 2.22.0}, emits single-column bloom/minmax
-     * specs for {@code 2.22.0 <= version < 2.26.0} (or unknown {@code null} version), and adds composite
+     * returns an empty list when {@code version} is {@code null} or {@code < 2.22.0}, emits single-column bloom/minmax
+     * specs for {@code 2.22.0 <= version < 2.26.0}, and adds composite
      * {@code bloom("user", type)} and {@code bloom("user", action)} specs for {@code >= 2.26.0}.
      */
     static List<String> buildHypercoreSecondaryIndexStatements(String prefix, TimescaleVersion version) {
@@ -586,31 +591,36 @@ final class PostgresDdl {
      * returns an empty list when {@code version} is known to be {@code < 2.17.1}.
      */
     static List<String> buildTimescaleChunkSkippingStatements(String prefix, TimescaleVersion version) {
+        return buildTimescaleChunkSkippingStatements(prefix, version, "");
+    }
+
+    static List<String> buildTimescaleChunkSkippingStatements(String prefix, TimescaleVersion version, String extPrefix) {
         String p = validatePrefix(prefix);
+        String ext = extPrefix == null ? "" : extPrefix;
         if (version == null || !version.isAtLeast(CHUNK_SKIPPING_MIN_VERSION)) {
             return List.of();
         }
         List<String> sql = new ArrayList<>(32);
         for (String table : LARGE_EVENT_TABLES) {
             String full = p + table;
-            sql.add("SELECT enable_chunk_skipping('" + full + "', 'wid', if_not_exists => TRUE)");
-            sql.add("SELECT enable_chunk_skipping('" + full + "', 'user', if_not_exists => TRUE)");
-            sql.add("SELECT enable_chunk_skipping('" + full + "', 'type', if_not_exists => TRUE)");
+            sql.add("SELECT " + ext + "enable_chunk_skipping('" + full + "', 'wid', if_not_exists => TRUE)");
+            sql.add("SELECT " + ext + "enable_chunk_skipping('" + full + "', 'user', if_not_exists => TRUE)");
+            sql.add("SELECT " + ext + "enable_chunk_skipping('" + full + "', 'type', if_not_exists => TRUE)");
             if ("entity_container".equals(table)) {
-                sql.add("SELECT enable_chunk_skipping('" + full + "', 'entity_spawn_rowid', if_not_exists => TRUE)");
+                sql.add("SELECT " + ext + "enable_chunk_skipping('" + full + "', 'entity_spawn_rowid', if_not_exists => TRUE)");
             }
-            sql.add("SELECT enable_chunk_skipping('" + full + "', 'rowid', if_not_exists => TRUE)");
+            sql.add("SELECT " + ext + "enable_chunk_skipping('" + full + "', 'rowid', if_not_exists => TRUE)");
         }
         for (String table : SMALL_EVENT_TABLES) {
             String full = p + table;
-            sql.add("SELECT enable_chunk_skipping('" + full + "', 'wid', if_not_exists => TRUE)");
-            sql.add("SELECT enable_chunk_skipping('" + full + "', 'user', if_not_exists => TRUE)");
+            sql.add("SELECT " + ext + "enable_chunk_skipping('" + full + "', 'wid', if_not_exists => TRUE)");
+            sql.add("SELECT " + ext + "enable_chunk_skipping('" + full + "', 'user', if_not_exists => TRUE)");
             if ("entity_interaction".equals(table)) {
-                sql.add("SELECT enable_chunk_skipping('" + full + "', 'entity_spawn_rowid', if_not_exists => TRUE)");
-                sql.add("SELECT enable_chunk_skipping('" + full + "', 'rowid', if_not_exists => TRUE)");
+                sql.add("SELECT " + ext + "enable_chunk_skipping('" + full + "', 'entity_spawn_rowid', if_not_exists => TRUE)");
+                sql.add("SELECT " + ext + "enable_chunk_skipping('" + full + "', 'rowid', if_not_exists => TRUE)");
             }
             else if ("sign".equals(table)) {
-                sql.add("SELECT enable_chunk_skipping('" + full + "', 'rowid', if_not_exists => TRUE)");
+                sql.add("SELECT " + ext + "enable_chunk_skipping('" + full + "', 'rowid', if_not_exists => TRUE)");
             }
         }
         return sql;

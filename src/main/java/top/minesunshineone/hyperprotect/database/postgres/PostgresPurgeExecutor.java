@@ -161,7 +161,15 @@ public final class PostgresPurgeExecutor {
                 List<PartitionRange> expired = findExpiredNativePartitions(connection, fullTable, cutoff);
                 for (PartitionRange part : expired) {
                     checkCancelled(cancellationCheck);
-                    long dropped = dropIfUnreferenced(connection, p, table, quoteIdentifier(part.partitionName()),
+                    String quotedPart;
+                    try {
+                        quotedPart = PostgresSchema.quotePartitionIdentifier(part.partitionName());
+                    }
+                    catch (IllegalArgumentException invalidPart) {
+                        LOGGER.warning("Skipping expired native partition with unsupported SQL identifier: " + part.partitionName());
+                        continue;
+                    }
+                    long dropped = dropIfUnreferenced(connection, p, table, quotedPart,
                             part.fromInclusive(), part.toExclusive(), () -> {
                                 detachAndDropPartition(connection, fullTable, part.partitionName());
                                 return 1L;
@@ -554,14 +562,17 @@ public final class PostgresPurgeExecutor {
         return chunks;
     }
 
-    private static final String PURGE_LOCK_TIMEOUT = "2s";
+    private static final String PURGE_LOCK_TIMEOUT = "200ms";
     private static final int MAX_LOCK_RETRIES = 3;
     private static final long[] LOCK_RETRY_BACKOFF_MILLIS = { 200L, 500L, 1_000L };
 
     private static boolean isLockNotAvailable(SQLException e) {
         for (Throwable cur = e; cur != null; cur = cur.getCause()) {
-            if (cur instanceof SQLException sqlEx && "55P03".equals(sqlEx.getSQLState())) {
-                return true;
+            if (cur instanceof SQLException sqlEx) {
+                String state = sqlEx.getSQLState();
+                if ("55P03".equals(state) || "40P01".equals(state)) {
+                    return true;
+                }
             }
         }
         return false;
@@ -627,10 +638,11 @@ public final class PostgresPurgeExecutor {
     }
 
     static long dropTimescaleChunk(Connection connection, String fullTable, TimescaleChunk chunk) throws SQLException {
+        String extPrefix = PostgresSchema.timescaleExtensionPrefix(connection);
         return runWithLockTimeoutRetry(connection, () -> {
             long dropped = 0L;
             if (chunk.fromInclusive() > Long.MIN_VALUE) {
-                try (PreparedStatement ps = connection.prepareStatement("SELECT drop_chunks(?, older_than => ?, newer_than => ?)")) {
+                try (PreparedStatement ps = connection.prepareStatement("SELECT " + extPrefix + "drop_chunks(?, older_than => ?, newer_than => ?)")) {
                     ps.setString(1, fullTable);
                     ps.setLong(2, chunk.toExclusive());
                     ps.setLong(3, chunk.fromInclusive() - 1L);
@@ -670,9 +682,10 @@ public final class PostgresPurgeExecutor {
             return false;
         }
         String qualifiedChunk = chunk.chunkSchema() + "." + chunk.chunkName();
+        String extPrefix = PostgresSchema.timescaleExtensionPrefix(connection);
         String[] candidates = {
-                "CALL convert_to_columnstore(?::regclass, recompress => true)",
-                "CALL recompress_chunk(?::regclass, true)"
+                "CALL " + extPrefix + "convert_to_columnstore(?::regclass, recompress => true)",
+                "CALL " + extPrefix + "recompress_chunk(?::regclass, true)"
         };
         for (String sql : candidates) {
             try {
@@ -738,8 +751,9 @@ public final class PostgresPurgeExecutor {
     }
 
     static long dropTimescaleChunks(Connection connection, String fullTable, long cutoffEpochSeconds) throws SQLException {
+        String extPrefix = PostgresSchema.timescaleExtensionPrefix(connection);
         long dropped = 0L;
-        try (PreparedStatement ps = connection.prepareStatement("SELECT drop_chunks(?, older_than => ?)")) {
+        try (PreparedStatement ps = connection.prepareStatement("SELECT " + extPrefix + "drop_chunks(?, older_than => ?)")) {
             ps.setString(1, fullTable);
             ps.setLong(2, cutoffEpochSeconds);
             try (ResultSet rs = ps.executeQuery()) {
@@ -799,7 +813,7 @@ public final class PostgresPurgeExecutor {
     static void detachAndDropPartition(Connection connection, String parentTable, String childPartition) throws SQLException {
         // Both names are complete identifiers, not the shorter configured table prefix.
         String parent = TablePrefix.quoteIdentifier(parentTable, DatabaseType.POSTGRESQL);
-        String child = TablePrefix.quoteIdentifier(childPartition, DatabaseType.POSTGRESQL);
+        String child = PostgresSchema.quotePartitionIdentifier(childPartition);
         String detach = "ALTER TABLE " + parent + " DETACH PARTITION " + child;
         // Our parents have DEFAULT partitions, precluding DETACH CONCURRENTLY. Keep DETACH (or
         // FINALIZE for an interrupted legacy purge) and DROP in a single statement/transaction.

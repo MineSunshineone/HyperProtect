@@ -55,7 +55,6 @@ public final class PostgresAdvisoryLock implements AutoCloseable {
             long waitMillis,
             long retryMillis) throws SQLException {
         Objects.requireNonNull(connectionSupplier, "connectionSupplier");
-        String key = buildLockKey(schema, prefix);
         Connection conn = connectionSupplier.open();
         if (conn == null) {
             throw new SQLException("Unable to open PostgreSQL connection for advisory lock");
@@ -63,6 +62,8 @@ public final class PostgresAdvisoryLock implements AutoCloseable {
 
         boolean acquired = false;
         try {
+            String effectiveSchema = (schema == null || schema.isBlank()) ? resolveCurrentSchema(conn) : schema;
+            String key = buildLockKey(effectiveSchema, prefix);
             long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, waitMillis));
             for (;;) {
                 if (tryLock(conn, key)) {
@@ -88,6 +89,24 @@ public final class PostgresAdvisoryLock implements AutoCloseable {
                 closeQuietly(conn);
             }
         }
+    }
+
+    private static String resolveCurrentSchema(Connection conn) {
+        try (java.sql.Statement st = conn.createStatement()) {
+            if (st != null) {
+                try (ResultSet rs = st.executeQuery("SELECT COALESCE(current_schema(), 'public')")) {
+                    if (rs != null && rs.next()) {
+                        String current = rs.getString(1);
+                        if (current != null && !current.isBlank()) {
+                            return current.trim();
+                        }
+                    }
+                }
+            }
+        }
+        catch (SQLException ignored) {
+        }
+        return "public";
     }
 
     private static boolean tryLock(Connection conn, String key) throws SQLException {
