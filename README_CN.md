@@ -4,13 +4,21 @@
 
 <p align="center">
   <a href="https://github.com/MineSunshineone/HyperProtect/actions/workflows/build.yml"><img src="https://github.com/MineSunshineone/HyperProtect/actions/workflows/build.yml/badge.svg" alt="CI" /></a>
-  <a href="https://modrinth.com/plugin/hyperprotect"><img src="https://img.shields.io/modrinth/v/6QK7S0oH?logo=modrinth&label=Modrinth&color=1bd96a" alt="Modrinth Version" /></a>
-  <a href="https://modrinth.com/plugin/hyperprotect"><img src="https://img.shields.io/modrinth/dt/6QK7S0oH?logo=modrinth&label=Downloads&color=1bd96a" alt="Modrinth Downloads" /></a>
   <a href="https://bstats.org/plugin/bukkit/HyperProtect/35912"><img src="https://img.shields.io/bstats/servers/35912?label=bStats%20Servers&color=3b82f6" alt="bStats Servers" /></a>
   <a href="https://github.com/MineSunshineone/HyperProtect/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Artistic--2.0-blue.svg" alt="Artistic License 2.0" /></a>
   <img src="https://img.shields.io/badge/Paper%20%2F%20Folia-1.21%E2%80%9326.4-orange" alt="Paper & Folia 1.21-26.4" />
   <a href="https://qm.qq.com/q/3XXJQfqu2Q"><img src="https://img.shields.io/badge/QQ%20%E4%BA%A4%E6%B5%81%E7%BE%A4-1064723125-12B7F5?logo=tencentqq&logoColor=white" alt="QQ 交流群 1064723125" /></a>
 </p>
+
+<div align="center">
+
+[![Modrinth](https://img.shields.io/badge/Modrinth-1BD96A?logo=modrinth&logoColor=white)](https://modrinth.com/plugin/hyperprotect)
+[![Hangar](https://img.shields.io/badge/Hangar-2563EB)](https://hangar.papermc.io/MineSunshineone/HyperProtect)
+[![MineBBS](https://img.shields.io/badge/MineBBS-168669)](https://www.minebbs.com/resources/hyperprotect-coreprotect-pg-timescaledb-folia-craftengine.19305/)
+[![SpigotMC](https://img.shields.io/badge/SpigotMC-D97706?logo=spigotmc&logoColor=white)](https://www.spigotmc.org/resources/hyperprotect.141358/)
+[![KLPBBS](https://img.shields.io/badge/KLPBBS-53852D)](https://klpbbs.com/thread-176054-1-1.html)
+
+</div>
 
 <p align="center">
   <a href="https://github.com/MineSunshineone/HyperProtect/blob/main/README.md"><img src="https://img.shields.io/badge/English-64748b?style=flat" alt="English" /></a>
@@ -86,7 +94,7 @@
 > - [Timescale 文档 | 在 Windows 上安装 TimescaleDB - TimescaleDB 时序数据库](https://docs.timescaledb.cn/self-hosted/latest/install/installation-windows/)
 > - [Timescale 文档 | 在 Linux 上安装 TimescaleDB - TimescaleDB 时序数据库](https://docs.timescaledb.cn/self-hosted/latest/install/installation-linux/)
 
-1. 从 [Modrinth](https://modrinth.com/plugin/hyperprotect) 或 [GitHub Releases](https://github.com/MineSunshineone/HyperProtect/releases) 下载最新 JAR 放入 `plugins/`。
+1. 从 [GitHub Releases](https://github.com/MineSunshineone/HyperProtect/releases) 或页首列出的平台下载 HyperProtect JAR，放入 `plugins/` 目录。
 2. 首次启动生成 `plugins/HyperProtect/config.yml`（默认 `database-type: timescaledb`），按需填写数据库连接（详见 [config.yml](src/main/resources/config.yml) 与 [中文配置指南](docs/config_CN.md)）：
 
 ```yaml
