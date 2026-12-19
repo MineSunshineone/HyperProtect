@@ -142,7 +142,9 @@ public class ItemMetaHandler {
                 LeatherArmorMeta meta = (LeatherArmorMeta) itemMeta;
                 LeatherArmorMeta subMeta = meta.clone();
 
-                meta.setColor(Bukkit.getServer().getItemFactory().getDefaultLeatherColor());
+                if (Bukkit.getServer() != null && Bukkit.getServer().getItemFactory() != null) {
+                    meta.setColor(Bukkit.getServer().getItemFactory().getDefaultLeatherColor());
+                }
                 list.add(meta.serialize());
                 metadata.add(list);
 
@@ -295,7 +297,7 @@ public class ItemMetaHandler {
                     ceMeta.put(KEY_BASE_MAT, item.getType().getKey().toString());
                 }
                 byte[] rawBytes = serializeRawItemBytes(item);
-                if (rawBytes != null && rawBytes.length > 0) {
+                if (rawBytes != null && rawBytes.length > 0 && rawBytes.length <= 65_536) {
                     ceMeta.put(KEY_RAW_ITEM, rawBytes);
                 }
                 list = new ArrayList<>(1);

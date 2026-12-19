@@ -209,10 +209,10 @@ public final class ItemMetaCodec {
         if (encoded.length > BinaryCodecSupport.MAX_ENCODED_LENGTH) {
             throw new IllegalArgumentException("Item metadata exceeds the maximum encoded size");
         }
-        if (BlockMetaCodec.isEncoded(encoded)) {
-            return BlockMetaCodec.decode(encoded);
-        }
         byte[] payload = BinaryCodecSupport.decompress(encoded);
+        if (BlockMetaCodec.isDecompressedBlockMeta(payload)) {
+            return BlockMetaCodec.decodeDecompressed(payload, true);
+        }
         try {
             BinaryInput input = new BinaryInput(payload);
             input.readHeader();

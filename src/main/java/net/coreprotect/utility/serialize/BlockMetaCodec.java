@@ -212,6 +212,16 @@ public final class BlockMetaCodec {
         }
 
         byte[] payload = BinaryCodecSupport.decompress(encoded);
+        return decodeDecompressed(payload, resolveConfigurations);
+    }
+
+    static boolean isDecompressedBlockMeta(byte[] payload) {
+        return payload != null && payload.length >= 2
+                && Byte.toUnsignedInt(payload[0]) == MAGIC_FIRST
+                && Byte.toUnsignedInt(payload[1]) == MAGIC_SECOND;
+    }
+
+    static List<Object> decodeDecompressed(byte[] payload, boolean resolveConfigurations) {
         try {
             BinaryInput input = new BinaryInput(payload);
             Kind kind = input.readHeader();

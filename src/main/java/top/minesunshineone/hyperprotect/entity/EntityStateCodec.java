@@ -161,7 +161,7 @@ public final class EntityStateCodec {
             return;
         }
 
-        if (state.size() > 0) {
+        if (state.size() > 0 && (state.get(0) == null || state.get(0) instanceof String)) {
             entity.setCustomName((String) state.get(0));
         }
         if (state.size() > 1 && state.get(1) instanceof Boolean) {
@@ -234,7 +234,7 @@ public final class EntityStateCodec {
         try {
             return ItemStack.deserialize(itemData);
         }
-        catch (Exception ignored) {
+        catch (Exception | LinkageError ignored) {
             return null;
         }
     }
