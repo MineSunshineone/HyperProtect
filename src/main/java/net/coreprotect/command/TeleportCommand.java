@@ -93,11 +93,14 @@ public class TeleportCommand {
         if (playerUuid == null || worldId <= 0) {
             return;
         }
-        Set<CoordinateKey> allowed = SESSION_COORDINATES.get(playerUuid, ignored -> ConcurrentHashMap.newKeySet());
+        Set<CoordinateKey> allowed = SESSION_COORDINATES.get(playerUuid, ignored -> Collections.synchronizedSet(
+                Collections.newSetFromMap(new java.util.LinkedHashMap<CoordinateKey, Boolean>(64, 0.75f, true) {
+                    @Override
+                    protected boolean removeEldestEntry(java.util.Map.Entry<CoordinateKey, Boolean> eldest) {
+                        return size() > MAX_COORDINATES_PER_PLAYER;
+                    }
+                })));
         if (allowed != null) {
-            if (allowed.size() >= MAX_COORDINATES_PER_PLAYER) {
-                allowed.clear();
-            }
             allowed.add(new CoordinateKey(worldId, x, y, z));
         }
     }
@@ -139,7 +142,7 @@ public class TeleportCommand {
         boolean crossWorld = currentWorld != null && !Objects.equals(currentWorld.getUID(), targetWorld.getUID());
         if (crossWorld) {
             String worldPerm = WORLD_TELEPORT_PERMISSION_PREFIX + targetWorld.getName().toLowerCase(Locale.ROOT);
-            return arbitrary || executor.hasPermission(worldPerm);
+            return arbitrary && executor.hasPermission(worldPerm);
         }
         return arbitrary;
     }
@@ -281,24 +284,43 @@ public class TeleportCommand {
         int chunkX = location.getBlockX() >> 4;
         int chunkZ = location.getBlockZ() >> 4;
         OperationTiming.AsyncTimer timing = OperationTiming.handoff(player, "/hp teleport");
+        java.util.concurrent.atomic.AtomicBoolean claimClosed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        Runnable releaseClaim = () -> {
+            if (claimClosed.compareAndSet(false, true)) {
+                claim.close();
+            }
+        };
         try {
             // H2: Load existing chunk asynchronously with generate=false (NEVER generate new chunks).
             world.getChunkAtAsync(chunkX, chunkZ, false).thenAccept(chunk -> {
                 if (chunk == null) {
-                    if (Bukkit.getServer() == server && executor.isOnline() && server.getPlayer(executor.getUniqueId()) == executor) {
-                        Chat.sendMessage(executor, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.TELEPORT_UNSAFE));
+                    try {
+                        if (Bukkit.getServer() == server && executor.isOnline() && server.getPlayer(executor.getUniqueId()) == executor) {
+                            Chat.sendMessage(executor, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.TELEPORT_UNSAFE));
+                        }
                     }
-                    timing.finish();
+                    finally {
+                        releaseClaim.run();
+                        timing.finish();
+                    }
                     return;
                 }
                 Scheduler.scheduleSyncDelayedTask(CoreProtect.getInstance(), () -> {
                     if (Bukkit.getServer() != server || !executor.isOnline() || server.getPlayer(executor.getUniqueId()) != executor) {
+                        releaseClaim.run();
                         timing.cancel();
                         return;
                     }
-                    Teleport.teleportCompletion(executor, location, playerState).whenComplete((result, failure) -> timing.finish());
-                }, timing::cancel, location, 0);
+                    Teleport.teleportCompletion(executor, location, playerState).whenComplete((result, failure) -> {
+                        releaseClaim.run();
+                        timing.finish();
+                    });
+                }, () -> {
+                    releaseClaim.run();
+                    timing.cancel();
+                }, location, 0);
             }).exceptionally(error -> {
+                releaseClaim.run();
                 timing.finish();
                 ErrorReporter.report(error);
                 return null;
@@ -306,11 +328,9 @@ public class TeleportCommand {
         }
         catch (RuntimeException | Error e) {
             claim.cancel();
+            releaseClaim.run();
             timing.finish();
             throw e;
-        }
-        finally {
-            claim.close();
         }
     }
 

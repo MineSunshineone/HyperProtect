@@ -371,8 +371,21 @@ public class RollbackRestoreCommand {
                         final Integer finalContainerEntityId = resolvedContainerEntityId;
                         final SavedOrigin operationOrigin = SavedOrigin.capture(player, ConfigHandler.savedRollbackStore().generation());
 
+                        final LookupThrottle.Claim claim = LookupThrottle.acquire(player, 100);
+                        if (claim == null) {
+                            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.COMMAND_THROTTLED));
+                            return;
+                        }
+                        final AtomicBoolean claimClosed = new AtomicBoolean(false);
+                        final Runnable closeThrottleClaim = () -> {
+                            if (claimClosed.compareAndSet(false, true)) {
+                                claim.close();
+                            }
+                        };
+
                         Consumer.OperationStartResult startResult = Consumer.claimRollback(player.getName(), finalPreview == 0);
                         if (startResult != Consumer.OperationStartResult.STARTED) {
+                            closeThrottleClaim.run();
                             Phrase phrase = startResult == Consumer.OperationStartResult.PURGE_RUNNING ? Phrase.PURGE_IN_PROGRESS
                                     : startResult == Consumer.OperationStartResult.PERSISTENCE_HALTED ? Phrase.DATABASE_PERSISTENCE_HALTED
                                             : startResult == Consumer.OperationStartResult.RELOAD_RUNNING ? Phrase.DATABASE_BUSY : Phrase.ROLLBACK_IN_PROGRESS;
@@ -382,14 +395,18 @@ public class RollbackRestoreCommand {
                         final Consumer.RollbackClaim rollbackClaim = Consumer.consumeRollbackClaim(player.getName());
                         final AtomicBoolean rollbackReleased = new AtomicBoolean(false);
                         final Runnable releaseRollback = () -> {
-                            if (!rollbackReleased.compareAndSet(false, true)) {
-                                return;
+                            try {
+                                if (rollbackReleased.compareAndSet(false, true)) {
+                                    if (rollbackClaim != null) {
+                                        rollbackClaim.release();
+                                    }
+                                    else {
+                                        Consumer.releaseRollback(player2.getName());
+                                    }
+                                }
                             }
-                            if (rollbackClaim != null) {
-                                rollbackClaim.release();
-                            }
-                            else {
-                                Consumer.releaseRollback(player2.getName());
+                            finally {
+                                closeThrottleClaim.run();
                             }
                         };
 
@@ -406,19 +423,12 @@ public class RollbackRestoreCommand {
                             }
 
                             private void execute() {
-                                LookupThrottle.Claim claim = LookupThrottle.acquire(player, 100);
-                                if (claim == null) {
-                                    releaseRollback.run();
-                                    Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.COMMAND_THROTTLED));
-                                    return;
-                                }
                                 RollbackRowSnapshot replaySnapshot = savedRollback != null
                                         ? ConfigHandler.savedRollbackStore().snapshotFor(player2, savedRollback)
                                         : null;
                                 if (savedRollback != null && (!operationOrigin.isCurrent(player2, ConfigHandler.savedRollbackStore())
                                         || !ConfigHandler.savedRollbackStore().isOriginCurrent(player2, savedRollback))) {
                                     releaseRollback.run();
-                                    claim.close();
                                     return;
                                 }
                                 if (replaySnapshot != null && !replaySnapshot.isEmpty()) {
@@ -427,12 +437,18 @@ public class RollbackRestoreCommand {
                                                     || !operationOrigin.isCurrent(player2, ConfigHandler.savedRollbackStore()));
                                     if (!operationOrigin.isCurrent(player2, ConfigHandler.savedRollbackStore())) {
                                         releaseRollback.run();
-                                        claim.close();
                                         return;
                                     }
                                 }
                                 try (Connection connection = Database.openMaintenanceConnection(false);
                                         Statement statement = connection == null ? null : connection.createStatement()) {
+                                    if (statement != null) {
+                                        try {
+                                            statement.setQueryTimeout(300);
+                                        }
+                                        catch (Exception ignored) {
+                                        }
+                                    }
                                     int action = finalAction;
                                     Location location = locationFinal;
                                     if (connection != null) {
@@ -536,7 +552,6 @@ public class RollbackRestoreCommand {
                                                 }
                                                 finally {
                                                     releaseRollback.run();
-                                                    claim.close();
                                                 }
                                             };
                                             if (shouldUseContainerRollback(finalArgAction, replaySnapshot, finalContainerEntityId, location)) {
@@ -569,7 +584,6 @@ public class RollbackRestoreCommand {
                                 }
                                 finally {
                                     releaseRollback.run();
-                                    claim.close();
                                 }
                             }
                         }

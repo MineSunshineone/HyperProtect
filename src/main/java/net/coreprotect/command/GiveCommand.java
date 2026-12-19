@@ -7,7 +7,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Logger;
 
@@ -67,7 +66,10 @@ public class GiveCommand {
             .maximumSize(4096)
             .build();
 
-    private static final ConcurrentHashMap<UUID, Long> LAST_GIVE_NANOS = new ConcurrentHashMap<>();
+    private static final Cache<UUID, Long> LAST_GIVE_NANOS = Caffeine.newBuilder()
+            .expireAfterWrite(TOKEN_TTL_MINUTES, TimeUnit.MINUTES)
+            .maximumSize(4096)
+            .build();
 
     public static final class TokenKey {
         private final UUID ownerUuid;
@@ -177,7 +179,7 @@ public class GiveCommand {
 
     public static void clearTokensForTesting() {
         TOKEN_STORE.invalidateAll();
-        LAST_GIVE_NANOS.clear();
+        LAST_GIVE_NANOS.invalidateAll();
     }
 
     public static String createGiveTokenComponent(String phrase, String command, String token) {
@@ -333,7 +335,7 @@ public class GiveCommand {
         long nowNanos = System.nanoTime();
         long cooldownNanos = TimeUnit.MILLISECONDS.toNanos(GIVE_COOLDOWN_MILLIS);
         boolean[] allowed = new boolean[] { false };
-        LAST_GIVE_NANOS.compute(playerUuid, (key, previous) -> {
+        LAST_GIVE_NANOS.asMap().compute(playerUuid, (key, previous) -> {
             if (previous != null && (nowNanos - previous.longValue()) < cooldownNanos) {
                 return previous;
             }

@@ -196,7 +196,15 @@ public class UserParser {
     }
 
     private static void addExcludedUserIfNotMaterial(List<String> excluded, Set<String> seenLower, String token) {
-        String candidate = LocalizedNames.resolveActorAlias(token.trim());
+        String trimmed = token.trim();
+        String check = trimmed.replaceAll("[\\s'\"]", "");
+        if (!check.equals(trimmed) || check.isEmpty()) {
+            return;
+        }
+        String candidate = LocalizedNames.resolveActorAlias(trimmed);
+        if (candidate.startsWith("#") && (ActionParser.isModifier(candidate) || RollbackStateParser.isModifier(candidate))) {
+            return;
+        }
         if (!candidate.isEmpty() && candidate.indexOf(':') < 0 && !MaterialParser.isBlockOrEntity(candidate)) {
             if (seenLower.add(candidate.toLowerCase(Locale.ROOT)) && excluded.size() < MAX_USERS) {
                 excluded.add(candidate);

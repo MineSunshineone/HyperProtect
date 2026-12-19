@@ -41,6 +41,7 @@ import net.coreprotect.utility.Color;
 import net.coreprotect.utility.EntitySpawnTracking;
 import net.coreprotect.utility.EntityUtils;
 import net.coreprotect.utility.ErrorReporter;
+import net.coreprotect.utility.LookupThrottle;
 import net.coreprotect.utility.MaterialUtils;
 import net.coreprotect.utility.OperationTiming;
 import net.coreprotect.utility.VersionUtils;
@@ -300,6 +301,10 @@ public class PurgeCommand {
         if (!CoreProtectRuntime.checkCommandReadiness(player, false)) {
             return;
         }
+        if (CommandThrottle.isThrottled(player, CommandThrottle.LOOKUP_MILLIS)) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.COMMAND_THROTTLED));
+            return;
+        }
         if (args == null || args.length <= 1) {
             Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, Phrase.build(Phrase.USAGE_PURGE_TIME, "/" + safeLabel)));
             return;
@@ -555,7 +560,7 @@ public class PurgeCommand {
                 finally {
                     purgeTiming.finish();
                 }
-            }).start();
+            }, "HyperProtect-Purge").start();
         }
         catch (RuntimeException | Error e) {
             purgeTiming.finish();
@@ -564,17 +569,23 @@ public class PurgeCommand {
     }
 
     private static void previewFilteredEvents(CommandSender player, String sql) {
-        try (Connection connection = Database.getReadOnlyConnection()) {
-            if (connection == null) {
-                Chat.sendMessage(player, Phrase.build(Phrase.DATABASE_BUSY));
+        try (LookupThrottle.Claim claim = LookupThrottle.acquire(player, 100)) {
+            if (claim == null) {
+                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.COMMAND_THROTTLED));
                 return;
             }
-            try (PreparedStatement statement = connection.prepareStatement(sql)) {
-                statement.setQueryTimeout(10);
-                try (ResultSet rows = statement.executeQuery()) {
-                    if (!rows.next()) throw new SQLException("Missing purge preview count");
-                    int count = rows.getInt(1);
-                    Chat.sendMessage(player, Phrase.build(Phrase.PURGE_PREVIEW_EVENTS, count > 1000 ? "1000+" : Integer.toString(count)));
+            try (Connection connection = Database.getReadOnlyConnection()) {
+                if (connection == null) {
+                    Chat.sendMessage(player, Phrase.build(Phrase.DATABASE_BUSY));
+                    return;
+                }
+                try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                    statement.setQueryTimeout(10);
+                    try (ResultSet rows = statement.executeQuery()) {
+                        if (!rows.next()) throw new SQLException("Missing purge preview count");
+                        int count = rows.getInt(1);
+                        Chat.sendMessage(player, Phrase.build(Phrase.PURGE_PREVIEW_EVENTS, count > 1000 ? "1000+" : Integer.toString(count)));
+                    }
                 }
             }
         }
