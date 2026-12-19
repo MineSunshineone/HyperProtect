@@ -1,5 +1,8 @@
 package top.minesunshineone.hyperprotect.rollback;
 
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
 import net.coreprotect.config.MemoryConfig;
@@ -10,12 +13,15 @@ import net.coreprotect.model.rollback.SignRollbackChange;
 public final class RollbackReadBudget implements AutoCloseable {
     private static final ThreadLocal<RollbackReadBudget> ACTIVE = new ThreadLocal<>();
     private static final long SAMPLE_BYTES = 4L * MemoryConfig.MIB;
+    private static final Set<AtomicLong> ACTIVE_CHARGES = ConcurrentHashMap.newKeySet();
+    private final AtomicLong sampledBytes = new AtomicLong();
     private final RollbackReadBudget previous;
     private final LongSupplier heapAllowance;
     private final long windowBytes;
     private final boolean elastic;
     private long remaining;
     private long untilSample;
+    private long sampleWindow;
 
     private RollbackReadBudget(long bytes, boolean elastic, LongSupplier heapAllowance) {
         this.windowBytes = bytes;
@@ -54,6 +60,7 @@ public final class RollbackReadBudget implements AutoCloseable {
 
     static RollbackReadBudget open(long bytes, boolean elastic, LongSupplier heapAllowance) {
         RollbackReadBudget scope = new RollbackReadBudget(bytes, elastic, heapAllowance);
+        ACTIVE_CHARGES.add(scope.sampledBytes);
         ACTIVE.set(scope);
         return scope;
     }
@@ -69,7 +76,11 @@ public final class RollbackReadBudget implements AutoCloseable {
         long available = heapAllowance.getAsLong();
         if (available <= 0L || needed > available) throw new Exceeded(true);
         // A transient low sample shortens the next check interval, not the whole plan.
-        untilSample = Math.min(SAMPLE_BYTES, available);
+        // Publish only at existing heap checkpoints and the final pre-dispatch check.
+        // No global counters or atomic updates in the per-row charge path.
+        sampledBytes.lazySet(sampledBytes.get() + sampleWindow - untilSample);
+        sampleWindow = Math.min(SAMPLE_BYTES, available);
+        untilSample = sampleWindow;
         return available;
     }
 
@@ -108,7 +119,14 @@ public final class RollbackReadBudget implements AutoCloseable {
         untilSample -= bytes;
     }
 
+    public static long activeSampledBytes() {
+        long total = 0L;
+        for (AtomicLong bytes : ACTIVE_CHARGES) total += bytes.get();
+        return total;
+    }
+
     @Override public void close() {
+        ACTIVE_CHARGES.remove(sampledBytes);
         if (previous == null) ACTIVE.remove();
         else ACTIVE.set(previous);
     }

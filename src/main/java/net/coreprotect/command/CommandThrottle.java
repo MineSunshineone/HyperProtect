@@ -29,6 +29,14 @@ public final class CommandThrottle {
     private CommandThrottle() {
     }
 
+    // Keep the overview and details independently throttled so the first click works immediately.
+    private record StatusDetailKey(Object sender) {}
+
+    static Claim tryAcquireStatus(CommandSender sender, boolean detail, long cooldownMillis) {
+        Object identity = key(sender);
+        return tryAcquireInternal(LOOKUP, detail && identity != null ? new StatusDetailKey(identity) : identity, cooldownMillis);
+    }
+
     public static Claim tryAcquire(CommandSender sender, long cooldownMillis) {
         return tryAcquireInternal(LOOKUP, key(sender), cooldownMillis);
     }
@@ -118,6 +126,7 @@ public final class CommandThrottle {
         }
         ConnectionKey key = new ConnectionKey(player);
         LOOKUP.remove(key);
+        LOOKUP.remove(new StatusDetailKey(key));
         TELEPORT.remove(key);
     }
 
@@ -127,6 +136,7 @@ public final class CommandThrottle {
             return;
         }
         LOOKUP.remove(key);
+        LOOKUP.remove(new StatusDetailKey(key));
         TELEPORT.remove(key);
     }
 
@@ -135,6 +145,7 @@ public final class CommandThrottle {
             return;
         }
         LOOKUP.remove(identity);
+        LOOKUP.remove(new StatusDetailKey(identity));
         TELEPORT.remove(identity);
         Map<String, Object[]> lookupMap = ConfigHandler.lookupThrottle;
         if (lookupMap != null) {

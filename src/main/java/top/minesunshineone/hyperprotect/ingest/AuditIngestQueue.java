@@ -225,6 +225,7 @@ public final class AuditIngestQueue {
     }
 
     public long currentSpillBytes() { return store.bytes(); }
+    public long residentFrameBytes() { return store.residentFrameBytes(); }
 
     public boolean isEmpty() {
         return inFlightOffers.get() == 0 && priorityCount.get() == 0 && mpscQueue.isEmpty() && spilledCount.get() == 0;

@@ -137,6 +137,7 @@ Commands accept `/hp`, `/hyperprotect`, `/co`, `/core`, or `/coreprotect` (full 
 | `/hp rollback <params>` (`/hp rb`, `/co rb`) | Roll back changes (supports `#preview`, `/hp apply`, `/hp cancel`, `/hp undo`). |
 | `/hp restore <params>` (`/hp rs`, `/co rs`) | Restore previously rolled-back changes. |
 | `/hp status` (`/co status`) | Show installed and latest stable versions, initial database version, storage, queue, pools, CPU, heap, budgets and integrations. |
+| `/hp status detail` (or `/hp status 2`) | Age since the earliest valid HP version record under this prefix, and whole database size. HP memory estimates the in-memory queue, spill buffers, dedup weights, farm arrays and sampled active rollback data, not the JVM heap or the plugin’s exact retained size. TimescaleDB shows the newest compressed chunk, earliest cold threshold, next policy check and projected compression. Sizes use the next batch’s current footprint and same-table historical compression ratio, excluding future writes. Without samples only the input size is shown. Storage probes run asynchronously on demand. Database size is cached for 5 minutes, compression for 30 seconds. Batches over 64 chunks skip the size estimate. |
 | `/hp purge t:<time>` (`/co purge`) | Remove old history. Cutoff-only purges can run online on PG and TimescaleDB; scoped purges pause writes. |
 | `/hp migrate` | Stream legacy CoreProtect MySQL data into PostgreSQL/TimescaleDB: `/hp migrate start [prefix:co_] [t:90d] [filter:clean\|none]` (`status` / `stop` / `reset` supported). |
 

@@ -29,6 +29,7 @@ import top.minesunshineone.hyperprotect.farm.FarmControlEngine;
 import top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineBridge;
 import top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineProvider;
 import top.minesunshineone.hyperprotect.status.StatusDetails;
+import top.minesunshineone.hyperprotect.status.StorageStatus;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.patch.Patch;
 import net.coreprotect.services.CoreProtectRuntime;
@@ -93,12 +94,15 @@ public class StatusCommand {
             Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_PERMISSION));
             return;
         }
-        if (args != null && args.length > 1) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, args[1]));
+        String page = args != null && args.length > 1 ? args[1] : "1";
+        boolean detail = "detail".equalsIgnoreCase(page) || "details".equalsIgnoreCase(page) || "2".equals(page);
+        if ((args != null && args.length > 2) || (!detail && !"1".equals(page))) {
+            String invalid = args != null && args.length > 2 ? args[2] : page;
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, invalid));
             return;
         }
         // L2 / H4: Throttle /hp status to prevent thread/query flooding.
-        CommandThrottle.Claim claim = CommandThrottle.tryAcquire(player, STATUS_COOLDOWN_MILLIS);
+        CommandThrottle.Claim claim = CommandThrottle.tryAcquireStatus(player, detail, STATUS_COOLDOWN_MILLIS);
         if (claim == null) {
             Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.COMMAND_THROTTLED));
             return;
@@ -119,18 +123,32 @@ public class StatusCommand {
             Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.SERVER_NOT_READY));
             return;
         }
-        PluginDescriptionFile description = instance.getDescription();
+        PluginDescriptionFile description = detail ? null : instance.getDescription();
         boolean worldEditEnabled = ConfigHandler.worldeditEnabled;
-        boolean worldEditInstalled = instance.getServer().getPluginManager() != null
+        boolean worldEditInstalled = !detail && instance.getServer().getPluginManager() != null
                 && instance.getServer().getPluginManager().getPlugin("WorldEdit") != null;
-        World world = player instanceof Player ? ((Player) player).getWorld() : null;
+        World world = !detail && player instanceof Player ? ((Player) player).getWorld() : null;
         boolean includesSenderCommand = world != null && Config.getConfig(world).PLAYER_COMMANDS;
-        OperationTiming.AsyncTimer timing = OperationTiming.handoff(player, "/hp status");
+        OperationTiming.AsyncTimer timing = OperationTiming.handoff(player, detail ? "/hp status detail" : "/hp status");
         boolean submitted = CommandExecutorPool.submitStatus(player, () -> {
             try {
-                StatusSnapshot snapshot = captureLiveSnapshot(safeLabel, description, worldEditEnabled, worldEditInstalled, includesSenderCommand);
-                BoundedDiskSpillQueue ingest = snapshot.consumerRunning() ? Consumer.getIngestQueue() : null;
-                for (String line : renderStatusLines(snapshot, ingest == null ? null : ingest.loadSnapshot())) {
+                List<String> lines;
+                if (detail) {
+                    // The storage page needs no hook inventory, player data or general status snapshot.
+                    DatabaseType type = ConfigHandler.databaseType;
+                    CoreProtectRuntime runtime = CoreProtectRuntime.active();
+                    StorageStatus storage = runtime.hasOpenDatabase() && ConfigHandler.databaseReachable && !runtime.isDatabaseReopenRequired()
+                            ? StorageStatus.capture(type, ConfigHandler.prefix, true) : StorageStatus.UNKNOWN;
+                    lines = StatusDetails.storagePage(safeLabel, type, storage, MemoryDiagnostics.estimatedCoreBytes(Consumer.getIngestQueue()));
+                }
+                else {
+                    StatusSnapshot snapshot = captureLiveSnapshot(safeLabel, description, worldEditEnabled, worldEditInstalled, includesSenderCommand);
+                    BoundedDiskSpillQueue ingest = snapshot.consumerRunning() ? Consumer.getIngestQueue() : null;
+                    StorageStatus storage = snapshot.databaseOpen() && snapshot.databaseReachable()
+                            ? StorageStatus.capture(snapshot.databaseType(), snapshot.tablePrefix(), false) : StorageStatus.UNKNOWN;
+                    lines = renderStatusLines(snapshot, ingest == null ? null : ingest.loadSnapshot(), storage);
+                }
+                for (String line : lines) {
                     Chat.sendComponent(player, line);
                 }
             }
@@ -241,18 +259,22 @@ public class StatusCommand {
     }
 
     static List<String> renderStatusLines(StatusSnapshot s, AuditIngestQueue.Load load) {
-        List<String> lines = new ArrayList<>(13);
+        return renderStatusLines(s, load, StorageStatus.UNKNOWN);
+    }
+
+    private static List<String> renderStatusLines(StatusSnapshot s, AuditIngestQueue.Load load, StorageStatus storage) {
+        List<String> lines = new ArrayList<>(14);
         NumberFormat nf = NumberFormat.getIntegerInstance(Locale.US);
         String name = (s.editionName() == null || s.editionName().isEmpty()) ? "HyperProtect" : s.editionName();
-        String versionTag = (s.version() == null || s.version().isEmpty()) ? "" : " " + Color.WHITE + "v" + s.version();
+        String versionTag = (s.version() == null || s.version().isEmpty()) ? "" : "v" + s.version();
         MemoryConfig mem = MemoryConfig.active();
 
-        lines.add(Color.DARK_GREY + "§m━━━━━━§r " + Color.DARK_AQUA + "§l" + name + "§r" + versionTag + " " + Color.DARK_GREY + "§m━━━━━━§r");
+        lines.add(StatusDetails.heading(name, versionTag));
 
         lines.add(StatusDetails.versions(UpdateCheckService.releaseStatus(), s.initialDbVersion()));
 
         // 1. Database backend & health
-        lines.add(Color.AQUA + formatStatusLabel(Phrase.STATUS_LABEL_DB) + Color.WHITE + formatDatabaseDisplay(s));
+        lines.add(Color.GREY + formatStatusLabel(Phrase.STATUS_LABEL_DB) + Color.WHITE + formatDatabaseDisplay(s));
         PostgresSchema.InitializationResult pgInit = s.postgresInit();
         if (s.databaseType() == DatabaseType.POSTGRESQL && pgInit != null && pgInit.fellBackFromTimescale()) {
             if (pgInit.fallbackReason() == PostgresSchema.FallbackReason.EXISTING_NATIVE_PARTITIONS) {
@@ -268,12 +290,12 @@ public class StatusCommand {
 
         // 2. Write queue, watermark & spill
         if (!s.consumerRunning()) {
-            lines.add(Color.AQUA + formatStatusLabel(Phrase.STATUS_LABEL_QUEUE) + Color.RED + Phrase.build(Phrase.STATUS_NOT_RUNNING));
+            lines.add(Color.GREY + formatStatusLabel(Phrase.STATUS_LABEL_QUEUE) + Color.RED + Phrase.build(Phrase.STATUS_NOT_RUNNING));
         }
         else {
             String watermark = load == null ? formatWatermark(s.inMemoryQueueSize(), s.maxInMemoryCapacity(), nf)
                     : formatWatermark(load.mainUsed(), load.capacity(), nf);
-            StringBuilder queue = new StringBuilder(Color.AQUA).append(formatStatusLabel(Phrase.STATUS_LABEL_QUEUE))
+            StringBuilder queue = new StringBuilder(Color.GREY).append(formatStatusLabel(Phrase.STATUS_LABEL_QUEUE))
                     .append(Color.WHITE).append(Phrase.build(Phrase.STATUS_QUEUE_PENDING, nf.format(s.pendingQueueCount())))
                     .append("  ").append(Color.GREY).append(Phrase.build(Phrase.STATUS_QUEUE_WATERMARK, Color.WHITE + watermark));
             if (s.spilledQueueSize() > 0L) {
@@ -294,22 +316,22 @@ public class StatusCommand {
 
         // 3. Pools and JVM-visible resources
         String heapText = formatHeapBytes(s.usedHeapBytes()) + " / " + formatHeapBytes(s.maxHeapBytes()) + "G";
-        lines.add(Color.AQUA + formatStatusLabel(Phrase.STATUS_LABEL_POOLS)
+        lines.add(Color.GREY + formatStatusLabel(Phrase.STATUS_LABEL_POOLS)
                 + Color.GREY + Phrase.build(Phrase.STATUS_POOL_WRITE) + " " + formatPoolMetrics(s.writePool()) + "  "
                 + Color.GREY + Phrase.build(Phrase.STATUS_POOL_READ) + " " + formatPoolMetrics(s.readPool()));
-        lines.add(Color.AQUA + formatStatusLabel(Phrase.STATUS_LABEL_SYSTEM)
+        lines.add(Color.GREY + formatStatusLabel(Phrase.STATUS_LABEL_SYSTEM)
                 + Color.WHITE + Phrase.build(Phrase.STATUS_CPU, nf.format(s.cpuCores()))
-                + Color.DARK_GREY + "  |  " + Color.GREY + Phrase.build(Phrase.STATUS_LABEL_HEAP) + " " + Color.WHITE + heapText);
+                + "    " + Color.GREY + Phrase.build(Phrase.STATUS_LABEL_HEAP) + " " + Color.WHITE + heapText);
 
         // 4. Memory budget profile
         String spillBudgetText = mem.diskSpillBytes() <= 0L
                 ? Phrase.build(Phrase.STATUS_VALUE_OFF)
                 : MemoryConfig.formatCompactSize(mem.diskSpillBytes());
-        lines.add(Color.AQUA + formatStatusLabel(Phrase.STATUS_LABEL_MEMORY) + Color.WHITE + mem.profile().key() + "  "
+        lines.add(Color.GREY + formatStatusLabel(Phrase.STATUS_LABEL_MEMORY) + Color.WHITE + mem.profile().key() + "  "
                 + Color.GREY + Phrase.build(Phrase.STATUS_MEMORY_QUEUE) + " " + Color.WHITE + MemoryConfig.formatCompactSize(mem.queueBytes()) + "  "
                 + Color.GREY + Phrase.build(Phrase.STATUS_MEMORY_SPILL) + " " + Color.WHITE + spillBudgetText + "  "
                 + Color.GREY + Phrase.build(Phrase.STATUS_MEMORY_CACHE) + " " + Color.WHITE + MemoryConfig.formatCompactSize(mem.cacheBytes()));
-        lines.add(Color.AQUA + formatStatusLabel(Phrase.STATUS_MEMORY_ROLLBACK) + Color.WHITE
+        lines.add(Color.GREY + formatStatusLabel(Phrase.STATUS_MEMORY_ROLLBACK) + Color.WHITE
                 + MemoryDiagnostics.rollback(mem, s.maxHeapBytes(), s.usedHeapBytes()));
 
         // 5. Integrations: CraftEngine & WorldEdit
@@ -319,10 +341,10 @@ public class StatusCommand {
                 : (s.worldEditInstalled()
                         ? Color.YELLOW + Phrase.build(Phrase.STATUS_HOOK_DISABLED)
                         : Color.GREY + Phrase.build(Phrase.STATUS_HOOK_NOT_INSTALLED));
-        lines.add(Color.AQUA + formatStatusLabel(Phrase.STATUS_LABEL_HOOKS) + Color.WHITE + "CraftEngine " + ceText
-                + Color.DARK_GREY + "  |  " + Color.WHITE + "WE " + weText);
+        lines.add(Color.GREY + formatStatusLabel(Phrase.STATUS_LABEL_HOOKS) + Color.WHITE + "CraftEngine " + ceText
+                + "    " + Color.WHITE + "WE " + weText);
 
-        lines.add(Color.DARK_GREY + "§m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━§r");
+        lines.add(StatusDetails.storageSummary(storage) + "    " + StatusDetails.navigation(s.commandLabel(), true));
         return lines;
     }
 

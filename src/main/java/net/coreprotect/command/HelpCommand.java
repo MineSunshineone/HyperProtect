@@ -91,6 +91,7 @@ public class HelpCommand {
         }
         else if (normalized.equals("status") || normalized.equals("stats") || normalized.equals("version")) {
             lines.add(suggestLine(root + " status", root + " status", Phrase.build(Phrase.HELP_STATUS)));
+            lines.add(suggestLine(root + " status detail", root + " status detail", Phrase.build(Phrase.STATUS_STORAGE_HEADER)));
         }
         else if (normalized.equals("migrate")) {
             lines.add(suggestLine(root + " migrate ", root + " migrate <start|status|stop|reset> [prefix:co_] [t:90d] [filter:clean|none]",

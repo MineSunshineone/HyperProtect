@@ -152,6 +152,17 @@ public final class DeduplicationStore {
         return new Metrics(maxCacheWeightBytes, total.hitCount(), total.missCount(), total.evictionCount());
     }
 
+    /** Live byte weights, not the configured maximum. Never force maintenance on a status read. */
+    public long estimatedResidentBytes() {
+        return liveWeight(blockStateIdByHash) + liveWeight(blockStateById)
+                + liveWeight(itemMetaIdByHash) + liveWeight(itemMetaById)
+                + liveWeight(skullProfileIdByHash) + liveWeight(skullProfileById);
+    }
+
+    private static long liveWeight(Cache<?, ?> cache) {
+        return cache.policy().eviction().map(policy -> policy.weightedSize().orElse(0L)).orElse(0L);
+    }
+
     public long maxCacheWeightBytes() {
         return maxCacheWeightBytes;
     }

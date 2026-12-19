@@ -77,6 +77,12 @@ public final class BoundedDiskSpillQueue {
     public long recoveredCount() { return queue.recoveredCount(); }
     public int maxInMemoryCapacity() { return queue.maxInMemoryCapacity(); }
     public long currentSpillBytes() { return queue.currentSpillBytes(); }
+
+    public long estimatedResidentBytes() {
+        AuditIngestQueue.Load load = queue.loadSnapshot();
+        // Retrying rows are a subset of buffered, not a separate allocation.
+        return ((long) load.mainUsed() + load.reserve()) * ESTIMATED_BYTES_PER_RECORD + queue.residentFrameBytes();
+    }
     public boolean isEmpty() { return queue.isEmpty(); }
     public void clear() { queue.clear(); }
 

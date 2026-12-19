@@ -66,12 +66,17 @@ public final class PaperComponentChat {
 
             @Override
             public void appendCommand(String rawCommand, String rawDisplay) {
+                appendCommand(rawCommand, rawDisplay, true);
+            }
+
+            @Override
+            public void appendCommand(String rawCommand, String rawDisplay, boolean showHover) {
                 String command = Chat.unescapeComponent(rawCommand);
                 String displayText = Chat.unescapeComponent(rawDisplay);
                 Component component = buildLegacyComponent(displayText, null, true);
                 if (!isConsole) {
                     component = component.clickEvent(ClickEvent.runCommand(command));
-                    if (hoverEvents) {
+                    if (hoverEvents && showHover) {
                         component = component.hoverEvent(HoverEvent.showText(buildLegacyComponent(StringUtils.hoverCommandFilter(command), null, false)));
                     }
                 }

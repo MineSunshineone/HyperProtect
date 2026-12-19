@@ -4,6 +4,9 @@ import java.text.NumberFormat;
 import java.util.Locale;
 
 import net.coreprotect.config.MemoryConfig;
+import net.coreprotect.consumer.BoundedDiskSpillQueue;
+import net.coreprotect.database.Database;
+import top.minesunshineone.hyperprotect.farm.FarmControlEngine;
 import net.coreprotect.language.Phrase;
 import top.minesunshineone.hyperprotect.database.postgres.DeduplicationStore;
 import top.minesunshineone.hyperprotect.ingest.AuditIngestQueue;
@@ -12,6 +15,14 @@ import top.minesunshineone.hyperprotect.rollback.RollbackReadBudget;
 /** Read-only diagnostics. Never resize or drain the live queue from status/reload output. */
 public final class MemoryDiagnostics {
     private MemoryDiagnostics() {}
+
+    /** Estimated tracked payloads, not the process heap, a configured budget, or a full retained-size census. */
+    public static long estimatedCoreBytes(BoundedDiskSpillQueue queue) {
+        return (queue == null ? 0L : queue.estimatedResidentBytes())
+                + FarmControlEngine.active().estimatedTableBytes()
+                + Database.deduplicationStore().estimatedResidentBytes()
+                + RollbackReadBudget.activeSampledBytes();
+    }
 
     public static String restartNote(int activeCapacity, MemoryConfig configured) {
         if (activeCapacity <= 0 || activeCapacity == configured.queueCapacity()) return "";

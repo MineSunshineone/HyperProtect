@@ -34,10 +34,10 @@ public final class ChatComponentParser {
 
                 String tagType = value.substring(0, firstPipe);
                 String payload = value.substring(firstPipe + 1);
-                if (tagType.equals(Chat.COMPONENT_COMMAND)) {
+                if (tagType.equals(Chat.COMPONENT_COMMAND) || tagType.equals(Chat.COMPONENT_CLICK)) {
                     String[] parts = payload.split("\\|", 2);
                     if (parts.length == 2) {
-                        sink.appendCommand(parts[0], parts[1]);
+                        sink.appendCommand(parts[0], parts[1], tagType.equals(Chat.COMPONENT_COMMAND));
                     }
                     else {
                         builder.append(Chat.COMPONENT_TAG_OPEN).append(value).append(Chat.COMPONENT_TAG_CLOSE);
@@ -339,6 +339,10 @@ public final class ChatComponentParser {
 
     public interface ComponentSink extends SegmentSink {
         void appendCommand(String rawCommand, String rawDisplay);
+
+        default void appendCommand(String rawCommand, String rawDisplay, boolean showHover) {
+            appendCommand(rawCommand, rawDisplay);
+        }
 
         void appendPopup(String rawHover, String rawDisplay);
 

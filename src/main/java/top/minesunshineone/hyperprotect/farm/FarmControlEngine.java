@@ -810,6 +810,13 @@ public final class FarmControlEngine {
         resetStats();
     }
 
+    /** Payload of the live primitive tables, plus lazily allocated shard arrays. No entry scan. */
+    public long estimatedTableBytes() {
+        long interactSlots = (long) playerInteractTable.shards.length * playerInteractTable.shards[0].keys.length;
+        return (pointTable.totalSlots() + regionTable.totalSlots() + interactSlots) * 2L * Long.BYTES
+                + pointTable.sidecarBytes() + regionTable.sidecarBytes();
+    }
+
     public int pointTableTotalSlots() {
         return pointTable.totalSlots();
     }
@@ -1153,6 +1160,18 @@ public final class FarmControlEngine {
 
         int totalSlots() {
             return slotsPerShard * SHARD_COUNT;
+        }
+
+        long sidecarBytes() {
+            long bytes = 0L;
+            for (Shard shard : shards) {
+                synchronized (shard) {
+                    if (shard.extended != null) bytes += (long) shard.extended.length * Integer.BYTES;
+                    // Approximate compressed references; player strings may be shared with the server.
+                    if (shard.players != null) bytes += (long) shard.players.length * Integer.BYTES;
+                }
+            }
+            return bytes;
         }
 
         boolean evaluate(int shardIdx, long key, int tag, int nowSec, int windowSec, int burstAllow,

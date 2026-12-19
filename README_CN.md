@@ -137,6 +137,7 @@ Hey Claude, help me migrate my HyperProtect PostgreSQL 17 database to TimescaleD
 | `/hp rollback <参数>`（`/hp rb`、`/co rb`） | 回滚记录（支持 `#preview` 预览、`/hp apply`、`/hp cancel`、`/hp undo`）。 |
 | `/hp restore <参数>`（`/hp rs`、`/co rs`） | 还原已被回滚的记录。 |
 | `/hp status`（`/co status`） | 查看当前与最新正式版、数据库初始版本、存储、队列、连接池、CPU、堆内存、预算及插件联动状态。 |
+| `/hp status detail`（或 `/hp status 2`） | 使用时长从当前前缀最早的有效 HP 版本记录算起，重启不重置。数据库占用为整库大小。HP 内存只估算内存队列、溢写缓冲、去重缓存、农场表数组和活跃回滚已采样的数据，不是 JVM 堆用量或插件全部对象的精确占用。TimescaleDB 显示最近生成的压缩块、最早转冷时间、下次策略检查和预计压缩时间。预计大小按下个任务所涉及数据块的当前大小及同表历史压缩比推算，不包含未来写入；没有历史样本时仅显示待处理量。仅按需异步查询，整库大小缓存 5 分钟，压缩信息缓存 30 秒；超过 64 个待压缩分块时跳过体积估算。 |
 | `/hp purge t:<时间>`（`/co purge`） | 按截止时间清理历史。PG 和 TimescaleDB 无筛选时可在线执行，带筛选时暂停写入。 |
 | `/hp migrate` | 将旧版 CoreProtect MySQL 数据流式迁移至 PostgreSQL / TimescaleDB：`/hp migrate start [prefix:co_] [t:90d] [filter:clean\|none]`（支持 `status` / `stop` / `reset`）。 |
 

@@ -64,6 +64,12 @@ public final class SpillStore {
 
     public synchronized long bytes() { return bytes; }
 
+    // Staged frames include the active writer. Only the head can also be reloaded from disk.
+    synchronized long residentFrameBytes() {
+        Segment head = segments.peekFirst();
+        return staged + (head != null && head.path != null && head.frames != null ? head.bytes : 0L);
+    }
+
     synchronized boolean append(byte[] frame, long limit, boolean critical) {
         int size = frame.length + Integer.BYTES;
         if (size > limit - bytes || (staged > 0 && size > stagingLimit - staged)) return false;
@@ -267,7 +273,7 @@ public final class SpillStore {
     }
 
     private static final class Segment {
-        List<byte[]> frames = new ArrayList<>();
+        volatile List<byte[]> frames = new ArrayList<>();
         int bytes, count, read, criticalCount;
         long checksum;
         boolean writing, retired;

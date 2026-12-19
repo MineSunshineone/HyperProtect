@@ -67,6 +67,10 @@ public class TabHandler implements TabCompleter {
         String currentArg = args[args.length - 1].toLowerCase(Locale.ROOT).trim();
         String lastArg = args.length > 1 ? args[args.length - 2].toLowerCase(Locale.ROOT).trim() : "";
 
+        if (argument0.equals("status") || argument0.equals("stats") || argument0.equals("version")) {
+            return args.length == 2 && canUseSubcommand(sender, "status")
+                    ? StringUtil.copyPartialMatches(currentArg, List.of("detail"), new ArrayList<>()) : List.of();
+        }
         if (argument0.equals("help")) {
             if (args.length == 2 && sender.hasPermission("coreprotect.help")) {
                 return StringUtil.copyPartialMatches(currentArg, getHelpTopics(sender), new ArrayList<>());

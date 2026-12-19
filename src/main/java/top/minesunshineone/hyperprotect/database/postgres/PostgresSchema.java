@@ -1194,7 +1194,7 @@ public final class PostgresSchema {
      * Resolves the quoted schema prefix (e.g. {@code "public".}) where the {@code timescaledb} extension is installed
      * so function/procedure calls succeed even when {@code currentSchema} excludes {@code public}.
      */
-    static String timescaleExtensionPrefix(Connection connection) {
+    public static String timescaleExtensionPrefix(Connection connection) {
         if (connection == null) {
             return "";
         }
