@@ -1,9 +1,9 @@
 package net.coreprotect.spigot.listener;
 
-import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.bukkit.GameEvent;
 import org.bukkit.Location;
@@ -27,7 +27,7 @@ import net.coreprotect.utility.EntitySpawnTracking;
 
 public final class CushionPlaceListener implements Listener {
 
-    private final Map<Location, List<EntitySpawnEvent>> pendingSpawns = new HashMap<>();
+    private final Map<Location, CopyOnWriteArrayList<EntitySpawnEvent>> pendingSpawns = new ConcurrentHashMap<>();
 
     @EventHandler(priority = EventPriority.HIGHEST)
     public void onPlayerInteract(PlayerInteractEvent event) {
@@ -47,9 +47,12 @@ public final class CushionPlaceListener implements Listener {
         }
 
         Location location = blockLocation(entity.getLocation());
-        List<EntitySpawnEvent> spawns = pendingSpawns.computeIfAbsent(location, key -> new ArrayList<>());
-        spawns.add(event);
-        Scheduler.runTask(CoreProtect.getInstance(), () -> removePendingSpawn(location, event));
+        pendingSpawns.compute(location, (key, existing) -> {
+            CopyOnWriteArrayList<EntitySpawnEvent> list = existing != null ? existing : new CopyOnWriteArrayList<>();
+            list.add(event);
+            return list;
+        });
+        Scheduler.runTask(CoreProtect.getInstance(), () -> removePendingSpawn(location, event), location);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -90,9 +93,9 @@ public final class CushionPlaceListener implements Listener {
     }
 
     private void removePendingSpawn(Location location, EntitySpawnEvent spawn) {
-        List<EntitySpawnEvent> spawns = pendingSpawns.get(location);
-        if (spawns != null && spawns.remove(spawn) && spawns.isEmpty()) {
-            pendingSpawns.remove(location);
-        }
+        pendingSpawns.computeIfPresent(location, (key, spawns) -> {
+            spawns.remove(spawn);
+            return spawns.isEmpty() ? null : spawns;
+        });
     }
 }

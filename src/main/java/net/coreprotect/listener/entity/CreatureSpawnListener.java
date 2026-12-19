@@ -72,15 +72,28 @@ public final class CreatureSpawnListener implements Listener {
 
         Location location = event.getEntity().getLocation();
         String key = world.getName() + "-" + location.getBlockX() + "-" + location.getBlockY() + "-" + location.getBlockZ();
-        Iterator<Entry<String, Object[]>> it = ConfigHandler.entityBlockMapper.entrySet().iterator();
-        while (it.hasNext()) {
-            Map.Entry<String, Object[]> pair = it.next();
+        long nowMillis = System.currentTimeMillis();
+        for (Map.Entry<String, Object[]> pair : ConfigHandler.entityBlockMapper.entrySet()) {
             String name = pair.getKey();
             Object[] data = pair.getValue();
-            if ((data[1].equals(key) || data[2].equals(key)) && EntityUtils.getEntityMaterial(event.getEntityType()) == ((ItemStack) data[3]).getType()) {
-                Block gravityLocation = BlockUtil.gravityScan(location, Material.ARMOR_STAND, name);
-                Queue.queueBlockPlace(name, gravityLocation.getState(), location.getBlock().getType(), location.getBlock().getState(), ((ItemStack) data[3]).getType(), (int) event.getEntity().getLocation().getYaw(), 1, null);
-                it.remove();
+            if (data == null || data.length < 4 || !(data[0] instanceof Number) || !(data[3] instanceof ItemStack)) {
+                continue;
+            }
+            long recordedAt = ((Number) data[0]).longValue();
+            long ageMillis = recordedAt > 100_000_000_000L
+                    ? (nowMillis - recordedAt)
+                    : ((nowMillis / 1000L - recordedAt) * 1000L);
+            if (ageMillis > 5_000L) {
+                ConfigHandler.entityBlockMapper.remove(name, data);
+                continue;
+            }
+            if ((key.equals(data[1]) || key.equals(data[2]))
+                    && EntityUtils.getEntityMaterial(event.getEntityType()) == ((ItemStack) data[3]).getType()) {
+                if (ConfigHandler.entityBlockMapper.remove(name, data)) {
+                    Block gravityLocation = BlockUtil.gravityScan(location, Material.ARMOR_STAND, name);
+                    Queue.queueBlockPlace(name, gravityLocation.getState(), location.getBlock().getType(), location.getBlock().getState(), ((ItemStack) data[3]).getType(), (int) event.getEntity().getLocation().getYaw(), 1, null);
+                }
+                break;
             }
         }
     }

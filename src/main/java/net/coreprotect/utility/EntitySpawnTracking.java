@@ -521,13 +521,32 @@ public final class EntitySpawnTracking {
             return new long[0];
         }
         long count = ((long) maxChunkX - minChunkX + 1) * ((long) maxChunkZ - minChunkZ + 1);
-        if (count <= CHUNK_SCAN_BATCH_SIZE) {
+        long directGridCap = ConfigHandler.isFolia ? 4096L : CHUNK_SCAN_BATCH_SIZE;
+        if (count <= directGridCap) {
             long[] chunks = new long[(int) count];
             int index = 0;
             for (int x = minChunkX; x <= maxChunkX; x++) {
                 for (int z = minChunkZ; z <= maxChunkZ; z++) {
                     chunks[index++] = ((long) x << 32) | (z & 0xffffffffL);
                 }
+            }
+            return chunks;
+        }
+        if (ConfigHandler.isFolia) {
+            // Never call world.getLoadedChunks() on GlobalRegionScheduler under Folia.
+            UUID targetWorldId = world.getUID();
+            Set<Long> trackedChunks = new HashSet<>();
+            for (TrackedLocation tl : trackedLocations.values()) {
+                if (targetWorldId.equals(tl.worldId)
+                        && tl.chunkX >= minChunkX && tl.chunkX <= maxChunkX
+                        && tl.chunkZ >= minChunkZ && tl.chunkZ <= maxChunkZ) {
+                    trackedChunks.add(((long) tl.chunkX << 32) | (tl.chunkZ & 0xffffffffL));
+                }
+            }
+            long[] chunks = new long[trackedChunks.size()];
+            int idx = 0;
+            for (Long packed : trackedChunks) {
+                chunks[idx++] = packed.longValue();
             }
             return chunks;
         }
@@ -1684,6 +1703,28 @@ public final class EntitySpawnTracking {
         }
     }
 
+    public static void clearWorld(UUID worldId) {
+        if (worldId == null) {
+            return;
+        }
+        trackedLocations.entrySet().removeIf(entry -> worldId.equals(entry.getValue().worldId));
+        pendingIdentityConfirmations.entrySet().removeIf(entry -> matchesWorldSafe(entry.getValue().location, worldId));
+        pendingIdentityVerifications.entrySet().removeIf(entry -> matchesWorldSafe(entry.getValue().location, worldId));
+    }
+
+    private static boolean matchesWorldSafe(Location location, UUID worldId) {
+        if (location == null) {
+            return true;
+        }
+        try {
+            World w = location.getWorld();
+            return w == null || worldId.equals(w.getUID());
+        }
+        catch (IllegalArgumentException ignored) {
+            return true;
+        }
+    }
+
     static void cleanupExpiredEntries(long now) {
         for (Map.Entry<UUID, PendingClear> entry : pendingClear.entrySet()) {
             expirePendingClear(entry.getKey(), entry.getValue(), now);
@@ -1796,8 +1837,18 @@ public final class EntitySpawnTracking {
             this.retainedUntil = retainedUntil;
         }
 
+        private static long computeRetentionMillis(boolean loaded, long verifiedEpoch, long pendingVerificationEpoch) {
+            if (loaded) {
+                return 0L;
+            }
+            long ttl = (pendingVerificationEpoch < 0L && verifiedEpoch >= 0L)
+                    ? UNLOADED_CACHE_RETENTION_MILLIS
+                    : (UNLOADED_CACHE_RETENTION_MILLIS * 2L);
+            return System.currentTimeMillis() + ttl;
+        }
+
         private static TrackedLocation from(Location location, boolean loaded, long verifiedEpoch) {
-            long retention = !loaded && verifiedEpoch >= 0L ? System.currentTimeMillis() + UNLOADED_CACHE_RETENTION_MILLIS : 0L;
+            long retention = computeRetentionMillis(loaded, verifiedEpoch, -1L);
             return new TrackedLocation(location.getWorld().getUID(), location.getBlockX() >> 4, location.getBlockZ() >> 4, location.getX(), location.getY(), location.getZ(), location.getYaw(), location.getPitch(), loaded, verifiedEpoch, -1L, retention);
         }
 
@@ -1814,7 +1865,7 @@ public final class EntitySpawnTracking {
         }
 
         private TrackedLocation withVerifiedEpoch(long epoch) {
-            long retention = !loaded && epoch >= 0L ? System.currentTimeMillis() + UNLOADED_CACHE_RETENTION_MILLIS : 0L;
+            long retention = computeRetentionMillis(loaded, epoch, -1L);
             return new TrackedLocation(worldId, chunkX, chunkZ, x, y, z, yaw, pitch, loaded, epoch, -1L, retention);
         }
 
@@ -1822,12 +1873,13 @@ public final class EntitySpawnTracking {
             if (loaded == value) {
                 return this;
             }
-            long retention = !value && pendingVerificationEpoch < 0L && verifiedEpoch >= 0L ? System.currentTimeMillis() + UNLOADED_CACHE_RETENTION_MILLIS : 0L;
+            long retention = computeRetentionMillis(value, verifiedEpoch, pendingVerificationEpoch);
             return new TrackedLocation(worldId, chunkX, chunkZ, x, y, z, yaw, pitch, value, verifiedEpoch, pendingVerificationEpoch, retention);
         }
 
         private TrackedLocation withPendingVerification(long epoch) {
-            return new TrackedLocation(worldId, chunkX, chunkZ, x, y, z, yaw, pitch, loaded, verifiedEpoch, epoch, 0L);
+            long retention = computeRetentionMillis(loaded, verifiedEpoch, epoch);
+            return new TrackedLocation(worldId, chunkX, chunkZ, x, y, z, yaw, pitch, loaded, verifiedEpoch, epoch, retention);
         }
 
         private boolean isExpired(long now) {
