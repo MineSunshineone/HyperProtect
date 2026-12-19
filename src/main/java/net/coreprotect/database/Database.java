@@ -41,6 +41,7 @@ import net.coreprotect.language.Phrase;
 import net.coreprotect.listener.player.InventoryChangeListener;
 import net.coreprotect.model.BlockGroup;
 import net.coreprotect.model.rollback.RollbackUpdateTargets;
+import net.coreprotect.services.CoreProtectRuntime;
 import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.Color;
 import net.coreprotect.utility.ErrorReporter;
@@ -489,6 +490,14 @@ public class Database extends Queue {
         if (!databaseAccessAllowed(force)) {
             return null;
         }
+        CoreProtectRuntime.DatabaseReadLease preLease = null;
+        if (!force && CoreProtectRuntime.isReadGated()) {
+            preLease = CoreProtectRuntime.tryAcquireActiveReadLease();
+            if (preLease == null) {
+                return null;
+            }
+        }
+        boolean wrapped = false;
         try {
             Consumer.lockDatabaseAccess();
             try {
@@ -506,6 +515,10 @@ public class Database extends Queue {
                 if (connection != null) {
                     registerConnection(connection);
                     ConfigHandler.databaseReachable = true;
+                    if (preLease != null) {
+                        wrapped = true;
+                        return CoreProtectRuntime.wrapReadConnection(connection, preLease);
+                    }
                 }
                 return connection;
             }
@@ -517,6 +530,11 @@ public class Database extends Queue {
             ConfigHandler.databaseReachable = false;
             ErrorReporter.report(exception);
             return null;
+        }
+        finally {
+            if (preLease != null && !wrapped) {
+                preLease.close();
+            }
         }
     }
 

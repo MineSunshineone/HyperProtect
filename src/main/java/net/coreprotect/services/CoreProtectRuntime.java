@@ -228,8 +228,8 @@ public final class CoreProtectRuntime {
     }
 
     public static Connection acquirePostOpenReadConnection(Connection connection) throws SQLException {
-        if (connection == null) {
-            return null;
+        if (connection == null || connection instanceof LeasedConnection) {
+            return connection;
         }
         if (!isReadGated()) {
             return connection;
@@ -1500,6 +1500,7 @@ public final class CoreProtectRuntime {
             return false;
         }
         long deadline = System.nanoTime() + DEFAULT_CONNECTION_DRAIN_TIMEOUT_MILLIS * 1_000_000L;
+        reloadExecutionLock.lock();
         try {
             sendConnectedMessage(connection, sender, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.RELOAD_STARTED));
             if (!awaitDatabaseReadDrain(remainingMillis(deadline))) {
@@ -1619,13 +1620,32 @@ public final class CoreProtectRuntime {
             for (String note : notes) {
                 sendConnectedMessage(connection, sender, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + note);
             }
-            UpdateCheckService.configure(Config.getGlobal().CHECK_UPDATES, VersionUtils.getPluginVersion());
-            NetworkHandler.startThread(new NetworkHandler(false, Config.getGlobal().CHECK_UPDATES));
+            boolean canStartBackgroundNetwork;
+            synchronized (operationMonitor) {
+                canStartBackgroundNetwork = !shuttingDown && !operationGate.isAdmissionClosed() && !databaseReloadBlockedForShutdown;
+            }
+            if (canStartBackgroundNetwork) {
+                UpdateCheckService.configure(Config.getGlobal().CHECK_UPDATES, VersionUtils.getPluginVersion());
+                NetworkHandler.startThread(new NetworkHandler(false, Config.getGlobal().CHECK_UPDATES));
+            }
             return true;
         }
         finally {
-            if (!endedReload) {
-                Consumer.endDatabaseReload(resumePersistence);
+            try {
+                if (!endedReload) {
+                    Consumer.endDatabaseReload(resumePersistence);
+                }
+            }
+            finally {
+                reloadExecutionLock.unlock();
+                boolean scheduleDeferred;
+                synchronized (operationMonitor) {
+                    scheduleDeferred = shouldFinishDeferredShutdownLocked();
+                    operationMonitor.notifyAll();
+                }
+                if (scheduleDeferred) {
+                    scheduleDeferredShutdownCleanup();
+                }
             }
         }
     }

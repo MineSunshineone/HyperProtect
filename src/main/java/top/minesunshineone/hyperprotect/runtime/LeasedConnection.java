@@ -1,5 +1,8 @@
 package top.minesunshineone.hyperprotect.runtime;
 
+import java.lang.ref.Cleaner;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.sql.Array;
 import java.sql.Blob;
 import java.sql.CallableStatement;
@@ -17,34 +20,89 @@ import java.sql.ShardingKey;
 import java.sql.Statement;
 import java.sql.Struct;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Properties;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import net.coreprotect.services.CoreProtectRuntime.DatabaseReadLease;
 
 public final class LeasedConnection implements Connection {
 
+    private static final Cleaner CLEANER = Cleaner.create();
+
+    private static final class LeaseState implements Runnable {
+        private final DatabaseReadLease lease;
+        private final AtomicBoolean released = new AtomicBoolean(false);
+
+        private LeaseState(DatabaseReadLease lease) {
+            this.lease = lease;
+        }
+
+        void releaseOnce() {
+            if (lease != null && released.compareAndSet(false, true)) {
+                lease.close();
+            }
+        }
+
+        @Override
+        public void run() {
+            releaseOnce();
+        }
+    }
+
     private final Connection delegate;
-    private final DatabaseReadLease lease;
+    private final LeaseState leaseState;
+    private final Cleaner.Cleanable cleanable;
 
     public LeasedConnection(Connection delegate, DatabaseReadLease lease) {
-        this.delegate = delegate;
-        this.lease = lease;
+        this.delegate = Objects.requireNonNull(delegate, "delegate");
+        this.leaseState = new LeaseState(lease);
+        this.cleanable = lease != null ? CLEANER.register(this, this.leaseState) : null;
+    }
+
+    private void releaseLease() {
+        if (cleanable != null) {
+            cleanable.clean();
+        }
+        else {
+            leaseState.releaseOnce();
+        }
+    }
+
+    private <S extends Statement> S wrapStatement(S raw, Class<S> iface) {
+        if (raw == null) {
+            return null;
+        }
+        return iface.cast(Proxy.newProxyInstance(
+                iface.getClassLoader(),
+                new Class<?>[] { iface },
+                (proxy, method, args) -> {
+                    if ("getConnection".equals(method.getName()) && method.getParameterCount() == 0) {
+                        return LeasedConnection.this;
+                    }
+                    try {
+                        return method.invoke(raw, args);
+                    }
+                    catch (InvocationTargetException e) {
+                        throw e.getTargetException();
+                    }
+                }));
     }
 
     @Override
     public Statement createStatement() throws SQLException {
-        return delegate.createStatement();
+        return wrapStatement(delegate.createStatement(), Statement.class);
     }
 
     @Override
     public PreparedStatement prepareStatement(String sql) throws SQLException {
-        return delegate.prepareStatement(sql);
+        return wrapStatement(delegate.prepareStatement(sql), PreparedStatement.class);
     }
 
     @Override
     public CallableStatement prepareCall(String sql) throws SQLException {
-        return delegate.prepareCall(sql);
+        return wrapStatement(delegate.prepareCall(sql), CallableStatement.class);
     }
 
     @Override
@@ -78,7 +136,7 @@ public final class LeasedConnection implements Connection {
             delegate.close();
         }
         finally {
-            lease.close();
+            releaseLease();
         }
     }
 
@@ -89,7 +147,24 @@ public final class LeasedConnection implements Connection {
 
     @Override
     public DatabaseMetaData getMetaData() throws SQLException {
-        return delegate.getMetaData();
+        DatabaseMetaData raw = delegate.getMetaData();
+        if (raw == null) {
+            return null;
+        }
+        return (DatabaseMetaData) Proxy.newProxyInstance(
+                DatabaseMetaData.class.getClassLoader(),
+                new Class<?>[] { DatabaseMetaData.class },
+                (proxy, method, args) -> {
+                    if ("getConnection".equals(method.getName()) && method.getParameterCount() == 0) {
+                        return LeasedConnection.this;
+                    }
+                    try {
+                        return method.invoke(raw, args);
+                    }
+                    catch (InvocationTargetException e) {
+                        throw e.getTargetException();
+                    }
+                });
     }
 
     @Override
@@ -134,17 +209,17 @@ public final class LeasedConnection implements Connection {
 
     @Override
     public Statement createStatement(int resultSetType, int resultSetConcurrency) throws SQLException {
-        return delegate.createStatement(resultSetType, resultSetConcurrency);
+        return wrapStatement(delegate.createStatement(resultSetType, resultSetConcurrency), Statement.class);
     }
 
     @Override
     public PreparedStatement prepareStatement(String sql, int resultSetType, int resultSetConcurrency) throws SQLException {
-        return delegate.prepareStatement(sql, resultSetType, resultSetConcurrency);
+        return wrapStatement(delegate.prepareStatement(sql, resultSetType, resultSetConcurrency), PreparedStatement.class);
     }
 
     @Override
     public CallableStatement prepareCall(String sql, int resultSetType, int resultSetConcurrency) throws SQLException {
-        return delegate.prepareCall(sql, resultSetType, resultSetConcurrency);
+        return wrapStatement(delegate.prepareCall(sql, resultSetType, resultSetConcurrency), CallableStatement.class);
     }
 
     @Override
@@ -189,32 +264,32 @@ public final class LeasedConnection implements Connection {
 
     @Override
     public Statement createStatement(int resultSetType, int resultSetConcurrency, int resultSetHoldability) throws SQLException {
-        return delegate.createStatement(resultSetType, resultSetConcurrency, resultSetHoldability);
+        return wrapStatement(delegate.createStatement(resultSetType, resultSetConcurrency, resultSetHoldability), Statement.class);
     }
 
     @Override
     public PreparedStatement prepareStatement(String sql, int resultSetType, int resultSetConcurrency, int resultSetHoldability) throws SQLException {
-        return delegate.prepareStatement(sql, resultSetType, resultSetConcurrency, resultSetHoldability);
+        return wrapStatement(delegate.prepareStatement(sql, resultSetType, resultSetConcurrency, resultSetHoldability), PreparedStatement.class);
     }
 
     @Override
     public CallableStatement prepareCall(String sql, int resultSetType, int resultSetConcurrency, int resultSetHoldability) throws SQLException {
-        return delegate.prepareCall(sql, resultSetType, resultSetConcurrency, resultSetHoldability);
+        return wrapStatement(delegate.prepareCall(sql, resultSetType, resultSetConcurrency, resultSetHoldability), CallableStatement.class);
     }
 
     @Override
     public PreparedStatement prepareStatement(String sql, int autoGeneratedKeys) throws SQLException {
-        return delegate.prepareStatement(sql, autoGeneratedKeys);
+        return wrapStatement(delegate.prepareStatement(sql, autoGeneratedKeys), PreparedStatement.class);
     }
 
     @Override
     public PreparedStatement prepareStatement(String sql, int[] columnIndexes) throws SQLException {
-        return delegate.prepareStatement(sql, columnIndexes);
+        return wrapStatement(delegate.prepareStatement(sql, columnIndexes), PreparedStatement.class);
     }
 
     @Override
     public PreparedStatement prepareStatement(String sql, String[] columnNames) throws SQLException {
-        return delegate.prepareStatement(sql, columnNames);
+        return wrapStatement(delegate.prepareStatement(sql, columnNames), PreparedStatement.class);
     }
 
     @Override
@@ -288,7 +363,7 @@ public final class LeasedConnection implements Connection {
             delegate.abort(executor);
         }
         finally {
-            lease.close();
+            releaseLease();
         }
     }
 
@@ -337,11 +412,20 @@ public final class LeasedConnection implements Connection {
         if (iface.isInstance(this)) {
             return iface.cast(this);
         }
+        if (Connection.class.isAssignableFrom(iface)) {
+            throw new SQLException("Unwrapping raw JDBC Connection from LeasedConnection is disallowed to protect read leases");
+        }
         return delegate.unwrap(iface);
     }
 
     @Override
     public boolean isWrapperFor(Class<?> iface) throws SQLException {
-        return iface.isInstance(this) || delegate.isWrapperFor(iface);
+        if (iface.isInstance(this)) {
+            return true;
+        }
+        if (Connection.class.isAssignableFrom(iface)) {
+            return false;
+        }
+        return delegate.isWrapperFor(iface);
     }
 }

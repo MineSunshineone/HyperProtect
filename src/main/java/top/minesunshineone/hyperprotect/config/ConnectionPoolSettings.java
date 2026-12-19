@@ -117,16 +117,19 @@ public final class ConnectionPoolSettings {
 
     public static int writePoolMaximumSize() {
         int configured = Math.max(1, ConfigHandler.maximumPoolSize);
-        if (configured <= 2) {
-            return configured;
+        if (configured <= 3) {
+            return 1;
         }
         return Math.max(2, Math.min(4, configured / 2));
     }
 
     public static int readPoolMaximumSize() {
         int configured = Math.max(1, ConfigHandler.maximumPoolSize);
+        if (configured == 1) {
+            return 1;
+        }
         int writeSize = writePoolMaximumSize();
-        return Math.max(2, configured - writeSize);
+        return Math.max(1, configured - writeSize);
     }
 
     public static HikariConfig createMysqlHikariConfig() {
