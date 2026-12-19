@@ -117,6 +117,9 @@ public final class HttpRequestClient {
                         requestBody = null;
                     }
                     URL target = nextUri.toURL();
+                    if (!isLocalOrPrivateHost(url.getHost()) && isLocalOrPrivateHost(target.getHost())) {
+                        throw new IOException("Refusing external redirect to private or loopback address");
+                    }
                     if (requestBody != null && (!currentScheme.equals(nextScheme) || !url.getHost().equalsIgnoreCase(target.getHost())
                             || effectivePort(url) != effectivePort(target))) {
                         throw new IOException("Refusing cross-origin request body redirect");
@@ -137,7 +140,13 @@ public final class HttpRequestClient {
                                 if (isAborted(abortCheck)) {
                                     throw new ClosedByInterruptException();
                                 }
-                                responseBuilder.append(line.trim());
+                                String trimmedLine = line.trim();
+                                if (!trimmedLine.isEmpty()) {
+                                    if (responseBuilder.length() > 0) {
+                                        responseBuilder.append('\n');
+                                    }
+                                    responseBuilder.append(trimmedLine);
+                                }
                             }
                             body = responseBuilder.toString();
                         }
@@ -182,6 +191,27 @@ public final class HttpRequestClient {
                 return b;
             }
         };
+    }
+
+    private static boolean isLocalOrPrivateHost(String host) {
+        if (host == null || host.isBlank()) {
+            return true;
+        }
+        String normalized = host.trim().toLowerCase(Locale.ROOT);
+        if ("localhost".equals(normalized) || normalized.endsWith(".localhost") || normalized.endsWith(".local")) {
+            return true;
+        }
+        try {
+            java.net.InetAddress addr = java.net.InetAddress.getByName(normalized);
+            return addr.isLoopbackAddress()
+                    || addr.isLinkLocalAddress()
+                    || addr.isSiteLocalAddress()
+                    || addr.isAnyLocalAddress()
+                    || addr.isMulticastAddress();
+        }
+        catch (Exception ignored) {
+            return false;
+        }
     }
 
     private static boolean isAborted(BooleanSupplier abortCheck) {
