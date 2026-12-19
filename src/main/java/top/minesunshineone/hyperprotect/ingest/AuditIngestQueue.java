@@ -5,6 +5,7 @@ import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
@@ -59,6 +60,8 @@ public final class AuditIngestQueue {
     private final AtomicLong recoveredCount = new AtomicLong();
     private final AtomicLong droppedMachineCount = new AtomicLong();
     private final AtomicLong priorityCount = new AtomicLong();
+    private final AtomicInteger inFlightOffers = new AtomicInteger();
+    private final AtomicLong corruptRecordCount = new AtomicLong();
 
     public AuditIngestQueue(int maxInMemoryCapacity, Path spillDirectory, long maxSpillBytes) {
         int clampedMax = maxInMemoryCapacity;
@@ -97,25 +100,31 @@ public final class AuditIngestQueue {
                 return OfferOutcome.ENQUEUED_PRIORITY;
             }
             if (offerMemory(record)) return OfferOutcome.ENQUEUED_MEMORY;
+            inFlightOffers.incrementAndGet();
         }
-        // The linearization point for a slow offer is admission below, not the first failed offer.
-        // No Bukkit callback, serialization or filesystem work under the admission monitor.
-        byte[] frame = spillDirectory != null && maxSpillBytes > 0 ? SpillCodec.encodeRecord(record) : null;
-        synchronized (this) {
-            if (offerMemory(record)) return OfferOutcome.ENQUEUED_MEMORY;
-            if (frame != null && store.append(frame, maxSpillBytes)) {
-                diskOffers++;
-                spilledCount.incrementAndGet();
-                return OfferOutcome.SPILLED_DISK;
+        try {
+            // The linearization point for a slow offer is admission below, not the first failed offer.
+            // No Bukkit callback, serialization or filesystem work under the admission monitor.
+            byte[] frame = spillDirectory != null && maxSpillBytes > 0 ? SpillCodec.encodeRecord(record) : null;
+            synchronized (this) {
+                if (offerMemory(record)) return OfferOutcome.ENQUEUED_MEMORY;
+                if (frame != null && store.append(frame, maxSpillBytes, critical)) {
+                    diskOffers++;
+                    spilledCount.incrementAndGet();
+                    return OfferOutcome.SPILLED_DISK;
+                }
+                if (!critical && record.isMachineEvent()) {
+                    droppedMachineCount.incrementAndGet();
+                    return OfferOutcome.DROPPED_MACHINE_OVERLOAD;
+                }
+                checkOverflowBudget();
+                overflow.addLast(new LiveEntry(diskOffers, record));
+                priorityCount.incrementAndGet();
+                return OfferOutcome.ENQUEUED_PRIORITY;
             }
-            if (!critical && record.isMachineEvent()) {
-                droppedMachineCount.incrementAndGet();
-                return OfferOutcome.DROPPED_MACHINE_OVERLOAD;
-            }
-            checkOverflowBudget();
-            overflow.addLast(new LiveEntry(diskOffers, record));
-            priorityCount.incrementAndGet();
-            return OfferOutcome.ENQUEUED_PRIORITY;
+        }
+        finally {
+            inFlightOffers.decrementAndGet();
         }
     }
 
@@ -145,7 +154,9 @@ public final class AuditIngestQueue {
                         priorityCount.decrementAndGet();
                     }
                     if (chunk.size() < limit) mpscQueue.drain(chunk::add, limit - chunk.size());
-                    while (chunk.size() < limit && !overflow.isEmpty() && overflow.peekFirst().diskFence == diskReads) {
+                    // Quarantine may pass several fences in one step. Drain every now-eligible live
+                    // entry in FIFO order before moving on to the next good segment.
+                    while (chunk.size() < limit && !overflow.isEmpty() && overflow.peekFirst().diskFence <= diskReads) {
                         chunk.add(overflow.removeFirst().record());
                         priorityCount.decrementAndGet();
                     }
@@ -153,8 +164,18 @@ public final class AuditIngestQueue {
                     if (transfer) retained += chunk.size();
                 }
                 if (chunk.isEmpty()) {
-                    // Keep the disk fence in place until the frame is successfully decoded.
-                    ConsumerRecord recovered = store.read();
+                    // Keep the disk fence in place until the frame is decoded or quarantined.
+                    SpillStore.ReadOutcome outcome = store.readOutcome();
+                    if (outcome.record() == null) {
+                        int skipped = outcome.skippedCorruptFrames();
+                        synchronized (this) {
+                            diskReads += skipped;
+                            spilledCount.addAndGet(-skipped);
+                            corruptRecordCount.addAndGet(skipped);
+                        }
+                        continue;
+                    }
+                    ConsumerRecord recovered = outcome.record();
                     synchronized (this) {
                         if (transfer) retained++;
                         diskReads++;
@@ -186,12 +207,14 @@ public final class AuditIngestQueue {
     }
 
     public long totalPendingCount() {
-        return inMemorySize() + spilledSize();
+        return inFlightOffers.get() + (long) inMemorySize() + spilledSize();
     }
 
     public long droppedMachineCount() {
         return droppedMachineCount.get();
     }
+
+    public long corruptRecordCount() { return corruptRecordCount.get(); }
 
     public long recoveredCount() {
         return recoveredCount.get();
@@ -204,7 +227,7 @@ public final class AuditIngestQueue {
     public long currentSpillBytes() { return store.bytes(); }
 
     public boolean isEmpty() {
-        return priorityCount.get() == 0 && mpscQueue.isEmpty() && spilledCount.get() == 0;
+        return inFlightOffers.get() == 0 && priorityCount.get() == 0 && mpscQueue.isEmpty() && spilledCount.get() == 0;
     }
 
     public void clear() {

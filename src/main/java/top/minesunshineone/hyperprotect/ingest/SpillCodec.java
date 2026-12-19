@@ -289,8 +289,10 @@ public final class SpillCodec {
     }
 
     private static Location readLocation(DataInputStream in, int depth) throws IOException {
-        if (readValue(in, depth + 1) instanceof Location location) return location;
-        throw new IOException("Missing event location");
+        Object value = readValue(in, depth + 1);
+        if (value == null) return null;
+        if (value instanceof Location location) return location;
+        throw new IOException("Invalid event location");
     }
 
     private static int readArrayLength(DataInputStream in, boolean nullable) throws IOException {

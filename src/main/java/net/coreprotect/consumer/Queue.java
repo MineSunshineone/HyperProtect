@@ -718,61 +718,26 @@ public class Queue {
         }
         List<EntityContainerRollbackUpdate> containerRetries = new ArrayList<>(containerUpdates);
         List<EntitySpawnData> spawnRetries = new ArrayList<>(spawnUpdates);
-        int updateCount = containerRetries.size() + spawnRetries.size();
-        if (updateCount == 0) {
+        if (containerRetries.isEmpty() && spawnRetries.isEmpty()) {
             return;
         }
 
-        List<Object[]> records = new ArrayList<>(updateCount);
-        long reservation = Consumer.reserveConsumers(updateCount);
-        int rollbackPublicationCount = containerRetries.size();
-        for (EntitySpawnData update : spawnRetries) {
-            if (Process.isRollbackPublication(Process.ENTITY_SPAWN_UPDATE, update)) {
-                rollbackPublicationCount++;
-            }
+        // Enqueue in reverse order because priorityFirst inserts at the head of priorityQueue,
+        // preserving exact containerRetries -> spawnRetries ordering without mutating Consumer buffers directly.
+        for (int i = spawnRetries.size() - 1; i >= 0; i--) {
+            EntitySpawnData update = spawnRetries.get(i);
+            int consumerId = Consumer.nextRecordId();
+            Object[] row = AuditEvent.simple(Process.ENTITY_SPAWN_UPDATE, 0).row(consumerId);
+            String[] userRow = new String[] { null, null };
+            boolean rollbackPub = Process.isRollbackPublication(Process.ENTITY_SPAWN_UPDATE, update);
+            Consumer.enqueueRecord(new ConsumerRecord(consumerId, row, userRow, update), true, rollbackPub);
         }
-        Consumer.registerRollbackPublications(rollbackPublicationCount);
-        boolean published = false;
-        try {
-            int currentConsumer = (int) (reservation >>> 32);
-            int firstConsumerId = (int) reservation;
-            int updateIndex = 0;
-            for (EntityContainerRollbackUpdate update : containerRetries) {
-                int consumerId = firstConsumerId + updateIndex++;
-                Object[] row = AuditEvent.simple(Process.ENTITY_CONTAINER_TRANSITION_UPDATE, 0).row(consumerId);
-                String[] userRow = new String[] { StringUtils.normalizeUsername(update.getUser()), null };
-                records.add(row);
-                Consumer.consumerUsers.get(currentConsumer).put(consumerId, userRow);
-                Consumer.consumerObjects.get(currentConsumer).put(consumerId, update);
-            }
-            for (EntitySpawnData update : spawnRetries) {
-                int consumerId = firstConsumerId + updateIndex++;
-                Object[] row = AuditEvent.simple(Process.ENTITY_SPAWN_UPDATE, 0).row(consumerId);
-                String[] userRow = new String[] { null, null };
-                records.add(row);
-                Consumer.consumerUsers.get(currentConsumer).put(consumerId, userRow);
-                Consumer.consumerObjects.get(currentConsumer).put(consumerId, update);
-            }
-            Consumer.consumer.get(currentConsumer).addAll(0, records);
-            published = true;
-        }
-        finally {
-            try {
-                if (!published) {
-                    int currentConsumer = (int) (reservation >>> 32);
-                    int firstConsumerId = (int) reservation;
-                    Consumer.consumer.get(currentConsumer).removeAll(records);
-                    for (int index = 0; index < updateCount; index++) {
-                        int consumerId = firstConsumerId + index;
-                        Consumer.consumerUsers.get(currentConsumer).remove(consumerId);
-                        Consumer.consumerObjects.get(currentConsumer).remove(consumerId);
-                    }
-                    Consumer.completeRollbackPublications(rollbackPublicationCount);
-                }
-            }
-            finally {
-                Consumer.completeReservation(reservation, updateCount);
-            }
+        for (int i = containerRetries.size() - 1; i >= 0; i--) {
+            EntityContainerRollbackUpdate update = containerRetries.get(i);
+            int consumerId = Consumer.nextRecordId();
+            Object[] row = AuditEvent.simple(Process.ENTITY_CONTAINER_TRANSITION_UPDATE, 0).row(consumerId);
+            String[] userRow = new String[] { StringUtils.normalizeUsername(update.getUser()), null };
+            Consumer.enqueueRecord(new ConsumerRecord(consumerId, row, userRow, update), true, true);
         }
     }
 
@@ -781,51 +746,19 @@ public class Queue {
         if (rows.isEmpty()) {
             return;
         }
-        int recordCount = ((rows.size() - 1) / MAX_ROLLBACK_ROWS_PER_RECORD) + 1;
-        long reservation = Consumer.reserveConsumers(recordCount);
-        int currentConsumer = (int) (reservation >>> 32);
-        int firstConsumerId = (int) reservation;
-        List<Object[]> records = new ArrayList<>(recordCount);
-        boolean registered = false;
-        boolean published = false;
-        try {
-            if (Consumer.isPersistenceHalted()) {
-                throw new IllegalStateException("Database persistence halted before rollback state could be queued");
-            }
-            Consumer.registerRollbackPublications(recordCount);
-            registered = true;
-            String normalizedUser = StringUtils.normalizeUsername(user);
-            for (int recordIndex = 0; recordIndex < recordCount; recordIndex++) {
-                int fromIndex = recordIndex * MAX_ROLLBACK_ROWS_PER_RECORD;
-                int toIndex = Math.min(fromIndex + MAX_ROLLBACK_ROWS_PER_RECORD, rows.size());
-                int consumerId = firstConsumerId + recordIndex;
-                Object[] record = new AuditEvent(table, null, inventoryRollback ? 1 : 0, null, 0, action, null).row(consumerId);
-                String[] userRow = new String[] { normalizedUser, null };
-                records.add(record);
-                Consumer.consumerUsers.get(currentConsumer).put(consumerId, userRow);
-                QueuePayload payload = new QueuePayload(location, new RollbackMarkers(rows, fromIndex, toIndex));
-                Consumer.consumerObjects.get(currentConsumer).put(consumerId, payload);
-            }
-            Consumer.consumer.get(currentConsumer).addAll(records);
-            published = true;
+        if (Consumer.isPersistenceHalted()) {
+            throw new IllegalStateException("Database persistence halted before rollback state could be queued");
         }
-        finally {
-            try {
-                if (!published) {
-                    Consumer.consumer.get(currentConsumer).removeAll(records);
-                    for (int recordIndex = 0; recordIndex < recordCount; recordIndex++) {
-                        int consumerId = firstConsumerId + recordIndex;
-                        Consumer.consumerUsers.get(currentConsumer).remove(consumerId);
-                        Consumer.consumerObjects.get(currentConsumer).remove(consumerId);
-                    }
-                    if (registered) {
-                        Consumer.completeRollbackPublications(recordCount);
-                    }
-                }
-            }
-            finally {
-                Consumer.completeReservation(reservation, recordCount);
-            }
+        int recordCount = ((rows.size() - 1) / MAX_ROLLBACK_ROWS_PER_RECORD) + 1;
+        String normalizedUser = StringUtils.normalizeUsername(user);
+        for (int recordIndex = 0; recordIndex < recordCount; recordIndex++) {
+            int fromIndex = recordIndex * MAX_ROLLBACK_ROWS_PER_RECORD;
+            int toIndex = Math.min(fromIndex + MAX_ROLLBACK_ROWS_PER_RECORD, rows.size());
+            int consumerId = Consumer.nextRecordId();
+            Object[] record = new AuditEvent(table, null, inventoryRollback ? 1 : 0, null, 0, action, null).row(consumerId);
+            String[] userRow = new String[] { normalizedUser, null };
+            QueuePayload payload = new QueuePayload(location, new RollbackMarkers(rows, fromIndex, toIndex));
+            Consumer.enqueueRecord(new ConsumerRecord(consumerId, record, userRow, payload), false, true);
         }
     }
 

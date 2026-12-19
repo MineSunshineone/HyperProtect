@@ -31,8 +31,9 @@ class ItemTransactionProcess {
                 }
                 int currentTime = (int) (System.currentTimeMillis() / 1000L);
                 if (!lastRun && currentTime <= time) {
-                    Queue.queueItemTransaction(user, location, time, offset, forceData);
-                    return (time + 1L) * 1000L;
+                    if (Queue.queueItemTransaction(user, location, time, offset, forceData)) {
+                        return (time + 1L) * 1000L;
+                    }
                 }
                 prepared = ItemLogger.prepare(location, offset, user);
                 Consumer.consumerObjects.get(processId).put(id, prepared);

@@ -49,7 +49,8 @@ public final class BoundedDiskSpillQueue {
     public static int computeCapacityFromBytes(long memBytes) {
         long safeBytes = Math.max(1L, memBytes);
         long records = safeBytes / ESTIMATED_BYTES_PER_RECORD;
-        return clampPow2((int) Math.min(MAX_CAPACITY, Math.max(MIN_CAPACITY, records)), MIN_CAPACITY, MAX_CAPACITY);
+        int bounded = (int) Math.min(MAX_CAPACITY, Math.max(MIN_CAPACITY, records));
+        return Math.max(MIN_CAPACITY, Integer.highestOneBit(bounded));
     }
 
     public static int computeHeapScaledCapacity(long maxHeapBytes, double percent, int minMb, int maxMb) {
@@ -72,6 +73,7 @@ public final class BoundedDiskSpillQueue {
     public long spilledSize() { return queue.spilledSize(); }
     public long totalPendingCount() { return queue.totalPendingCount(); }
     public long droppedMachineCount() { return queue.droppedMachineCount(); }
+    public long corruptRecordCount() { return queue.corruptRecordCount(); }
     public long recoveredCount() { return queue.recoveredCount(); }
     public int maxInMemoryCapacity() { return queue.maxInMemoryCapacity(); }
     public long currentSpillBytes() { return queue.currentSpillBytes(); }

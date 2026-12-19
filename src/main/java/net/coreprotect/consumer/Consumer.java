@@ -137,6 +137,7 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
             CoreProtect plugin = CoreProtect.getInstance();
             if (plugin != null && plugin.getDataFolder() != null) {
                 spillDir = plugin.getDataFolder().toPath().resolve("spill");
+                top.minesunshineone.hyperprotect.ingest.SpillStore.cleanOrphanedFiles(spillDir);
             }
             else {
                 spillDir = null;
@@ -1513,6 +1514,8 @@ public class Consumer extends Process implements Runnable, Thread.UncaughtExcept
                     break;
                 }
                 catch (Exception e) {
+                    stalled[0] = true;
+                    stalled[1] = true;
                     ErrorReporter.report(e);
                     if (ConfigHandler.serverRunning || ConfigHandler.converterRunning) {
                         errorDelay();
