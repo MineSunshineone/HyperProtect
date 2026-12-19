@@ -79,7 +79,9 @@ public final class RollbackSectionLoader implements AutoCloseable {
             return Pin.NOOP;
         }
         try {
-            if (!world.isChunkLoaded(chunkX, chunkZ) && PaperAdapter.ADAPTER != null) {
+            boolean ownsChunk = !folia || PaperAdapter.ADAPTER == null
+                    || PaperAdapter.ADAPTER.isOwnedByCurrentRegion(world, chunkX, chunkZ);
+            if ((!ownsChunk || !world.isChunkLoaded(chunkX, chunkZ)) && PaperAdapter.ADAPTER != null) {
                 CompletableFuture<Chunk> load = null;
                 try {
                     load = PaperAdapter.ADAPTER.prefetchChunkAsync(world, chunkX, chunkZ);
@@ -137,7 +139,9 @@ public final class RollbackSectionLoader implements AutoCloseable {
     }
 
     public boolean isPrefetchInFlight(World world, int chunkX, int chunkZ) {
-        if (world == null || world.isChunkLoaded(chunkX, chunkZ)) {
+        boolean ownsChunk = !folia || PaperAdapter.ADAPTER == null
+                || (world != null && PaperAdapter.ADAPTER.isOwnedByCurrentRegion(world, chunkX, chunkZ));
+        if (world == null || (ownsChunk && world.isChunkLoaded(chunkX, chunkZ))) {
             return false;
         }
         CompletableFuture<Pin> reservation = prefetches.get(new ChunkPinKey(world, chunkX, chunkZ));

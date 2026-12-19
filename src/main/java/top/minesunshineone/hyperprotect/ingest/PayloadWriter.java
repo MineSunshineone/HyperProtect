@@ -39,9 +39,16 @@ public final class PayloadWriter {
     }
 
     public static void spawn(Statement statement, Object payload, int rowId) {
-        if (!(payload instanceof AuditPayload.Spawn event)) return;
-        String query = "SELECT data FROM " + ConfigHandler.prefix + "entity WHERE rowid=" + rowId + " LIMIT 1 OFFSET 0";
-        List<Object> data = EntityStatement.getData(statement, query);
+        if (!(payload instanceof AuditPayload.Spawn event) || statement == null) return;
+        List<Object> data;
+        try {
+            String table = net.coreprotect.database.TablePrefix.current().readTable("entity", ConfigHandler.databaseType);
+            data = EntityStatement.loadDataById(statement.getConnection(), table, rowId);
+        }
+        catch (Exception e) {
+            String query = "SELECT data FROM " + ConfigHandler.prefix + "entity WHERE rowid=" + rowId + " LIMIT 1 OFFSET 0";
+            data = EntityStatement.getData(statement, query);
+        }
         if (event.type() == null) {
             int typeId = event.storedType();
             EntityUtil.spawnEntity(event.block(), EntitySpawnTracking.resolveKillType(typeId, data), data, Integer.toString(typeId));

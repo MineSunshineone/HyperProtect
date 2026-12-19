@@ -20,8 +20,7 @@ class SignUpdateProcess {
         int worldId = WorldUtils.getWorldId(sign.getWorld().getName());
         SignState state = SignStatement.loadBlockState(connection, userId, worldId, sign.getX(), sign.getY(), sign.getZ(), time, action == 0);
         if (state != null) {
-            state.apply(sign);
-            BlockUtils.updateBlock(sign);
+            BlockUtils.updateBlock(sign, () -> state.apply(sign));
         }
     }
 }

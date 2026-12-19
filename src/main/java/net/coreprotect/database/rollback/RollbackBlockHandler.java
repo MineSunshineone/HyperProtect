@@ -715,7 +715,7 @@ public class RollbackBlockHandler extends Queue {
             }
             return;
         }
-        if (context == null || !world.isChunkLoaded(chunkX, chunkZ)) {
+        if (context == null) {
             return;
         }
 
@@ -732,16 +732,17 @@ public class RollbackBlockHandler extends Queue {
                         completion.complete(false);
                         return;
                     }
-                    if (world.isChunkLoaded(chunkX, chunkZ)) {
-                        Block partner = world.getBlockAt(location);
-                        BlockData updated = transition.apply(partner.getBlockData());
-                        if (updated != null) {
-                            BlockUtils.setTypeAndData(partner, null, updated, false);
-                            if (countBlock) {
-                                RollbackCounters completed = new RollbackCounters();
-                                completed.addBlocks(1);
-                                context.addChunkCounts(completed);
-                            }
+                    if (!world.isChunkLoaded(chunkX, chunkZ)) {
+                        world.getChunkAt(chunkX, chunkZ);
+                    }
+                    Block partner = world.getBlockAt(location);
+                    BlockData updated = transition.apply(partner.getBlockData());
+                    if (updated != null) {
+                        BlockUtils.setTypeAndData(partner, null, updated, false);
+                        if (countBlock) {
+                            RollbackCounters completed = new RollbackCounters();
+                            completed.addBlocks(1);
+                            context.addChunkCounts(completed);
                         }
                     }
                     completion.complete(true);

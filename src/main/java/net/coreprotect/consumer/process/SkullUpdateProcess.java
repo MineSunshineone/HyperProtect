@@ -16,11 +16,15 @@ class SkullUpdateProcess {
          * This block could already be removed again by the time the server tries to modify it.
          * Ignore any errors.
          */
-        if (object instanceof BlockState) {
+        if (object instanceof BlockState && statement != null) {
             BlockState block = (BlockState) object;
-            String query = "SELECT owner, skin FROM " + net.coreprotect.database.TablePrefix.current().readTable("skull", ConfigHandler.databaseType) + " WHERE rowid=" + rowId + " LIMIT 1 OFFSET 0";
-            SkullStatement.getData(statement, block, query);
-            BlockUtils.updateBlock(block);
+            try {
+                String table = net.coreprotect.database.TablePrefix.current().readTable("skull", ConfigHandler.databaseType);
+                SkullStatement.SkullData data = SkullStatement.loadSkullData(statement.getConnection(), table, rowId);
+                BlockUtils.updateBlock(block, () -> SkullStatement.applySkullData(block, data));
+            }
+            catch (Exception ignored) {
+            }
         }
     }
 }

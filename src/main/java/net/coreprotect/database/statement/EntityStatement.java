@@ -63,6 +63,26 @@ public class EntityStatement {
         }
     }
 
+    public static List<Object> loadDataById(Connection connection, String table, int rowId) {
+        List<Object> result = new ArrayList<>();
+        if (connection == null || table == null || table.isEmpty()) {
+            return result;
+        }
+        String sql = "SELECT data FROM " + table + " WHERE rowid = ? LIMIT 1";
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setInt(1, rowId);
+            try (ResultSet resultSet = ps.executeQuery()) {
+                if (resultSet.next()) {
+                    result = readData(resultSet, "data", Kind.ENTITY);
+                }
+            }
+        }
+        catch (Exception e) {
+            ErrorReporter.report(e);
+        }
+        return result;
+    }
+
     public static List<Object> getData(Statement statement, String query) {
         List<Object> result = new ArrayList<>();
 

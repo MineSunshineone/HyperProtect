@@ -465,8 +465,15 @@ public class BlockUtils {
     }
 
     public static void updateBlock(final BlockState block) {
+        updateBlock(block, null);
+    }
+
+    public static void updateBlock(final BlockState block, final Runnable beforeUpdate) {
         Scheduler.runTask(CoreProtect.getInstance(), () -> {
             try {
+                if (beforeUpdate != null) {
+                    beforeUpdate.run();
+                }
                 if (block.getBlockData() instanceof Waterlogged) {
                     Block currentBlock = block.getBlock();
                     if (currentBlock.getType().equals(block.getType())) {

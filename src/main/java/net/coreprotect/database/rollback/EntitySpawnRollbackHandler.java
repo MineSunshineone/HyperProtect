@@ -288,7 +288,8 @@ public final class EntitySpawnRollbackHandler {
 
     static boolean requiresChunk(Context context, List<Work> work) {
         for (Work current : work) {
-            if (!current.isComplete() && ((current.operation.createsEntity() && context.preview == 0) || (!current.operation.createsEntity() && Bukkit.getEntity(current.record.getUuid()) == null))) {
+            if (!current.isComplete() && ((current.operation.createsEntity() && context.preview == 0)
+                    || (!current.operation.createsEntity() && (ConfigHandler.isFolia || Bukkit.getEntity(current.record.getUuid()) == null)))) {
                 return true;
             }
         }
@@ -337,6 +338,11 @@ public final class EntitySpawnRollbackHandler {
                             if (addMutation(state, restoreEntity(state.context, current))) {
                                 return;
                             }
+                        }
+                        else if (ConfigHandler.isFolia) {
+                            // Avoid global CraftServer#getEntity(UUID) cross-region reads on Folia;
+                            // LOCALIZE -> LOAD -> SCAN -> APPLY inspects the owned chunk or dispatches to latest DB location.
+                            state.unresolved.add(current);
                         }
                         else {
                             Entity entity = Bukkit.getEntity(current.record.getUuid());
