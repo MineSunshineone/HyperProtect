@@ -224,19 +224,39 @@ public final class PostgresRollbackState {
                     + p + source + " WHERE "
                     + (hasTimeBounds ? "time BETWEEN ? AND ? AND " : "")
                     + "rowid=ANY(?::bigint[]) ON CONFLICT(table_id,event_rowid) DO UPDATE SET event_time=EXCLUDED.event_time,rolled_back=EXCLUDED.rolled_back";
-            try (PreparedStatement ps = connection.prepareStatement(sql)) {
-                ps.setShort(1, tableId);
-                ps.setShort(2, (short) rolledBack);
-                int idIndex = 3;
-                if (hasTimeBounds) {
-                    ps.setLong(3, minTime);
-                    ps.setLong(4, maxTime);
-                    idIndex = 5;
+            List<Long> nonNullIds = new ArrayList<>(rowIds.size());
+            for (Long id : rowIds) {
+                if (id != null) {
+                    nonNullIds.add(id);
                 }
-                var ids = connection.createArrayOf("bigint", rowIds.toArray(Long[]::new));
-                try { ps.setArray(idIndex, ids); return ps.executeUpdate(); }
-                finally { ids.free(); }
             }
+            if (nonNullIds.isEmpty()) {
+                return 0;
+            }
+            int updated = 0;
+            try (PreparedStatement ps = connection.prepareStatement(sql)) {
+                for (int offset = 0; offset < nonNullIds.size(); offset += DEFAULT_BATCH_SIZE) {
+                    int end = Math.min(offset + DEFAULT_BATCH_SIZE, nonNullIds.size());
+                    Long[] slice = nonNullIds.subList(offset, end).toArray(Long[]::new);
+                    ps.setShort(1, tableId);
+                    ps.setShort(2, (short) rolledBack);
+                    int idIndex = 3;
+                    if (hasTimeBounds) {
+                        ps.setLong(3, minTime);
+                        ps.setLong(4, maxTime);
+                        idIndex = 5;
+                    }
+                    var ids = connection.createArrayOf("bigint", slice);
+                    try {
+                        ps.setArray(idIndex, ids);
+                        updated += ps.executeUpdate();
+                    }
+                    finally {
+                        ids.free();
+                    }
+                }
+            }
+            return updated;
         }
         List<EventRef> refs = new ArrayList<>(rowIds.size());
         for (Long rowId : rowIds) {
@@ -256,17 +276,27 @@ public final class PostgresRollbackState {
             return 0;
         }
         List<EventRef> refs = new ArrayList<>(rows.size());
+        List<Long> missingTimeRowIds = new ArrayList<>();
         for (Object[] row : rows) {
             if (row == null || row.length == 0 || !(row[0] instanceof Number)) {
                 continue;
             }
             long rowId = ((Number) row[0]).longValue();
-            long eventTime = (row.length > 1 && row[1] instanceof Number)
-                    ? ((Number) row[1]).longValue()
-                    : fallbackEventTime;
-            refs.add(new EventRef(rowId, eventTime));
+            if (row.length > 1 && row[1] instanceof Number && ((Number) row[1]).longValue() > 0L) {
+                refs.add(new EventRef(rowId, ((Number) row[1]).longValue()));
+            }
+            else if (rolledBack != 0) {
+                missingTimeRowIds.add(rowId);
+            }
+            else {
+                refs.add(new EventRef(rowId, fallbackEventTime));
+            }
         }
-        return apply(connection, prefix, tableId, rolledBack, refs);
+        int updated = refs.isEmpty() ? 0 : apply(connection, prefix, tableId, rolledBack, refs);
+        if (!missingTimeRowIds.isEmpty()) {
+            updated += applyByRowIds(connection, prefix, tableId, rolledBack, missingTimeRowIds, 0L, -1L, fallbackEventTime);
+        }
+        return updated;
     }
 
     /**

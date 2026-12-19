@@ -944,7 +944,7 @@ public class LookupRaw extends Queue {
                         }
                     }
                 }
-                sortSnapshotRows(list, false);
+                sortSnapshotRows(list, false, type.isPostgreSQL());
                 if (!lookup && !list.isEmpty()) {
                     SignStatement.loadRollbackStates(statement, list);
                 }
@@ -961,7 +961,7 @@ public class LookupRaw extends Queue {
                 querySnapshotBatches(statement, "container", InventorySources.CONTAINER, containerCols, snapshot.containerRows(), hasTimeBounds, minTime, maxTime, true, lookup, invalidRollbackActions, prefix, type, list);
                 querySnapshotBatches(statement, "entity_container", InventorySources.ENTITY_CONTAINER, entityContainerCols, snapshot.entityContainerRows(), hasTimeBounds, minTime, maxTime, true, lookup, invalidRollbackActions, prefix, type, list);
                 querySnapshotBatches(statement, "item", InventorySources.ITEM, itemCols, snapshot.itemRows(), hasTimeBounds, minTime, maxTime, true, lookup, invalidRollbackActions, prefix, type, list);
-                sortSnapshotRows(list, true);
+                sortSnapshotRows(list, true, true);
                 return list;
             }
 
@@ -975,20 +975,20 @@ public class LookupRaw extends Queue {
                     String entityContainerCols = "rowid as id,time," + userColumn + ",wid,x,y,z,type," + (deferMeta ? "meta_id,metadata as raw_metadata" : "metadata") + ",data,amount,action," + rolledBackExpr + ",entity_spawn_rowid";
                     querySnapshotBatches(statement, "entity_container", InventorySources.ENTITY_CONTAINER, entityContainerCols, snapshot.entityContainerRows(), hasTimeBounds, minTime, maxTime, true, lookup, invalidRollbackActions, prefix, type, list);
                 }
-                sortSnapshotRows(list, true);
+                sortSnapshotRows(list, true, true);
                 return list;
             }
 
             if (itemOnlyQuery) {
                 String itemCols = "rowid as id,time," + userColumn + ",wid,x,y,z,type," + (deferMeta ? "meta_id,data as raw_metadata" : "data as metadata") + ",0 as data,amount,action," + rolledBackExpr + ",0 as entity_spawn_rowid";
                 querySnapshotBatches(statement, "item", 0, itemCols, snapshot.itemRows(), hasTimeBounds, minTime, maxTime, true, lookup, invalidRollbackActions, prefix, type, list);
-                sortSnapshotRows(list, false);
+                sortSnapshotRows(list, false, type.isPostgreSQL());
                 return list;
             }
 
             String blockCols = "rowid as id,time," + userColumn + ",wid,x,y,z,action,type,data," + (deferMeta ? "meta_id,meta as raw_metadata" : "meta") + ",blockdata," + rolledBackExpr;
             querySnapshotBatches(statement, "block", 0, blockCols, snapshot.blockRows(), hasTimeBounds, minTime, maxTime, false, lookup, invalidRollbackActions, prefix, type, list);
-            sortSnapshotRows(list, false);
+            sortSnapshotRows(list, false, type.isPostgreSQL());
             return list;
         }
         catch (RollbackReadBudget.Exceeded overBudget) {
@@ -1166,23 +1166,25 @@ public class LookupRaw extends Queue {
         return batches;
     }
 
-    private static void sortSnapshotRows(List<Object[]> rows, boolean multiTable) {
+    private static void sortSnapshotRows(List<Object[]> rows, boolean multiTable, boolean orderByTime) {
         if (rows.size() <= 1) {
             return;
         }
         if (rows instanceof RollbackRows paged) {
-            paged.sortSnapshot(multiTable);
+            paged.sortSnapshot(multiTable, orderByTime);
             return;
         }
         rows.sort((first, second) -> {
-            if (multiTable) {
+            if (multiTable || orderByTime) {
                 int timeCmp = Long.compare(((Number) second[1]).longValue(), ((Number) first[1]).longValue());
                 if (timeCmp != 0) {
                     return timeCmp;
                 }
-                int tblCmp = Integer.compare(((Number) second[14]).intValue(), ((Number) first[14]).intValue());
-                if (tblCmp != 0) {
-                    return tblCmp;
+                if (multiTable) {
+                    int tblCmp = Integer.compare(((Number) second[14]).intValue(), ((Number) first[14]).intValue());
+                    if (tblCmp != 0) {
+                        return tblCmp;
+                    }
                 }
             }
             return Long.compare(((Number) second[0]).longValue(), ((Number) first[0]).longValue());

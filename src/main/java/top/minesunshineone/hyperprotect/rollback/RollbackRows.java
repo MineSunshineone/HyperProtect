@@ -79,6 +79,10 @@ public final class RollbackRows extends AbstractList<Object[]> implements Random
 
     /** Stable sort of primitive offsets, preserving the legacy (time, table, id) or id-only order. */
     public void sortSnapshot(boolean multiTable) {
+        sortSnapshot(multiTable, multiTable);
+    }
+
+    public void sortSnapshot(boolean multiTable, boolean orderByTime) {
         if (size < 2) return;
         int[] sorted = new int[size];
         int[] scratch = new int[size];
@@ -88,7 +92,7 @@ public final class RollbackRows extends AbstractList<Object[]> implements Random
                 int mid = Math.min(size, start + width), end = Math.min(size, mid + width);
                 int left = start, right = mid;
                 for (int dest = start; dest < end; dest++) {
-                    boolean takeLeft = right == end || (left < mid && ahead(sorted[left], sorted[right], multiTable));
+                    boolean takeLeft = right == end || (left < mid && ahead(sorted[left], sorted[right], multiTable, orderByTime));
                     scratch[dest] = takeLeft ? sorted[left++] : sorted[right++];
                 }
             }
@@ -101,14 +105,16 @@ public final class RollbackRows extends AbstractList<Object[]> implements Random
         modCount++;
     }
 
-    private boolean ahead(int left, int right, boolean multiTable) {
+    private boolean ahead(int left, int right, boolean multiTable, boolean orderByTime) {
         Page a = pages.get(left >> SHIFT), b = pages.get(right >> SHIFT);
         int i = left & MASK, j = right & MASK;
-        if (multiTable) {
+        if (multiTable || orderByTime) {
             int timeA = a.fields[i * WIDTH], timeB = b.fields[j * WIDTH];
             if (timeA != timeB) return timeA > timeB;
-            int sourceA = (Integer) a.payload[i * 3 + 2], sourceB = (Integer) b.payload[j * 3 + 2];
-            if (sourceA != sourceB) return sourceA > sourceB;
+            if (multiTable) {
+                int sourceA = (Integer) a.payload[i * 3 + 2], sourceB = (Integer) b.payload[j * 3 + 2];
+                if (sourceA != sourceB) return sourceA > sourceB;
+            }
         }
         return a.ids[i] >= b.ids[j];
     }

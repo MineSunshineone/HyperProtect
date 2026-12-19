@@ -24,6 +24,7 @@ import net.coreprotect.database.rollback.RollbackSectionLoader;
 import net.coreprotect.database.rollback.WorldBatch;
 import net.coreprotect.model.action.EntityActionFilter;
 import net.coreprotect.model.lookup.EntityLookupContext;
+import net.coreprotect.model.lookup.LookupRollbackState;
 import net.coreprotect.model.rollback.RollbackRowSnapshot;
 import net.coreprotect.thread.Scheduler;
 
@@ -68,9 +69,13 @@ public class ContainerRollback extends Rollback {
                 return true;
             }
 
+            EntityLookupContext emptyEntityContext = EntityLookupContext.legacy(Collections.emptySet(), Collections.emptySet());
+            LookupRollbackState rollbackState = resolveRestoreLookupState(rollbackType, lookup, actionList, null, true);
             final List<Object[]> lookupList = replaySnapshot != null
-                    ? Lookup.performLookupRaw(statement, user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList, actionList, EntityActionFilter.DEFAULT, EntityLookupContext.legacy(Collections.emptySet(), Collections.emptySet()), location, radius, null, startTime, endTime, -1, -1, restrictWorld, lookup, null, replaySnapshot)
-                    : Lookup.performLookupRaw(statement, user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList, actionList, location, radius, null, startTime, endTime, -1, -1, restrictWorld, lookup);
+                    ? Lookup.performLookupRaw(statement, user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList, actionList, EntityActionFilter.DEFAULT, emptyEntityContext, location, radius, null, startTime, endTime, -1, -1, restrictWorld, lookup, null, replaySnapshot)
+                    : (rollbackState == LookupRollbackState.ANY
+                            ? Lookup.performLookupRaw(statement, user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList, actionList, location, radius, null, startTime, endTime, -1, -1, restrictWorld, lookup)
+                            : BlockLookup.performRollbackLookupRaw(statement, user, checkUuids, checkUsers, restrictList, excludeList, excludeUserList, actionList, EntityActionFilter.DEFAULT, emptyEntityContext, location, radius, null, startTime, endTime, -1, -1, restrictWorld, lookup, null, rollbackState));
             if (lookupList == null) {
                 sendAborted(user, "Unable to load container rollback records from the database.");
                 return false;
