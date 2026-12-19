@@ -230,19 +230,20 @@ public final class MysqlToPostgresMigrator {
         boolean prevAutoCommit = pg.getAutoCommit();
         pg.setAutoCommit(true);
         long lastReportAt = System.currentTimeMillis();
+        Set<String> ensuredPartitions = new HashSet<>();
 
         try {
             // Refresh live target y-column types (INTEGER vs legacy compressed SMALLINT) from pg_attribute
             PostgresSchema.refreshLegacySmallIntYTables(pg, dst);
 
             // 1. Dimension / small lookup tables
-            migrateSimpleIdTable(mysql, pg, src, dst, "world", "id", "world", checkpoint, options.checkpointFile());
-            migrateSimpleIdTable(mysql, pg, src, dst, "art_map", "id", "art", checkpoint, options.checkpointFile());
-            migrateSimpleIdTable(mysql, pg, src, dst, "entity_map", "id", "entity", checkpoint, options.checkpointFile());
-            migrateSimpleIdTable(mysql, pg, src, dst, "material_map", "id", "material", checkpoint, options.checkpointFile());
-            migrateBlockdataMap(mysql, pg, src, dst, checkpoint, options.checkpointFile());
-            Set<Integer> skipUserIds = migrateUsers(mysql, pg, src, dst, options.filterMode(), checkpoint, options.checkpointFile());
-            migrateUsernameLog(mysql, pg, src, dst, checkpoint, options.checkpointFile());
+            migrateSimpleIdTable(mysql, pg, src, dst, "world", "id", "world", options.batchSize(), checkpoint, options.checkpointFile());
+            migrateSimpleIdTable(mysql, pg, src, dst, "art_map", "id", "art", options.batchSize(), checkpoint, options.checkpointFile());
+            migrateSimpleIdTable(mysql, pg, src, dst, "entity_map", "id", "entity", options.batchSize(), checkpoint, options.checkpointFile());
+            migrateSimpleIdTable(mysql, pg, src, dst, "material_map", "id", "material", options.batchSize(), checkpoint, options.checkpointFile());
+            migrateBlockdataMap(mysql, pg, src, dst, options.batchSize(), checkpoint, options.checkpointFile());
+            Set<Integer> skipUserIds = migrateUsers(mysql, pg, src, dst, options.filterMode(), options.batchSize(), checkpoint, options.checkpointFile());
+            migrateUsernameLog(mysql, pg, src, dst, options.batchSize(), checkpoint, options.checkpointFile());
             migrateEntityBlobTable(mysql, pg, src, dst, options.batchSize(), checkpoint, options.checkpointFile());
             migrateEntitySpawnTable(mysql, pg, src, dst, options.batchSize(), checkpoint, options.checkpointFile());
             migrateSkullTable(mysql, pg, src, dst, dedup, options.batchSize(), checkpoint, options.checkpointFile());
@@ -252,17 +253,17 @@ public final class MysqlToPostgresMigrator {
             }
 
             // 2. High-volume append-only event tables
-            lastReportAt = migrateBlockTable(mysql, pg, src, dst, isTimescale, dedup, skipUserIds, options, checkpoint, logger, lastReportAt);
-            lastReportAt = migrateContainerTable(mysql, pg, src, dst, isTimescale, dedup, skipUserIds, options, checkpoint, logger, lastReportAt);
-            lastReportAt = migrateEntityContainerTable(mysql, pg, src, dst, isTimescale, dedup, skipUserIds, options, checkpoint, logger, lastReportAt);
-            lastReportAt = migrateItemTable(mysql, pg, src, dst, isTimescale, dedup, skipUserIds, options, checkpoint, logger, lastReportAt);
-            lastReportAt = migrateEntityInteractionTable(mysql, pg, src, dst, isTimescale, options, checkpoint, logger, lastReportAt);
-            lastReportAt = migrateSignTable(mysql, pg, src, dst, isTimescale, options, checkpoint, logger, lastReportAt);
+            lastReportAt = migrateBlockTable(mysql, pg, src, dst, isTimescale, ensuredPartitions, dedup, skipUserIds, options, checkpoint, logger, lastReportAt);
+            lastReportAt = migrateContainerTable(mysql, pg, src, dst, isTimescale, ensuredPartitions, dedup, skipUserIds, options, checkpoint, logger, lastReportAt);
+            lastReportAt = migrateEntityContainerTable(mysql, pg, src, dst, isTimescale, ensuredPartitions, dedup, skipUserIds, options, checkpoint, logger, lastReportAt);
+            lastReportAt = migrateItemTable(mysql, pg, src, dst, isTimescale, ensuredPartitions, dedup, skipUserIds, options, checkpoint, logger, lastReportAt);
+            lastReportAt = migrateEntityInteractionTable(mysql, pg, src, dst, isTimescale, ensuredPartitions, options, checkpoint, logger, lastReportAt);
+            lastReportAt = migrateSignTable(mysql, pg, src, dst, isTimescale, ensuredPartitions, options, checkpoint, logger, lastReportAt);
 
             if (options.filterMode() == FilterMode.NONE) {
-                lastReportAt = migrateMessageTable(mysql, pg, src, dst, "chat", isTimescale, options, checkpoint, logger, lastReportAt);
-                lastReportAt = migrateMessageTable(mysql, pg, src, dst, "command", isTimescale, options, checkpoint, logger, lastReportAt);
-                migrateSessionTable(mysql, pg, src, dst, isTimescale, options, checkpoint, logger, lastReportAt);
+                lastReportAt = migrateMessageTable(mysql, pg, src, dst, "chat", isTimescale, ensuredPartitions, options, checkpoint, logger, lastReportAt);
+                lastReportAt = migrateMessageTable(mysql, pg, src, dst, "command", isTimescale, ensuredPartitions, options, checkpoint, logger, lastReportAt);
+                migrateSessionTable(mysql, pg, src, dst, isTimescale, ensuredPartitions, options, checkpoint, logger, lastReportAt);
             }
 
             // 3. Synchronize PostgreSQL sequences so new live writes never collide with migrated rowids
@@ -295,159 +296,199 @@ public final class MysqlToPostgresMigrator {
     private static void migrateSimpleIdTable(
             Connection mysql, Connection pg, String src, String dst,
             String table, String idCol, String valCol,
-            Properties cp, File cpFile) throws Exception {
+            int batchSize, Properties cp, File cpFile) throws Exception {
         if (CANCEL_REQUESTED.get() || !mysqlTableExists(mysql, src + table)) {
             return;
         }
         currentTable = table;
-        String sql = "SELECT rowid, " + idCol + ", " + valCol + " FROM " + src + table + " ORDER BY rowid ASC";
+        long lastId = getCheckpoint(cp, table);
+        String sql = "SELECT rowid, " + idCol + ", " + valCol + " FROM " + src + table
+                + " WHERE rowid > ? ORDER BY rowid ASC LIMIT ?";
         String ins = "INSERT INTO " + dst + table + " (rowid, " + idCol + ", " + valCol + ") VALUES (?, ?, ?) ON CONFLICT DO NOTHING";
-        try (Statement st = mysql.createStatement();
-                ResultSet rs = st.executeQuery(sql);
+        try (PreparedStatement read = mysql.prepareStatement(sql);
                 PreparedStatement ps = pg.prepareStatement(ins)) {
-            int count = 0;
-            while (rs.next()) {
-                if (CANCEL_REQUESTED.get()) return;
-                ps.setInt(1, rs.getInt(1));
-                ps.setInt(2, rs.getInt(2));
-                String v = BinaryCodecSupport.sanitizePostgresText(rs.getString(3));
-                ps.setString(3, v == null ? "" : v);
-                ps.addBatch();
-                if (++count % 1000 == 0) {
-                    ps.executeBatch();
-                    MIGRATED_ROWS.addAndGet(1000);
+            while (!CANCEL_REQUESTED.get()) {
+                read.setLong(1, lastId);
+                read.setInt(2, batchSize);
+                int fetched = 0;
+                try (ResultSet rs = read.executeQuery()) {
+                    while (rs.next()) {
+                        int rowId = rs.getInt(1);
+                        lastId = rowId;
+                        ps.setInt(1, rowId);
+                        ps.setInt(2, rs.getInt(2));
+                        String v = BinaryCodecSupport.sanitizePostgresText(rs.getString(3));
+                        ps.setString(3, v == null ? "" : v);
+                        ps.addBatch();
+                        fetched++;
+                    }
                 }
-            }
-            if (count % 1000 != 0) {
+                if (fetched == 0) break;
                 ps.executeBatch();
-                MIGRATED_ROWS.addAndGet(count % 1000);
+                MIGRATED_ROWS.addAndGet(fetched);
+                saveCheckpoint(cp, cpFile, table, lastId);
+                if (fetched < batchSize) break;
             }
         }
-        saveCheckpoint(cp, cpFile, table, 1L);
     }
 
     private static void migrateBlockdataMap(
             Connection mysql, Connection pg, String src, String dst,
-            Properties cp, File cpFile) throws Exception {
+            int batchSize, Properties cp, File cpFile) throws Exception {
         if (CANCEL_REQUESTED.get() || !mysqlTableExists(mysql, src + "blockdata_map")) {
             return;
         }
         currentTable = "blockdata_map";
+        long lastId = getCheckpoint(cp, "blockdata_map");
         boolean hasHash = mysqlColumnExists(mysql, src + "blockdata_map", "data_hash");
         String sql = hasHash
-                ? "SELECT rowid, id, data_hash, data FROM " + src + "blockdata_map ORDER BY rowid ASC"
-                : "SELECT rowid, id, NULL, data FROM " + src + "blockdata_map ORDER BY rowid ASC";
+                ? "SELECT rowid, id, data_hash, data FROM " + src + "blockdata_map WHERE rowid > ? ORDER BY rowid ASC LIMIT ?"
+                : "SELECT rowid, id, NULL, data FROM " + src + "blockdata_map WHERE rowid > ? ORDER BY rowid ASC LIMIT ?";
         String ins = "INSERT INTO " + dst + "blockdata_map (rowid, id, data_hash, data) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING";
-        try (Statement st = mysql.createStatement();
-                ResultSet rs = st.executeQuery(sql);
+        try (PreparedStatement read = mysql.prepareStatement(sql);
                 PreparedStatement ps = pg.prepareStatement(ins)) {
-            int count = 0;
-            while (rs.next()) {
-                if (CANCEL_REQUESTED.get()) return;
-                String data = BinaryCodecSupport.sanitizePostgresText(rs.getString(4));
-                if (data == null) data = "";
-                String hash = rs.getString(3);
-                if (hash == null || hash.length() != 64) {
-                    hash = sha256Hex(data);
+            while (!CANCEL_REQUESTED.get()) {
+                read.setLong(1, lastId);
+                read.setInt(2, batchSize);
+                int fetched = 0;
+                try (ResultSet rs = read.executeQuery()) {
+                    while (rs.next()) {
+                        int rowId = rs.getInt(1);
+                        lastId = rowId;
+                        String data = BinaryCodecSupport.sanitizePostgresText(rs.getString(4));
+                        if (data == null) data = "";
+                        String hash = rs.getString(3);
+                        if (hash == null || hash.length() != 64) {
+                            hash = sha256Hex(data);
+                        }
+                        ps.setInt(1, rowId);
+                        ps.setInt(2, rs.getInt(2));
+                        ps.setString(3, hash);
+                        ps.setString(4, data);
+                        ps.addBatch();
+                        fetched++;
+                    }
                 }
-                ps.setInt(1, rs.getInt(1));
-                ps.setInt(2, rs.getInt(2));
-                ps.setString(3, hash);
-                ps.setString(4, data);
-                ps.addBatch();
-                if (++count % 1000 == 0) {
-                    ps.executeBatch();
-                    MIGRATED_ROWS.addAndGet(1000);
-                }
-            }
-            if (count % 1000 != 0) {
+                if (fetched == 0) break;
                 ps.executeBatch();
-                MIGRATED_ROWS.addAndGet(count % 1000);
+                MIGRATED_ROWS.addAndGet(fetched);
+                saveCheckpoint(cp, cpFile, "blockdata_map", lastId);
+                if (fetched < batchSize) break;
             }
         }
-        saveCheckpoint(cp, cpFile, "blockdata_map", 1L);
     }
 
     private static Set<Integer> migrateUsers(
             Connection mysql, Connection pg, String src, String dst,
-            FilterMode filterMode, Properties cp, File cpFile) throws Exception {
+            FilterMode filterMode, int batchSize, Properties cp, File cpFile) throws Exception {
         Set<Integer> skipIds = new HashSet<>();
         if (CANCEL_REQUESTED.get() || !mysqlTableExists(mysql, src + "user")) {
             return skipIds;
         }
         currentTable = "user";
-        String sql = "SELECT rowid, time, user, uuid FROM " + src + "user ORDER BY rowid ASC";
-        String ins = "INSERT INTO " + dst + "user (rowid, time, \"user\", uuid) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING";
-        try (Statement st = mysql.createStatement();
-                ResultSet rs = st.executeQuery(sql);
-                PreparedStatement ps = pg.prepareStatement(ins)) {
-            int count = 0;
-            while (rs.next()) {
-                if (CANCEL_REQUESTED.get()) return skipIds;
-                int rowId = rs.getInt(1);
-                String name = BinaryCodecSupport.sanitizePostgresText(rs.getString(3));
-                if (name == null) name = "";
-                if (filterMode == FilterMode.CLEAN && CLEAN_SKIP_ACTORS.contains(name.toLowerCase(Locale.ROOT))) {
-                    skipIds.add(rowId);
+        long lastId = getCheckpoint(cp, "user");
+        if (lastId > 0L && filterMode == FilterMode.CLEAN) {
+            String replaySql = "SELECT rowid, user FROM " + src + "user WHERE rowid > ? AND rowid <= ? ORDER BY rowid ASC LIMIT ?";
+            try (PreparedStatement replay = mysql.prepareStatement(replaySql)) {
+                long cursor = 0L;
+                while (!CANCEL_REQUESTED.get() && cursor < lastId) {
+                    replay.setLong(1, cursor);
+                    replay.setLong(2, lastId);
+                    replay.setInt(3, batchSize);
+                    int seen = 0;
+                    try (ResultSet rs = replay.executeQuery()) {
+                        while (rs.next()) {
+                            int rowId = rs.getInt(1);
+                            cursor = rowId;
+                            String name = BinaryCodecSupport.sanitizePostgresText(rs.getString(2));
+                            if (name != null && CLEAN_SKIP_ACTORS.contains(name.toLowerCase(Locale.ROOT))) {
+                                skipIds.add(rowId);
+                            }
+                            seen++;
+                        }
+                    }
+                    if (seen < batchSize) break;
                 }
-                ps.setInt(1, rowId);
-                ps.setLong(2, rs.getLong(2));
-                ps.setString(3, name);
-                String uuid = BinaryCodecSupport.sanitizePostgresText(rs.getString(4));
-                if (uuid == null || uuid.isBlank()) {
-                    ps.setNull(4, Types.VARCHAR);
-                }
-                else {
-                    ps.setString(4, uuid);
-                }
-                ps.addBatch();
-                if (++count % 1000 == 0) {
-                    ps.executeBatch();
-                    MIGRATED_ROWS.addAndGet(1000);
-                }
-            }
-            if (count % 1000 != 0) {
-                ps.executeBatch();
-                MIGRATED_ROWS.addAndGet(count % 1000);
             }
         }
-        saveCheckpoint(cp, cpFile, "user", 1L);
+        String sql = "SELECT rowid, time, user, uuid FROM " + src + "user WHERE rowid > ? ORDER BY rowid ASC LIMIT ?";
+        String ins = "INSERT INTO " + dst + "user (rowid, time, \"user\", uuid) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING";
+        try (PreparedStatement read = mysql.prepareStatement(sql);
+                PreparedStatement ps = pg.prepareStatement(ins)) {
+            while (!CANCEL_REQUESTED.get()) {
+                read.setLong(1, lastId);
+                read.setInt(2, batchSize);
+                int fetched = 0;
+                try (ResultSet rs = read.executeQuery()) {
+                    while (rs.next()) {
+                        int rowId = rs.getInt(1);
+                        lastId = rowId;
+                        String name = BinaryCodecSupport.sanitizePostgresText(rs.getString(3));
+                        if (name == null) name = "";
+                        if (filterMode == FilterMode.CLEAN && CLEAN_SKIP_ACTORS.contains(name.toLowerCase(Locale.ROOT))) {
+                            skipIds.add(rowId);
+                        }
+                        ps.setInt(1, rowId);
+                        ps.setLong(2, rs.getLong(2));
+                        ps.setString(3, name);
+                        String uuid = BinaryCodecSupport.sanitizePostgresText(rs.getString(4));
+                        if (uuid == null || uuid.isBlank()) {
+                            ps.setNull(4, Types.VARCHAR);
+                        }
+                        else {
+                            ps.setString(4, uuid);
+                        }
+                        ps.addBatch();
+                        fetched++;
+                    }
+                }
+                if (fetched == 0) break;
+                ps.executeBatch();
+                MIGRATED_ROWS.addAndGet(fetched);
+                saveCheckpoint(cp, cpFile, "user", lastId);
+                if (fetched < batchSize) break;
+            }
+        }
         return skipIds;
     }
 
     private static void migrateUsernameLog(
             Connection mysql, Connection pg, String src, String dst,
-            Properties cp, File cpFile) throws Exception {
+            int batchSize, Properties cp, File cpFile) throws Exception {
         if (CANCEL_REQUESTED.get() || !mysqlTableExists(mysql, src + "username_log")) {
             return;
         }
         currentTable = "username_log";
-        String sql = "SELECT rowid, time, uuid, user FROM " + src + "username_log ORDER BY rowid ASC";
+        long lastId = getCheckpoint(cp, "username_log");
+        String sql = "SELECT rowid, time, uuid, user FROM " + src + "username_log WHERE rowid > ? ORDER BY rowid ASC LIMIT ?";
         String ins = "INSERT INTO " + dst + "username_log (rowid, time, uuid, \"user\") VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING";
-        try (Statement st = mysql.createStatement();
-                ResultSet rs = st.executeQuery(sql);
+        try (PreparedStatement read = mysql.prepareStatement(sql);
                 PreparedStatement ps = pg.prepareStatement(ins)) {
-            int count = 0;
-            while (rs.next()) {
-                if (CANCEL_REQUESTED.get()) return;
-                ps.setInt(1, rs.getInt(1));
-                ps.setLong(2, rs.getLong(2));
-                String uuid = BinaryCodecSupport.sanitizePostgresText(rs.getString(3));
-                String name = BinaryCodecSupport.sanitizePostgresText(rs.getString(4));
-                ps.setString(3, uuid == null ? "" : uuid);
-                ps.setString(4, name == null ? "" : name);
-                ps.addBatch();
-                if (++count % 1000 == 0) {
-                    ps.executeBatch();
-                    MIGRATED_ROWS.addAndGet(1000);
+            while (!CANCEL_REQUESTED.get()) {
+                read.setLong(1, lastId);
+                read.setInt(2, batchSize);
+                int fetched = 0;
+                try (ResultSet rs = read.executeQuery()) {
+                    while (rs.next()) {
+                        int rowId = rs.getInt(1);
+                        lastId = rowId;
+                        ps.setInt(1, rowId);
+                        ps.setLong(2, rs.getLong(2));
+                        String uuid = BinaryCodecSupport.sanitizePostgresText(rs.getString(3));
+                        String name = BinaryCodecSupport.sanitizePostgresText(rs.getString(4));
+                        ps.setString(3, uuid == null ? "" : uuid);
+                        ps.setString(4, name == null ? "" : name);
+                        ps.addBatch();
+                        fetched++;
+                    }
                 }
-            }
-            if (count % 1000 != 0) {
+                if (fetched == 0) break;
                 ps.executeBatch();
-                MIGRATED_ROWS.addAndGet(count % 1000);
+                MIGRATED_ROWS.addAndGet(fetched);
+                saveCheckpoint(cp, cpFile, "username_log", lastId);
+                if (fetched < batchSize) break;
             }
         }
-        saveCheckpoint(cp, cpFile, "username_log", 1L);
     }
 
     private static void migrateEntityBlobTable(
@@ -465,25 +506,29 @@ public final class MysqlToPostgresMigrator {
             while (!CANCEL_REQUESTED.get()) {
                 read.setLong(1, lastId);
                 read.setInt(2, batchSize);
-                int count = 0;
+                int fetched = 0;
+                int validCount = 0;
                 try (ResultSet rs = read.executeQuery()) {
                     while (rs.next()) {
+                        fetched++;
                         int id = rs.getInt(1);
+                        lastId = id;
+                        byte[] data = sanitizeEntityData(rs.getBytes(3));
                         write.setInt(1, id);
                         write.setLong(2, rs.getLong(2));
-                        byte[] data = rs.getBytes(3);
                         if (data == null) write.setNull(3, Types.BINARY);
                         else write.setBytes(3, data);
                         write.addBatch();
-                        lastId = id;
-                        count++;
+                        validCount++;
                     }
                 }
-                if (count == 0) break;
-                write.executeBatch();
-                MIGRATED_ROWS.addAndGet(count);
+                if (fetched == 0) break;
+                if (validCount > 0) {
+                    write.executeBatch();
+                    MIGRATED_ROWS.addAndGet(validCount);
+                }
                 saveCheckpoint(cp, cpFile, "entity", lastId);
-                if (count < batchSize) break;
+                if (fetched < batchSize) break;
             }
         }
     }
@@ -507,9 +552,11 @@ public final class MysqlToPostgresMigrator {
             while (!CANCEL_REQUESTED.get()) {
                 read.setLong(1, lastId);
                 read.setInt(2, batchSize);
-                int count = 0;
+                int fetched = 0;
+                int validCount = 0;
                 try (ResultSet rs = read.executeQuery()) {
                     while (rs.next()) {
+                        fetched++;
                         int id = rs.getInt(1);
                         lastId = id;
                         UUID uuid = parseUuidQuietly(rs.getString(5));
@@ -534,18 +581,20 @@ public final class MysqlToPostgresMigrator {
                         write.setDouble(13, rs.getDouble(13));
                         write.setFloat(14, rs.getFloat(14));
                         write.setFloat(15, rs.getFloat(15));
-                        byte[] data = rs.getBytes(16);
+                        byte[] data = sanitizeEntityData(rs.getBytes(16));
                         if (data == null) write.setNull(16, Types.BINARY); else write.setBytes(16, data);
                         write.setShort(17, rs.getShort(17));
                         write.addBatch();
-                        count++;
+                        validCount++;
                     }
                 }
-                if (count == 0) break;
-                write.executeBatch();
-                MIGRATED_ROWS.addAndGet(count);
+                if (fetched == 0) break;
+                if (validCount > 0) {
+                    write.executeBatch();
+                    MIGRATED_ROWS.addAndGet(validCount);
+                }
                 saveCheckpoint(cp, cpFile, "entity_spawn", lastId);
-                if (count < batchSize) break;
+                if (fetched < batchSize) break;
             }
         }
     }
@@ -605,7 +654,7 @@ public final class MysqlToPostgresMigrator {
 
     private static long migrateBlockTable(
             Connection mysql, Connection pg, String src, String dst, boolean isTimescale,
-            DeduplicationStore dedup, Set<Integer> skipUsers, Options options,
+            Set<String> ensuredPartitions, DeduplicationStore dedup, Set<Integer> skipUsers, Options options,
             Properties cp, Consumer<String> logger, long lastReportAt) throws Exception {
         if (CANCEL_REQUESTED.get() || !mysqlTableExists(mysql, src + "block")) {
             return lastReportAt;
@@ -646,8 +695,6 @@ public final class MysqlToPostgresMigrator {
                 List<Short> rbStates = new ArrayList<>();
 
                 int fetched = 0;
-                long minT = Long.MAX_VALUE;
-                long maxT = Long.MIN_VALUE;
                 try (ResultSet rs = read.executeQuery()) {
                     while (rs.next()) {
                         fetched++;
@@ -659,8 +706,6 @@ public final class MysqlToPostgresMigrator {
                             continue;
                         }
                         long time = rs.getLong(2);
-                        if (time < minT) minT = time;
-                        if (time > maxT) maxT = time;
                         byte[] meta = rs.getBytes(10);
 
                         rowIds.add(rowId);
@@ -681,20 +726,26 @@ public final class MysqlToPostgresMigrator {
                 if (fetched == 0) break;
                 if (!rowIds.isEmpty()) {
                     Long[] metaIds = resolveItemMetaIdsBatch(pg, dst, dedup, rawMetas);
-                    ensureNativePartitions(pg, dst, "block", isTimescale, minT, maxT);
-                    bindUnnest(pg, write, 1, "bigint", rowIds.toArray(Long[]::new));
-                    bindUnnest(pg, write, 2, "bigint", times.toArray(Long[]::new));
-                    bindUnnest(pg, write, 3, "int4", users.toArray(Integer[]::new));
-                    bindUnnest(pg, write, 4, "int2", wids.toArray(Short[]::new));
-                    bindUnnest(pg, write, 5, "int4", xs.toArray(Integer[]::new));
-                    bindYUnnest(pg, write, 6, dst, "block", ys);
-                    bindUnnest(pg, write, 7, "int4", zs.toArray(Integer[]::new));
-                    bindUnnest(pg, write, 8, "int4", types.toArray(Integer[]::new));
-                    bindUnnest(pg, write, 9, "int4", datas.toArray(Integer[]::new));
-                    bindUnnest(pg, write, 10, "bigint", metaIds);
-                    bindUnnest(pg, write, 11, "bytea", blockDatas.toArray(byte[][]::new));
-                    bindUnnest(pg, write, 12, "int2", actions.toArray(Short[]::new));
-                    write.executeUpdate();
+                    ensureNativePartitionsForTimes(pg, dst, "block", isTimescale, times, ensuredPartitions);
+                    List<Array> bound = new ArrayList<>(12);
+                    try {
+                        bindUnnest(pg, write, bound, 1, "bigint", rowIds.toArray(Long[]::new));
+                        bindUnnest(pg, write, bound, 2, "bigint", times.toArray(Long[]::new));
+                        bindUnnest(pg, write, bound, 3, "int4", users.toArray(Integer[]::new));
+                        bindUnnest(pg, write, bound, 4, "int2", wids.toArray(Short[]::new));
+                        bindUnnest(pg, write, bound, 5, "int4", xs.toArray(Integer[]::new));
+                        bindYUnnest(pg, write, bound, 6, dst, "block", ys);
+                        bindUnnest(pg, write, bound, 7, "int4", zs.toArray(Integer[]::new));
+                        bindUnnest(pg, write, bound, 8, "int4", types.toArray(Integer[]::new));
+                        bindUnnest(pg, write, bound, 9, "int4", datas.toArray(Integer[]::new));
+                        bindUnnest(pg, write, bound, 10, "bigint", metaIds);
+                        bindUnnest(pg, write, bound, 11, "bytea", blockDatas.toArray(byte[][]::new));
+                        bindUnnest(pg, write, bound, 12, "int2", actions.toArray(Short[]::new));
+                        write.executeUpdate();
+                    }
+                    finally {
+                        freeBoundArrays(write, bound);
+                    }
                     insertRollbackStates(pg, dst, PostgresRollbackState.TABLE_BLOCK, rbRowIds, rbTimes, rbStates);
                     MIGRATED_ROWS.addAndGet(rowIds.size());
                 }
@@ -708,7 +759,7 @@ public final class MysqlToPostgresMigrator {
 
     private static long migrateContainerTable(
             Connection mysql, Connection pg, String src, String dst, boolean isTimescale,
-            DeduplicationStore dedup, Set<Integer> skipUsers, Options options,
+            Set<String> ensuredPartitions, DeduplicationStore dedup, Set<Integer> skipUsers, Options options,
             Properties cp, Consumer<String> logger, long lastReportAt) throws Exception {
         if (CANCEL_REQUESTED.get() || !mysqlTableExists(mysql, src + "container")) {
             return lastReportAt;
@@ -747,8 +798,6 @@ public final class MysqlToPostgresMigrator {
                 List<Short> rbStates = new ArrayList<>();
 
                 int fetched = 0;
-                long minT = Long.MAX_VALUE;
-                long maxT = Long.MIN_VALUE;
                 try (ResultSet rs = read.executeQuery()) {
                     while (rs.next()) {
                         fetched++;
@@ -760,8 +809,6 @@ public final class MysqlToPostgresMigrator {
                             continue;
                         }
                         long time = rs.getLong(2);
-                        if (time < minT) minT = time;
-                        if (time > maxT) maxT = time;
                         byte[] meta = rs.getBytes(11);
 
                         rowIds.add(rowId);
@@ -782,20 +829,26 @@ public final class MysqlToPostgresMigrator {
                 if (fetched == 0) break;
                 if (!rowIds.isEmpty()) {
                     Long[] metaIds = resolveItemMetaIdsBatch(pg, dst, dedup, rawMetas);
-                    ensureNativePartitions(pg, dst, "container", isTimescale, minT, maxT);
-                    bindUnnest(pg, write, 1, "bigint", rowIds.toArray(Long[]::new));
-                    bindUnnest(pg, write, 2, "bigint", times.toArray(Long[]::new));
-                    bindUnnest(pg, write, 3, "int4", users.toArray(Integer[]::new));
-                    bindUnnest(pg, write, 4, "int2", wids.toArray(Short[]::new));
-                    bindUnnest(pg, write, 5, "int4", xs.toArray(Integer[]::new));
-                    bindYUnnest(pg, write, 6, dst, "container", ys);
-                    bindUnnest(pg, write, 7, "int4", zs.toArray(Integer[]::new));
-                    bindUnnest(pg, write, 8, "int4", types.toArray(Integer[]::new));
-                    bindUnnest(pg, write, 9, "int4", datas.toArray(Integer[]::new));
-                    bindUnnest(pg, write, 10, "int4", amounts.toArray(Integer[]::new));
-                    bindUnnest(pg, write, 11, "bigint", metaIds);
-                    bindUnnest(pg, write, 12, "int2", actions.toArray(Short[]::new));
-                    write.executeUpdate();
+                    ensureNativePartitionsForTimes(pg, dst, "container", isTimescale, times, ensuredPartitions);
+                    List<Array> bound = new ArrayList<>(12);
+                    try {
+                        bindUnnest(pg, write, bound, 1, "bigint", rowIds.toArray(Long[]::new));
+                        bindUnnest(pg, write, bound, 2, "bigint", times.toArray(Long[]::new));
+                        bindUnnest(pg, write, bound, 3, "int4", users.toArray(Integer[]::new));
+                        bindUnnest(pg, write, bound, 4, "int2", wids.toArray(Short[]::new));
+                        bindUnnest(pg, write, bound, 5, "int4", xs.toArray(Integer[]::new));
+                        bindYUnnest(pg, write, bound, 6, dst, "container", ys);
+                        bindUnnest(pg, write, bound, 7, "int4", zs.toArray(Integer[]::new));
+                        bindUnnest(pg, write, bound, 8, "int4", types.toArray(Integer[]::new));
+                        bindUnnest(pg, write, bound, 9, "int4", datas.toArray(Integer[]::new));
+                        bindUnnest(pg, write, bound, 10, "int4", amounts.toArray(Integer[]::new));
+                        bindUnnest(pg, write, bound, 11, "bigint", metaIds);
+                        bindUnnest(pg, write, bound, 12, "int2", actions.toArray(Short[]::new));
+                        write.executeUpdate();
+                    }
+                    finally {
+                        freeBoundArrays(write, bound);
+                    }
                     insertRollbackStates(pg, dst, PostgresRollbackState.TABLE_CONTAINER, rbRowIds, rbTimes, rbStates);
                     MIGRATED_ROWS.addAndGet(rowIds.size());
                 }
@@ -809,7 +862,7 @@ public final class MysqlToPostgresMigrator {
 
     private static long migrateEntityContainerTable(
             Connection mysql, Connection pg, String src, String dst, boolean isTimescale,
-            DeduplicationStore dedup, Set<Integer> skipUsers, Options options,
+            Set<String> ensuredPartitions, DeduplicationStore dedup, Set<Integer> skipUsers, Options options,
             Properties cp, Consumer<String> logger, long lastReportAt) throws Exception {
         if (CANCEL_REQUESTED.get() || !mysqlTableExists(mysql, src + "entity_container")) {
             return lastReportAt;
@@ -849,8 +902,6 @@ public final class MysqlToPostgresMigrator {
                 List<Short> rbStates = new ArrayList<>();
 
                 int fetched = 0;
-                long minT = Long.MAX_VALUE;
-                long maxT = Long.MIN_VALUE;
                 try (ResultSet rs = read.executeQuery()) {
                     while (rs.next()) {
                         fetched++;
@@ -862,8 +913,6 @@ public final class MysqlToPostgresMigrator {
                             continue;
                         }
                         long time = rs.getLong(2);
-                        if (time < minT) minT = time;
-                        if (time > maxT) maxT = time;
                         byte[] meta = rs.getBytes(12);
 
                         rowIds.add(rowId);
@@ -885,21 +934,27 @@ public final class MysqlToPostgresMigrator {
                 if (fetched == 0) break;
                 if (!rowIds.isEmpty()) {
                     Long[] metaIds = resolveItemMetaIdsBatch(pg, dst, dedup, rawMetas);
-                    ensureNativePartitions(pg, dst, "entity_container", isTimescale, minT, maxT);
-                    bindUnnest(pg, write, 1, "bigint", rowIds.toArray(Long[]::new));
-                    bindUnnest(pg, write, 2, "bigint", times.toArray(Long[]::new));
-                    bindUnnest(pg, write, 3, "int4", users.toArray(Integer[]::new));
-                    bindUnnest(pg, write, 4, "int4", spawnIds.toArray(Integer[]::new));
-                    bindUnnest(pg, write, 5, "int2", wids.toArray(Short[]::new));
-                    bindUnnest(pg, write, 6, "int4", xs.toArray(Integer[]::new));
-                    bindYUnnest(pg, write, 7, dst, "entity_container", ys);
-                    bindUnnest(pg, write, 8, "int4", zs.toArray(Integer[]::new));
-                    bindUnnest(pg, write, 9, "int4", types.toArray(Integer[]::new));
-                    bindUnnest(pg, write, 10, "int4", datas.toArray(Integer[]::new));
-                    bindUnnest(pg, write, 11, "int4", amounts.toArray(Integer[]::new));
-                    bindUnnest(pg, write, 12, "bigint", metaIds);
-                    bindUnnest(pg, write, 13, "int2", actions.toArray(Short[]::new));
-                    write.executeUpdate();
+                    ensureNativePartitionsForTimes(pg, dst, "entity_container", isTimescale, times, ensuredPartitions);
+                    List<Array> bound = new ArrayList<>(13);
+                    try {
+                        bindUnnest(pg, write, bound, 1, "bigint", rowIds.toArray(Long[]::new));
+                        bindUnnest(pg, write, bound, 2, "bigint", times.toArray(Long[]::new));
+                        bindUnnest(pg, write, bound, 3, "int4", users.toArray(Integer[]::new));
+                        bindUnnest(pg, write, bound, 4, "int4", spawnIds.toArray(Integer[]::new));
+                        bindUnnest(pg, write, bound, 5, "int2", wids.toArray(Short[]::new));
+                        bindUnnest(pg, write, bound, 6, "int4", xs.toArray(Integer[]::new));
+                        bindYUnnest(pg, write, bound, 7, dst, "entity_container", ys);
+                        bindUnnest(pg, write, bound, 8, "int4", zs.toArray(Integer[]::new));
+                        bindUnnest(pg, write, bound, 9, "int4", types.toArray(Integer[]::new));
+                        bindUnnest(pg, write, bound, 10, "int4", datas.toArray(Integer[]::new));
+                        bindUnnest(pg, write, bound, 11, "int4", amounts.toArray(Integer[]::new));
+                        bindUnnest(pg, write, bound, 12, "bigint", metaIds);
+                        bindUnnest(pg, write, bound, 13, "int2", actions.toArray(Short[]::new));
+                        write.executeUpdate();
+                    }
+                    finally {
+                        freeBoundArrays(write, bound);
+                    }
                     insertRollbackStates(pg, dst, PostgresRollbackState.TABLE_ENTITY_CONTAINER, rbRowIds, rbTimes, rbStates);
                     MIGRATED_ROWS.addAndGet(rowIds.size());
                 }
@@ -913,7 +968,7 @@ public final class MysqlToPostgresMigrator {
 
     private static long migrateItemTable(
             Connection mysql, Connection pg, String src, String dst, boolean isTimescale,
-            DeduplicationStore dedup, Set<Integer> skipUsers, Options options,
+            Set<String> ensuredPartitions, DeduplicationStore dedup, Set<Integer> skipUsers, Options options,
             Properties cp, Consumer<String> logger, long lastReportAt) throws Exception {
         if (CANCEL_REQUESTED.get() || !mysqlTableExists(mysql, src + "item")) {
             return lastReportAt;
@@ -951,8 +1006,6 @@ public final class MysqlToPostgresMigrator {
                 List<Short> rbStates = new ArrayList<>();
 
                 int fetched = 0;
-                long minT = Long.MAX_VALUE;
-                long maxT = Long.MIN_VALUE;
                 try (ResultSet rs = read.executeQuery()) {
                     while (rs.next()) {
                         fetched++;
@@ -964,8 +1017,6 @@ public final class MysqlToPostgresMigrator {
                             continue;
                         }
                         long time = rs.getLong(2);
-                        if (time < minT) minT = time;
-                        if (time > maxT) maxT = time;
                         byte[] meta = rs.getBytes(9);
 
                         rowIds.add(rowId);
@@ -985,19 +1036,25 @@ public final class MysqlToPostgresMigrator {
                 if (fetched == 0) break;
                 if (!rowIds.isEmpty()) {
                     Long[] metaIds = resolveItemMetaIdsBatch(pg, dst, dedup, rawMetas);
-                    ensureNativePartitions(pg, dst, "item", isTimescale, minT, maxT);
-                    bindUnnest(pg, write, 1, "bigint", rowIds.toArray(Long[]::new));
-                    bindUnnest(pg, write, 2, "bigint", times.toArray(Long[]::new));
-                    bindUnnest(pg, write, 3, "int4", users.toArray(Integer[]::new));
-                    bindUnnest(pg, write, 4, "int2", wids.toArray(Short[]::new));
-                    bindUnnest(pg, write, 5, "int4", xs.toArray(Integer[]::new));
-                    bindYUnnest(pg, write, 6, dst, "item", ys);
-                    bindUnnest(pg, write, 7, "int4", zs.toArray(Integer[]::new));
-                    bindUnnest(pg, write, 8, "int4", types.toArray(Integer[]::new));
-                    bindUnnest(pg, write, 9, "bigint", metaIds);
-                    bindUnnest(pg, write, 10, "int4", amounts.toArray(Integer[]::new));
-                    bindUnnest(pg, write, 11, "int2", actions.toArray(Short[]::new));
-                    write.executeUpdate();
+                    ensureNativePartitionsForTimes(pg, dst, "item", isTimescale, times, ensuredPartitions);
+                    List<Array> bound = new ArrayList<>(11);
+                    try {
+                        bindUnnest(pg, write, bound, 1, "bigint", rowIds.toArray(Long[]::new));
+                        bindUnnest(pg, write, bound, 2, "bigint", times.toArray(Long[]::new));
+                        bindUnnest(pg, write, bound, 3, "int4", users.toArray(Integer[]::new));
+                        bindUnnest(pg, write, bound, 4, "int2", wids.toArray(Short[]::new));
+                        bindUnnest(pg, write, bound, 5, "int4", xs.toArray(Integer[]::new));
+                        bindYUnnest(pg, write, bound, 6, dst, "item", ys);
+                        bindUnnest(pg, write, bound, 7, "int4", zs.toArray(Integer[]::new));
+                        bindUnnest(pg, write, bound, 8, "int4", types.toArray(Integer[]::new));
+                        bindUnnest(pg, write, bound, 9, "bigint", metaIds);
+                        bindUnnest(pg, write, bound, 10, "int4", amounts.toArray(Integer[]::new));
+                        bindUnnest(pg, write, bound, 11, "int2", actions.toArray(Short[]::new));
+                        write.executeUpdate();
+                    }
+                    finally {
+                        freeBoundArrays(write, bound);
+                    }
                     insertRollbackStates(pg, dst, PostgresRollbackState.TABLE_ITEM, rbRowIds, rbTimes, rbStates);
                     MIGRATED_ROWS.addAndGet(rowIds.size());
                 }
@@ -1011,7 +1068,7 @@ public final class MysqlToPostgresMigrator {
 
     private static long migrateEntityInteractionTable(
             Connection mysql, Connection pg, String src, String dst, boolean isTimescale,
-            Options options, Properties cp, Consumer<String> logger, long lastReportAt) throws Exception {
+            Set<String> ensuredPartitions, Options options, Properties cp, Consumer<String> logger, long lastReportAt) throws Exception {
         if (CANCEL_REQUESTED.get() || !mysqlTableExists(mysql, src + "entity_interaction")) {
             return lastReportAt;
         }
@@ -1048,16 +1105,12 @@ public final class MysqlToPostgresMigrator {
                 List<Short> rbStates = new ArrayList<>();
 
                 int fetched = 0;
-                long minT = Long.MAX_VALUE;
-                long maxT = Long.MIN_VALUE;
                 try (ResultSet rs = read.executeQuery()) {
                     while (rs.next()) {
                         fetched++;
                         long rowId = rs.getLong(1);
                         lastId = rowId;
                         long time = rs.getLong(2);
-                        if (time < minT) minT = time;
-                        if (time > maxT) maxT = time;
                         rowIds.add(rowId);
                         times.add(time);
                         users.add(rs.getInt(3));
@@ -1068,24 +1121,30 @@ public final class MysqlToPostgresMigrator {
                         zs.add(rs.getInt(8));
                         types.add(rs.getInt(9));
                         actions.add(rs.getShort(10));
-                        metas.add(rs.getBytes(11));
+                        metas.add(sanitizeInteractionMetadata(rs.getBytes(11)));
                         collectRollbackState(rowId, time, rs.getShort(12), rbRowIds, rbTimes, rbStates);
                     }
                 }
                 if (fetched == 0) break;
-                ensureNativePartitions(pg, dst, "entity_interaction", isTimescale, minT, maxT);
-                bindUnnest(pg, write, 1, "bigint", rowIds.toArray(Long[]::new));
-                bindUnnest(pg, write, 2, "bigint", times.toArray(Long[]::new));
-                bindUnnest(pg, write, 3, "int4", users.toArray(Integer[]::new));
-                bindUnnest(pg, write, 4, "int4", spawnIds.toArray(Integer[]::new));
-                bindUnnest(pg, write, 5, "int2", wids.toArray(Short[]::new));
-                bindUnnest(pg, write, 6, "int4", xs.toArray(Integer[]::new));
-                bindYUnnest(pg, write, 7, dst, "entity_interaction", ys);
-                bindUnnest(pg, write, 8, "int4", zs.toArray(Integer[]::new));
-                bindUnnest(pg, write, 9, "int4", types.toArray(Integer[]::new));
-                bindUnnest(pg, write, 10, "int2", actions.toArray(Short[]::new));
-                bindUnnest(pg, write, 11, "bytea", metas.toArray(byte[][]::new));
-                write.executeUpdate();
+                ensureNativePartitionsForTimes(pg, dst, "entity_interaction", isTimescale, times, ensuredPartitions);
+                List<Array> bound = new ArrayList<>(11);
+                try {
+                    bindUnnest(pg, write, bound, 1, "bigint", rowIds.toArray(Long[]::new));
+                    bindUnnest(pg, write, bound, 2, "bigint", times.toArray(Long[]::new));
+                    bindUnnest(pg, write, bound, 3, "int4", users.toArray(Integer[]::new));
+                    bindUnnest(pg, write, bound, 4, "int4", spawnIds.toArray(Integer[]::new));
+                    bindUnnest(pg, write, bound, 5, "int2", wids.toArray(Short[]::new));
+                    bindUnnest(pg, write, bound, 6, "int4", xs.toArray(Integer[]::new));
+                    bindYUnnest(pg, write, bound, 7, dst, "entity_interaction", ys);
+                    bindUnnest(pg, write, bound, 8, "int4", zs.toArray(Integer[]::new));
+                    bindUnnest(pg, write, bound, 9, "int4", types.toArray(Integer[]::new));
+                    bindUnnest(pg, write, bound, 10, "int2", actions.toArray(Short[]::new));
+                    bindUnnest(pg, write, bound, 11, "bytea", metas.toArray(byte[][]::new));
+                    write.executeUpdate();
+                }
+                finally {
+                    freeBoundArrays(write, bound);
+                }
                 insertRollbackStates(pg, dst, PostgresRollbackState.TABLE_ENTITY_INTERACTION, rbRowIds, rbTimes, rbStates);
                 MIGRATED_ROWS.addAndGet(rowIds.size());
                 saveCheckpoint(cp, options.checkpointFile(), "entity_interaction", lastId);
@@ -1098,7 +1157,7 @@ public final class MysqlToPostgresMigrator {
 
     private static long migrateSignTable(
             Connection mysql, Connection pg, String src, String dst, boolean isTimescale,
-            Options options, Properties cp, Consumer<String> logger, long lastReportAt) throws Exception {
+            Set<String> ensuredPartitions, Options options, Properties cp, Consumer<String> logger, long lastReportAt) throws Exception {
         if (CANCEL_REQUESTED.get() || !mysqlTableExists(mysql, src + "sign")) {
             return lastReportAt;
         }
@@ -1129,9 +1188,8 @@ public final class MysqlToPostgresMigrator {
                 read.setInt(p, options.batchSize());
 
                 int fetched = 0;
-                long minT = Long.MAX_VALUE;
-                long maxT = Long.MIN_VALUE;
                 List<Object[]> rows = new ArrayList<>();
+                List<Long> signTimes = new ArrayList<>();
                 List<Long> rbRowIds = new ArrayList<>();
                 List<Long> rbTimes = new ArrayList<>();
                 List<Short> rbStates = new ArrayList<>();
@@ -1141,8 +1199,7 @@ public final class MysqlToPostgresMigrator {
                         long rowId = rs.getLong(1);
                         lastId = rowId;
                         long time = rs.getLong(2);
-                        if (time < minT) minT = time;
-                        if (time > maxT) maxT = time;
+                        signTimes.add(time);
                         Object[] row = new Object[21];
                         row[0] = rowId;
                         row[1] = time;
@@ -1165,7 +1222,7 @@ public final class MysqlToPostgresMigrator {
                     }
                 }
                 if (fetched == 0) break;
-                ensureNativePartitions(pg, dst, "sign", isTimescale, minT, maxT);
+                ensureNativePartitionsForTimes(pg, dst, "sign", isTimescale, signTimes, ensuredPartitions);
                 for (Object[] r : rows) {
                     write.setLong(1, (Long) r[0]);
                     write.setLong(2, (Long) r[1]);
@@ -1206,7 +1263,7 @@ public final class MysqlToPostgresMigrator {
 
     private static long migrateMessageTable(
             Connection mysql, Connection pg, String src, String dst, String table, boolean isTimescale,
-            Options options, Properties cp, Consumer<String> logger, long lastReportAt) throws Exception {
+            Set<String> ensuredPartitions, Options options, Properties cp, Consumer<String> logger, long lastReportAt) throws Exception {
         if (CANCEL_REQUESTED.get() || !mysqlTableExists(mysql, src + table)) {
             return lastReportAt;
         }
@@ -1237,16 +1294,12 @@ public final class MysqlToPostgresMigrator {
                 List<String> msgs = new ArrayList<>();
 
                 int fetched = 0;
-                long minT = Long.MAX_VALUE;
-                long maxT = Long.MIN_VALUE;
                 try (ResultSet rs = read.executeQuery()) {
                     while (rs.next()) {
                         fetched++;
                         long rowId = rs.getLong(1);
                         lastId = rowId;
                         long time = rs.getLong(2);
-                        if (time < minT) minT = time;
-                        if (time > maxT) maxT = time;
                         String m = BinaryCodecSupport.sanitizePostgresText(rs.getString(8));
                         rowIds.add(rowId);
                         times.add(time);
@@ -1260,16 +1313,22 @@ public final class MysqlToPostgresMigrator {
                     }
                 }
                 if (fetched == 0) break;
-                ensureNativePartitions(pg, dst, table, isTimescale, minT, maxT);
-                bindUnnest(pg, write, 1, "bigint", rowIds.toArray(Long[]::new));
-                bindUnnest(pg, write, 2, "bigint", times.toArray(Long[]::new));
-                bindUnnest(pg, write, 3, "int4", users.toArray(Integer[]::new));
-                bindUnnest(pg, write, 4, "int2", wids.toArray(Short[]::new));
-                bindUnnest(pg, write, 5, "int4", xs.toArray(Integer[]::new));
-                bindYUnnest(pg, write, 6, dst, table, ys);
-                bindUnnest(pg, write, 7, "int4", zs.toArray(Integer[]::new));
-                bindUnnest(pg, write, 8, "text", msgs.toArray(String[]::new));
-                write.executeUpdate();
+                ensureNativePartitionsForTimes(pg, dst, table, isTimescale, times, ensuredPartitions);
+                List<Array> bound = new ArrayList<>(8);
+                try {
+                    bindUnnest(pg, write, bound, 1, "bigint", rowIds.toArray(Long[]::new));
+                    bindUnnest(pg, write, bound, 2, "bigint", times.toArray(Long[]::new));
+                    bindUnnest(pg, write, bound, 3, "int4", users.toArray(Integer[]::new));
+                    bindUnnest(pg, write, bound, 4, "int2", wids.toArray(Short[]::new));
+                    bindUnnest(pg, write, bound, 5, "int4", xs.toArray(Integer[]::new));
+                    bindYUnnest(pg, write, bound, 6, dst, table, ys);
+                    bindUnnest(pg, write, bound, 7, "int4", zs.toArray(Integer[]::new));
+                    bindUnnest(pg, write, bound, 8, "text", msgs.toArray(String[]::new));
+                    write.executeUpdate();
+                }
+                finally {
+                    freeBoundArrays(write, bound);
+                }
                 MIGRATED_ROWS.addAndGet(rowIds.size());
                 saveCheckpoint(cp, options.checkpointFile(), table, lastId);
                 lastReportAt = maybeReportProgress(logger, lastReportAt);
@@ -1281,7 +1340,7 @@ public final class MysqlToPostgresMigrator {
 
     private static long migrateSessionTable(
             Connection mysql, Connection pg, String src, String dst, boolean isTimescale,
-            Options options, Properties cp, Consumer<String> logger, long lastReportAt) throws Exception {
+            Set<String> ensuredPartitions, Options options, Properties cp, Consumer<String> logger, long lastReportAt) throws Exception {
         if (CANCEL_REQUESTED.get() || !mysqlTableExists(mysql, src + "session")) {
             return lastReportAt;
         }
@@ -1312,16 +1371,12 @@ public final class MysqlToPostgresMigrator {
                 List<Short> actions = new ArrayList<>();
 
                 int fetched = 0;
-                long minT = Long.MAX_VALUE;
-                long maxT = Long.MIN_VALUE;
                 try (ResultSet rs = read.executeQuery()) {
                     while (rs.next()) {
                         fetched++;
                         long rowId = rs.getLong(1);
                         lastId = rowId;
                         long time = rs.getLong(2);
-                        if (time < minT) minT = time;
-                        if (time > maxT) maxT = time;
                         rowIds.add(rowId);
                         times.add(time);
                         users.add(rs.getInt(3));
@@ -1333,16 +1388,22 @@ public final class MysqlToPostgresMigrator {
                     }
                 }
                 if (fetched == 0) break;
-                ensureNativePartitions(pg, dst, "session", isTimescale, minT, maxT);
-                bindUnnest(pg, write, 1, "bigint", rowIds.toArray(Long[]::new));
-                bindUnnest(pg, write, 2, "bigint", times.toArray(Long[]::new));
-                bindUnnest(pg, write, 3, "int4", users.toArray(Integer[]::new));
-                bindUnnest(pg, write, 4, "int2", wids.toArray(Short[]::new));
-                bindUnnest(pg, write, 5, "int4", xs.toArray(Integer[]::new));
-                bindYUnnest(pg, write, 6, dst, "session", ys);
-                bindUnnest(pg, write, 7, "int4", zs.toArray(Integer[]::new));
-                bindUnnest(pg, write, 8, "int2", actions.toArray(Short[]::new));
-                write.executeUpdate();
+                ensureNativePartitionsForTimes(pg, dst, "session", isTimescale, times, ensuredPartitions);
+                List<Array> bound = new ArrayList<>(8);
+                try {
+                    bindUnnest(pg, write, bound, 1, "bigint", rowIds.toArray(Long[]::new));
+                    bindUnnest(pg, write, bound, 2, "bigint", times.toArray(Long[]::new));
+                    bindUnnest(pg, write, bound, 3, "int4", users.toArray(Integer[]::new));
+                    bindUnnest(pg, write, bound, 4, "int2", wids.toArray(Short[]::new));
+                    bindUnnest(pg, write, bound, 5, "int4", xs.toArray(Integer[]::new));
+                    bindYUnnest(pg, write, bound, 6, dst, "session", ys);
+                    bindUnnest(pg, write, bound, 7, "int4", zs.toArray(Integer[]::new));
+                    bindUnnest(pg, write, bound, 8, "int2", actions.toArray(Short[]::new));
+                    write.executeUpdate();
+                }
+                finally {
+                    freeBoundArrays(write, bound);
+                }
                 MIGRATED_ROWS.addAndGet(rowIds.size());
                 saveCheckpoint(cp, options.checkpointFile(), "session", lastId);
                 lastReportAt = maybeReportProgress(logger, lastReportAt);
@@ -1426,39 +1487,128 @@ public final class MysqlToPostgresMigrator {
         return resolved;
     }
 
+    private static final long MIN_REASONABLE_PARTITION_EPOCH = 946_684_800L; // 2000-01-01T00:00:00Z
+
+    static void ensureNativePartitionsForTimes(
+            Connection pg, String dst, String table, boolean isTimescale,
+            java.util.Collection<Long> epochTimes, Set<String> ensuredCache) throws SQLException {
+        if (isTimescale || epochTimes == null || epochTimes.isEmpty()) {
+            return;
+        }
+        PostgresSchema.SchemaOptions schemaOptions = PostgresSchema.SchemaOptions.defaults(true);
+        long stepSeconds = PostgresSchema.chunkIntervalSecondsForTable(table, schemaOptions);
+        long maxReasonableEpoch = System.currentTimeMillis() / 1000L + 366L * 86_400L;
+        String safePrefix = PostgresSchema.validatePrefix(dst);
+        String fullTable = safePrefix + table;
+        java.util.TreeSet<Long> distinctBuckets = new java.util.TreeSet<>();
+        for (Long raw : epochTimes) {
+            if (raw == null) {
+                continue;
+            }
+            long t = raw.longValue();
+            // Out-of-range dirty timestamps (e.g. 0, negative, or millisecond garbage) route safely to _default.
+            if (t < MIN_REASONABLE_PARTITION_EPOCH || t > maxReasonableEpoch) {
+                continue;
+            }
+            distinctBuckets.add(Math.floorDiv(t, stepSeconds) * stepSeconds);
+        }
+        if (distinctBuckets.isEmpty()) {
+            return;
+        }
+        List<String> statements = new ArrayList<>();
+        List<String> pendingNames = new ArrayList<>();
+        for (long from : distinctBuckets) {
+            String partName = NativePartitions.partitionName(fullTable, from);
+            if (ensuredCache != null && ensuredCache.contains(partName)) {
+                continue;
+            }
+            statements.addAll(PostgresSchema.buildNativePartitionStatementsForRange(
+                    safePrefix, table, from, from, schemaOptions));
+            pendingNames.add(partName);
+        }
+        if (statements.isEmpty()) {
+            return;
+        }
+        try (Statement st = pg.createStatement()) {
+            NativePartitions.executeNativePartitionStatements(pg, st, statements);
+        }
+        if (ensuredCache != null) {
+            ensuredCache.addAll(pendingNames);
+        }
+    }
+
     static void ensureNativePartitions(Connection pg, String dst, String table, boolean isTimescale, long minEpoch, long maxEpoch) throws SQLException {
         if (isTimescale || minEpoch == Long.MAX_VALUE || maxEpoch < minEpoch) {
             return;
         }
-        List<String> statements = PostgresSchema.buildNativePartitionStatementsForRange(
-                dst, table, minEpoch, maxEpoch, PostgresSchema.SchemaOptions.defaults(true));
-        try (Statement st = pg.createStatement()) {
-            for (String sql : statements) {
-                st.execute(sql);
-            }
+        long maxReasonableEpoch = System.currentTimeMillis() / 1000L + 366L * 86_400L;
+        long clampedMin = Math.max(MIN_REASONABLE_PARTITION_EPOCH, minEpoch);
+        long clampedMax = Math.min(maxReasonableEpoch, maxEpoch);
+        if (clampedMax < clampedMin) {
+            return;
         }
+        List<String> statements = PostgresSchema.buildNativePartitionStatementsForRange(
+                dst, table, clampedMin, clampedMax, PostgresSchema.SchemaOptions.defaults(true));
+        try (Statement st = pg.createStatement()) {
+            NativePartitions.executeNativePartitionStatements(pg, st, statements);
+        }
+    }
+
+    private static byte[] sanitizeEntityData(byte[] raw) {
+        if (raw == null || raw.length == 0) {
+            return null;
+        }
+        return net.coreprotect.utility.serialize.EntityDataCodec.isEncoded(raw) ? raw : null;
+    }
+
+    private static byte[] sanitizeInteractionMetadata(byte[] raw) {
+        if (raw == null || raw.length == 0) {
+            return null;
+        }
+        if (net.coreprotect.utility.serialize.EntityDataCodec.isEncoded(raw)
+                || net.coreprotect.utility.serialize.ItemMetaCodec.isEncoded(raw)
+                || net.coreprotect.utility.serialize.BlockMetaCodec.isEncoded(raw)) {
+            return raw;
+        }
+        return null;
     }
 
     private static String yArrayType(String dst, String table) {
         return PostgresSchema.usesLegacySmallIntY(dst, table) ? "smallint" : "int";
     }
 
-    private static void bindYUnnest(Connection pg, PreparedStatement ps, int index, String dst, String table, List<Integer> ys) throws SQLException {
+    private static void bindYUnnest(Connection pg, PreparedStatement ps, List<Array> bound, int index, String dst, String table, List<Integer> ys) throws SQLException {
         if (PostgresSchema.usesLegacySmallIntY(dst, table)) {
             Short[] clamped = new Short[ys.size()];
             for (int i = 0; i < ys.size(); i++) {
                 clamped[i] = PostgresSchema.clampSmallInt(ys.get(i));
             }
-            bindUnnest(pg, ps, index, "int2", clamped);
+            bindUnnest(pg, ps, bound, index, "int2", clamped);
         }
         else {
-            bindUnnest(pg, ps, index, "int4", ys.toArray(Integer[]::new));
+            bindUnnest(pg, ps, bound, index, "int4", ys.toArray(Integer[]::new));
         }
     }
 
-    private static void bindUnnest(Connection pg, PreparedStatement ps, int index, String pgType, Object[] values) throws SQLException {
+    private static void bindUnnest(Connection pg, PreparedStatement ps, List<Array> bound, int index, String pgType, Object[] values) throws SQLException {
         Array arr = pg.createArrayOf(pgType, values);
+        bound.add(arr);
         ps.setArray(index, arr);
+    }
+
+    private static void freeBoundArrays(PreparedStatement ps, List<Array> bound) {
+        for (Array arr : bound) {
+            try {
+                arr.free();
+            }
+            catch (SQLException ignored) {
+            }
+        }
+        try {
+            ps.clearParameters();
+        }
+        catch (SQLException ignored) {
+        }
     }
 
     private static boolean mysqlTableExists(Connection mysql, String tableName) throws SQLException {

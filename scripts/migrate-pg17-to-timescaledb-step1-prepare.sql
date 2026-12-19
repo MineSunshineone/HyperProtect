@@ -38,7 +38,7 @@ DECLARE
         'entity_interaction', 'chat', 'command', 'session', 'sign'
     ];
     read_views CONSTANT TEXT[] := ARRAY[
-        'block_read', 'container_read', 'item_read', 'entity_container_read', 'sign_read'
+        'block_read', 'container_read', 'item_read', 'entity_container_read', 'sign_read', 'skull_read'
     ];
     t              TEXT;
     v              TEXT;
@@ -140,7 +140,8 @@ BEGIN
             'DELETE FROM %I.%I WHERE name IN ('
             || '''pg_opt_v1_block_chunk_24h'', ''pg_opt_v1_drop_rowid_idx'', '
             || '''pg_opt_v1_restore_block_rowid_idx'', ''pg_opt_v1_grid_covering_idx'', '
-            || '''pg_opt_v1_trgm_message_idx'', ''pg_opt_v1_storage_params_and_stats'')',
+            || '''pg_opt_v1_trgm_message_idx'', ''pg_opt_v1_storage_params_and_stats'', '
+            || '''pg_compressed_time_rowid_v1'', ''pg_opt_v1_skull_profile_idx'')',
             target_schema, table_prefix || 'schema_migrations'
         );
     END IF;
