@@ -13,16 +13,21 @@ import org.bukkit.inventory.ItemStack;
 import net.coreprotect.config.Config;
 import net.coreprotect.consumer.Queue;
 import net.coreprotect.database.logger.ItemLogger;
+import net.coreprotect.listener.player.PlayerDropItemListener;
 import top.minesunshineone.hyperprotect.farm.FarmControlEngine;
 import top.minesunshineone.hyperprotect.farm.FarmControlEngine.Decision;
 
 public final class EntityPickupItemListener implements Listener {
 
     public static void onItemPickup(Player player, Location location, ItemStack itemStack) {
+        onItemPickup(player, location, itemStack, false);
+    }
+
+    public static void onItemPickup(Player player, Location location, ItemStack itemStack, boolean playerOwnedDrop) {
         if (itemStack == null || location == null || !Config.getConfig(location.getWorld()).ITEM_PICKUPS) {
             return;
         }
-        if (!shouldLogItemPickup(player, location, itemStack, FarmControlEngine.active())) {
+        if (!playerOwnedDrop && !shouldLogItemPickup(player, location, itemStack, FarmControlEngine.active())) {
             return;
         }
 
@@ -66,7 +71,8 @@ public final class EntityPickupItemListener implements Listener {
             itemStack.setAmount(pickedUp);
         }
 
-        onItemPickup(player, item.getLocation(), itemStack);
+        boolean playerOwnedDrop = PlayerDropItemListener.getDroppedItemUser(item.getUniqueId()) != null;
+        onItemPickup(player, item.getLocation(), itemStack, playerOwnedDrop);
     }
 
 }

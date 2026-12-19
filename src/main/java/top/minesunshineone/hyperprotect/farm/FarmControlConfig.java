@@ -1383,7 +1383,10 @@ public final class FarmControlConfig {
             EnumSet<Material> set = EnumSet.noneOf(Material.class);
             for (String name : new String[] {
                     "ANCIENT_DEBRIS", "NETHERITE_SCRAP", "NETHERITE_INGOT", "NETHERITE_BLOCK",
-                    "DIAMOND", "DIAMOND_BLOCK", "EMERALD_BLOCK",
+                    "DIAMOND", "DIAMOND_BLOCK", "EMERALD", "EMERALD_BLOCK",
+                    "GOLD_INGOT", "GOLD_BLOCK", "IRON_BLOCK", "COPPER_BLOCK",
+                    "LAPIS_BLOCK", "REDSTONE_BLOCK", "COAL_BLOCK", "QUARTZ_BLOCK",
+                    "AMETHYST_SHARD", "GHAST_TEAR",
                     "NETHER_STAR", "BEACON", "CONDUIT", "DRAGON_EGG", "HEART_OF_THE_SEA",
                     "ELYTRA", "TOTEM_OF_UNDYING", "ENCHANTED_GOLDEN_APPLE", "GOLDEN_APPLE",
                     "TRIDENT", "MACE", "HEAVY_CORE", "ENCHANTED_BOOK",

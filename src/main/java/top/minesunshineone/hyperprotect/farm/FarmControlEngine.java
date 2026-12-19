@@ -517,9 +517,11 @@ public final class FarmControlEngine {
         if (category.isEnvironmentalOnly()) {
             return Decision.ALLOW;
         }
-        if (!FarmControlConfig.isMachineActor(actor) && !cfg.isThrottlePlayerAfkKills()) {
+        boolean realPlayerActor = !FarmControlConfig.isMachineActor(actor);
+        if (realPlayerActor && !cfg.isThrottlePlayerAfkKills()) {
             return Decision.ALLOW;
         }
+        String playerKey = realPlayerActor ? (actor == null ? "" : actor.toLowerCase(Locale.ROOT)) : null;
         RuleConfig rule = cfg.getRule(RuleId.MOB_FARM_KILLS);
         // Explicit hard switch (logging.mob-farms.mob-farm-kills: false)
         if (!cfg.isMobFarmKills()) {
@@ -528,7 +530,7 @@ public final class FarmControlEngine {
                 if (rule != null) {
                     long regionKey = packRegionKey(wid, RuleId.MOB_FARM_KILLS.code(), x >> 3, y >> 3, z >> 3);
                     int tag = packTag(wid, RuleId.MOB_FARM_KILLS.code(), category.code());
-                    isHotspot = regionTable.evaluate(shard, regionKey, tag, nowSec,
+                    isHotspot = regionTable.evaluate(shard, regionKey, tag, playerKey, nowSec,
                             rule.windowSeconds(), rule.burstAllow(), rule.action() == Action.SAMPLE,
                             rule.sampleIntervalSeconds(), rule.cooldownSeconds());
                 }
@@ -543,7 +545,7 @@ public final class FarmControlEngine {
         }
         long regionKey = packRegionKey(wid, RuleId.MOB_FARM_KILLS.code(), x >> 3, y >> 3, z >> 3);
         int tag = packTag(wid, RuleId.MOB_FARM_KILLS.code(), category.code());
-        boolean suppress = regionTable.evaluate(shard, regionKey, tag, nowSec,
+        boolean suppress = regionTable.evaluate(shard, regionKey, tag, playerKey, nowSec,
                 rule.windowSeconds(), rule.burstAllow(), rule.action() == Action.SAMPLE,
                 rule.sampleIntervalSeconds(), rule.cooldownSeconds());
         if (suppress) {
@@ -877,6 +879,25 @@ public final class FarmControlEngine {
         }
     }
 
+    /**
+     * Reclaims the 5-bit world index slot and scrubs all hash-table entries for an unloaded world
+     * so dynamic/minigame world churn never exhausts the 31-world capacity.
+     */
+    public void onWorldUnload(String worldName) {
+        if (worldName == null || worldName.isEmpty()) {
+            return;
+        }
+        synchronized (worldIndexMap) {
+            Integer wid = worldIndexMap.remove(worldName);
+            if (wid == null) return;
+            // Do not let another world reuse this ID until all three tables are clear.
+            pointTable.clearWorld(wid);
+            regionTable.clearWorld(wid);
+            playerInteractTable.clearWorld(wid);
+        }
+        hotspots.entrySet().removeIf(entry -> worldName.equals(entry.getValue().worldName));
+    }
+
     private int resolveWorldIndex(String worldName) {
         if (worldName == null || worldName.isEmpty()) {
             return 0;
@@ -894,8 +915,20 @@ public final class FarmControlEngine {
             if (id != null) {
                 return id;
             }
-            int next = worldIndexMap.size() + 1;
-            if (next > 31) {
+            int usedMask = 0;
+            for (Integer existing : worldIndexMap.values()) {
+                if (existing != null && existing >= 1 && existing <= 31) {
+                    usedMask |= (1 << existing);
+                }
+            }
+            int next = -1;
+            for (int candidate = 1; candidate <= 31; candidate++) {
+                if ((usedMask & (1 << candidate)) == 0) {
+                    next = candidate;
+                    break;
+                }
+            }
+            if (next < 0) {
                 return -1;
             }
             worldIndexMap.put(worldName, next);
@@ -1124,7 +1157,12 @@ public final class FarmControlEngine {
 
         boolean evaluate(int shardIdx, long key, int tag, int nowSec, int windowSec, int burstAllow,
                 boolean sampleMode, int sampleIntervalSec, int cooldownSec) {
-            return shards[shardIdx].evaluate(key, tag, nowSec, windowSec, burstAllow, sampleMode, sampleIntervalSec, cooldownSec);
+            return evaluate(shardIdx, key, tag, null, nowSec, windowSec, burstAllow, sampleMode, sampleIntervalSec, cooldownSec);
+        }
+
+        boolean evaluate(int shardIdx, long key, int tag, String player, int nowSec, int windowSec, int burstAllow,
+                boolean sampleMode, int sampleIntervalSec, int cooldownSec) {
+            return shards[shardIdx].evaluate(key, tag, player, nowSec, windowSec, burstAllow, sampleMode, sampleIntervalSec, cooldownSec);
         }
 
         boolean isKeyHot(int shardIdx, long key, int wid, int nowSec, int activeWindowSec) {
@@ -1145,6 +1183,12 @@ public final class FarmControlEngine {
             }
         }
 
+        void clearWorld(int wid) {
+            for (Shard shard : shards) {
+                shard.clearWorld(wid);
+            }
+        }
+
         private static final class Shard {
             private final long[] keys;
             private final long[] meta;
@@ -1152,6 +1196,9 @@ public final class FarmControlEngine {
             // Lazy, fixed-size sidecar: exact last-sample second for hot SAMPLE slots, or
             // extended burst count for cold slots whose configured limit exceeds 4095.
             private int[] extended;
+            // Only regions with player kills need this bounded sidecar. Keep the category in
+            // the tag and the region key intact so hot-region lookups still see every actor.
+            private String[] players;
 
             private void setExtended(int slot, int value) {
                 if (extended == null) extended = new int[keys.length];
@@ -1165,7 +1212,7 @@ public final class FarmControlEngine {
                 this.setMask = setsPerShard - 1;
             }
 
-            synchronized boolean evaluate(long key, int tag, int nowSec, int windowSec, int burstAllow,
+            synchronized boolean evaluate(long key, int tag, String player, int nowSec, int windowSec, int burstAllow,
                     boolean sampleMode, int sampleIntervalSec, int cooldownSec) {
                 int setIdx = mix64ToInt(key, tag >> 8) & setMask;
                 int base = setIdx << 2;
@@ -1185,7 +1232,7 @@ public final class FarmControlEngine {
                         continue;
                     }
                     int slotTag = (int) ((m >>> 9) & 0x1FFFL);
-                    if (keys[idx] == key && slotTag == tag) {
+                    if (keys[idx] == key && slotTag == tag && Objects.equals(players == null ? null : players[idx], player)) {
                         hitSlot = idx;
                         break;
                     }
@@ -1197,6 +1244,8 @@ public final class FarmControlEngine {
                 }
 
                 if (hitSlot < 0) {
+                    if (players == null && player != null) players = new String[keys.length];
+                    if (players != null) players[victimSlot] = player;
                     keys[victimSlot] = key;
                     meta[victimSlot] = packMeta(nowSec, 1, tag, false);
                     return false; // 1st event ALWAYS allowed
@@ -1267,6 +1316,7 @@ public final class FarmControlEngine {
                         if (slotWid == (wid & 0x1F)) {
                             meta[idx] = 0L;
                             keys[idx] = 0L;
+                            if (players != null) players[idx] = null;
                         }
                     }
                 }
@@ -1282,6 +1332,7 @@ public final class FarmControlEngine {
                     if (meta[idx] != 0L && keys[idx] == key) {
                         meta[idx] = 0L;
                         keys[idx] = 0L;
+                        if (players != null) players[idx] = null;
                     }
                 }
             }
@@ -1289,6 +1340,25 @@ public final class FarmControlEngine {
             synchronized void clear() {
                 java.util.Arrays.fill(keys, 0L);
                 java.util.Arrays.fill(meta, 0L);
+                players = null;
+                if (extended != null) {
+                    java.util.Arrays.fill(extended, 0);
+                }
+            }
+
+            synchronized void clearWorld(int targetWid) {
+                int masked = targetWid & 0x1F;
+                for (int i = 0; i < meta.length; i++) {
+                    long m = meta[i];
+                    if (m != 0L && ((int) ((m >>> 17) & 0x1FL)) == masked) {
+                        meta[i] = 0L;
+                        keys[i] = 0L;
+                        if (players != null) players[i] = null;
+                        if (extended != null) {
+                            extended[i] = 0;
+                        }
+                    }
+                }
             }
 
             private static long packMeta(int sec, int count, int tag, boolean hot) {
@@ -1328,6 +1398,12 @@ public final class FarmControlEngine {
         void clear() {
             for (Shard shard : shards) {
                 shard.clear();
+            }
+        }
+
+        void clearWorld(int wid) {
+            for (Shard shard : shards) {
+                shard.clearWorld(wid);
             }
         }
 
@@ -1396,6 +1472,17 @@ public final class FarmControlEngine {
             synchronized void clear() {
                 java.util.Arrays.fill(keys, 0L);
                 java.util.Arrays.fill(meta, 0L);
+            }
+
+            synchronized void clearWorld(int targetWid) {
+                int masked = targetWid & 0x1F;
+                for (int i = 0; i < meta.length; i++) {
+                    long m = meta[i];
+                    if (m != 0L && ((int) ((m >>> 29) & 0x1FL)) == masked) {
+                        meta[i] = 0L;
+                        keys[i] = 0L;
+                    }
+                }
             }
 
             private static long pack(int sec, int wid, int playerHash) {
