@@ -41,8 +41,7 @@ public final class HopperTransactionUtils {
         throw new IllegalStateException("Utility class");
     }
 
-    public static String getWorldUidString(World world) {
-        UUID uid = world.getUID();
+    public static String getWorldUidString(UUID uid) {
         String cached = worldUidStrings.get(uid);
         if (cached != null) {
             return cached;
@@ -52,14 +51,28 @@ public final class HopperTransactionUtils {
         return existing != null ? existing : value;
     }
 
-    public static String getTransactionId(Location location) {
-        String worldUid = getWorldUidString(location.getWorld());
-        return new StringBuilder(worldUid.length() + 24)
-                .append(worldUid).append('.')
-                .append(location.getBlockX()).append('.')
-                .append(location.getBlockY()).append('.')
-                .append(location.getBlockZ())
+    public static String getWorldUidString(World world) {
+        return getWorldUidString(world.getUID());
+    }
+
+    public static void clearWorld(UUID worldUid) {
+        if (worldUid != null) {
+            worldUidStrings.remove(worldUid);
+        }
+    }
+
+    public static String getTransactionId(UUID worldUid, int x, int y, int z) {
+        String uidStr = getWorldUidString(worldUid);
+        return new StringBuilder(uidStr.length() + 24)
+                .append(uidStr).append('.')
+                .append(x).append('.')
+                .append(y).append('.')
+                .append(z)
                 .toString();
+    }
+
+    public static String getTransactionId(Location location) {
+        return getTransactionId(location.getWorld().getUID(), location.getBlockX(), location.getBlockY(), location.getBlockZ());
     }
 
     public static String getTransactionId(String user, Material type, Location location) {
@@ -111,6 +124,15 @@ public final class HopperTransactionUtils {
 
     public static String getHopperPullId(Location location) {
         return "#hopper-pull" + getLoggingIdSuffix(location);
+    }
+
+    public static void synchronizeLocation(UUID worldUid, int x, int y, int z, Runnable operation) {
+        Objects.requireNonNull(operation);
+        if (worldUid == null) {
+            operation.run();
+            return;
+        }
+        synchronizeTransaction(getTransactionId(worldUid, x, y, z), operation);
     }
 
     public static void synchronizeTransaction(String transactionId, Runnable operation) {

@@ -240,6 +240,16 @@ public class CacheHandler implements Runnable {
                 ignored -> buildBoundedCache(scaledCap(32_768), 600, TimeUnit.SECONDS));
     }
 
+    public static void clearWorld(UUID worldUid) {
+        if (worldUid == null) {
+            return;
+        }
+        Cache<Long, BlockSourceEntry> removed = blockSourcesByWorld.remove(worldUid);
+        if (removed != null) {
+            removed.invalidateAll();
+        }
+    }
+
     /**
      * Records a brand-new block source (e.g., player emptying a bucket or placing sand),
      * stamping a fresh non-renewable {@code originTimestampMillis}.

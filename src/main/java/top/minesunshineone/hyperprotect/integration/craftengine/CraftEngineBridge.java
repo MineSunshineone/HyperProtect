@@ -398,6 +398,14 @@ public final class CraftEngineBridge {
         return entry.state;
     }
 
+    public static void clearWorld(UUID worldUid) {
+        if (worldUid == null) {
+            return;
+        }
+        String prefix = worldUid.toString() + ":";
+        RECENT_REPLACED_STATES.keySet().removeIf(key -> key != null && key.startsWith(prefix));
+    }
+
     private static String locationKey(Location location) {
         World world = location.getWorld();
         return (world == null ? "" : world.getUID().toString())

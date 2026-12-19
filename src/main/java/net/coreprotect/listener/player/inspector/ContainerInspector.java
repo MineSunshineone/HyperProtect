@@ -14,6 +14,7 @@ import net.coreprotect.database.statement.EntitySpawnStatement;
 import top.minesunshineone.hyperprotect.farm.MachineContainerCoalescer;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.language.Selector;
+import net.coreprotect.listener.player.InventoryChangeListener;
 import net.coreprotect.model.lookup.LookupSession;
 import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.Color;
@@ -31,6 +32,7 @@ public class ContainerInspector extends BaseInspector {
 
     private void performLocationLookup(Player player, Location location, boolean hanging) {
         if (!hanging && location != null && location.getWorld() != null) {
+            InventoryChangeListener.flushCapturedContainerTransactions(location);
             MachineContainerCoalescer.active().flushBlockLocation(location);
         }
         int rows = lookupRows(player, location);

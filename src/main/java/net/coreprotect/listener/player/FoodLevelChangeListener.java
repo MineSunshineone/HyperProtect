@@ -21,10 +21,16 @@ import org.bukkit.event.world.WorldUnloadEvent;
 
 import net.coreprotect.CoreProtect;
 import net.coreprotect.config.Config;
+import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.consumer.Queue;
 import net.coreprotect.thread.CacheHandler;
 import net.coreprotect.thread.Scheduler;
 import net.coreprotect.utility.BlockUtils;
+import net.coreprotect.utility.EntitySpawnTracking;
+import net.coreprotect.utility.HopperTransactionUtils;
+import top.minesunshineone.hyperprotect.farm.FarmControlEngine;
+import top.minesunshineone.hyperprotect.farm.MachineContainerCoalescer;
+import top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineBridge;
 
 public final class FoodLevelChangeListener implements Listener {
 
@@ -83,7 +89,18 @@ public final class FoodLevelChangeListener implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     protected void onWorldUnload(WorldUnloadEvent event) {
-        pendingCakeBites.values().removeIf(bite -> bite.before.getWorld() == event.getWorld());
+        World unloaded = event == null ? null : event.getWorld();
+        pendingCakeBites.values().removeIf(bite -> bite.before.getWorld() == unloaded);
+        if (unloaded != null) {
+            java.util.UUID worldUid = unloaded.getUID();
+            MachineContainerCoalescer.active().flushWorld(worldUid);
+            FarmControlEngine.active().onWorldUnload(unloaded.getName());
+            CacheHandler.clearWorld(worldUid);
+            ConfigHandler.populatedChunks.remove(worldUid);
+            EntitySpawnTracking.clearWorld(worldUid);
+            HopperTransactionUtils.clearWorld(worldUid);
+            CraftEngineBridge.clearWorld(worldUid);
+        }
     }
 
     @EventHandler(priority = EventPriority.MONITOR)

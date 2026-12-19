@@ -18,6 +18,33 @@ public class ChestTool {
         throw new IllegalStateException("Utility class");
     }
 
+    public static BlockFace resolveDoubleChestPartnerFace(BlockData blockData) {
+        if (!(blockData instanceof Chest) || ((Chest) blockData).getType() == Type.SINGLE) {
+            return null;
+        }
+        BlockFace blockFace = ((Directional) blockData).getFacing();
+        Type chestType = ((Chest) blockData).getType();
+        if (chestType == Type.LEFT) {
+            return switch (blockFace) {
+                case NORTH -> BlockFace.EAST;
+                case WEST -> BlockFace.NORTH;
+                case EAST -> BlockFace.SOUTH;
+                case SOUTH -> BlockFace.WEST;
+                default -> null;
+            };
+        }
+        if (chestType == Type.RIGHT) {
+            return switch (blockFace) {
+                case NORTH -> BlockFace.WEST;
+                case WEST -> BlockFace.SOUTH;
+                case EAST -> BlockFace.NORTH;
+                case SOUTH -> BlockFace.EAST;
+                default -> null;
+            };
+        }
+        return null;
+    }
+
     public static void updateDoubleChest(Block block, BlockData blockData, boolean forceValidation) {
         if (block == null || !(blockData instanceof Chest) || ((Chest) blockData).getType() == Type.SINGLE) {
             return;
@@ -25,45 +52,8 @@ public class ChestTool {
 
         Directional directional = (Directional) blockData;
         BlockFace blockFace = directional.getFacing();
-        BlockFace newFace = null;
-
         Type chestType = ((Chest) blockData).getType();
-        if (chestType == Type.LEFT) {
-            switch (blockFace) {
-                case NORTH:
-                    newFace = BlockFace.EAST;
-                    break;
-                case WEST:
-                    newFace = BlockFace.NORTH;
-                    break;
-                case EAST:
-                    newFace = BlockFace.SOUTH;
-                    break;
-                case SOUTH:
-                    newFace = BlockFace.WEST;
-                    break;
-                default:
-                    break;
-            }
-        }
-        else if (chestType == Type.RIGHT) {
-            switch (blockFace) {
-                case NORTH:
-                    newFace = BlockFace.WEST;
-                    break;
-                case WEST:
-                    newFace = BlockFace.SOUTH;
-                    break;
-                case EAST:
-                    newFace = BlockFace.NORTH;
-                    break;
-                case SOUTH:
-                    newFace = BlockFace.EAST;
-                    break;
-                default:
-                    break;
-            }
-        }
+        BlockFace newFace = resolveDoubleChestPartnerFace(blockData);
 
         if (newFace != null) {
             Type newType = (chestType == Type.LEFT) ? Type.RIGHT : Type.LEFT;
