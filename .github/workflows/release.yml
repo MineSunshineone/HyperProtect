@@ -276,13 +276,16 @@ jobs:
               jwt = json.loads(resp.read().decode("utf-8"))["token"]
           auth_headers = {"Authorization": f"HangarAuth {jwt}", "User-Agent": ua}
 
-          # 2. Skip cleanly if version already exists on Hangar
-          list_url = f"https://hangar.papermc.io/api/v1/projects/{owner}/{slug}/versions?limit=25"
-          with urllib.request.urlopen(urllib.request.Request(list_url, headers=auth_headers), timeout=30) as resp:
-              existing = {v.get("name") for v in json.loads(resp.read().decode("utf-8")).get("result", [])}
-          if version in existing:
-              print(f"Hangar version {version} already exists; skipping duplicate upload.")
-              raise SystemExit(0)
+          # 2. Skip cleanly if exact version already exists on Hangar (O(1) lookup without 25-version pagination cap)
+          ver_url = f"https://hangar.papermc.io/api/v1/projects/{owner}/{slug}/versions/{urllib.parse.quote(version, safe='')}"
+          try:
+              with urllib.request.urlopen(urllib.request.Request(ver_url, headers=auth_headers), timeout=30) as resp:
+                  if resp.status == 200:
+                      print(f"Hangar version {version} already exists; skipping duplicate upload.")
+                      raise SystemExit(0)
+          except urllib.error.HTTPError as e:
+              if e.code != 404:
+                  raise
 
           # 3. Upload multipart/form-data (versionUpload JSON + JAR binary)
           # Explicitly define pluginDependencies so Hangar does not reject CraftEngine (not hosted on Hangar)
