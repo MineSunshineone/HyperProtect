@@ -203,7 +203,10 @@ public class CoreProtectAPI extends Queue {
      * @return List of results
      */
     public List<String[]> queueLookup(Block block) {
-        return QueueLookup.performLookup(block);
+        if (isEnabled()) {
+            return QueueLookup.performLookup(block);
+        }
+        return null;
     }
 
     /**
@@ -274,7 +277,10 @@ public class CoreProtectAPI extends Queue {
      * @return List of results
      */
     public List<String[]> sessionLookup(String user, int time) {
-        return SessionLookup.performLookup(user, time);
+        if (isEnabled()) {
+            return SessionLookup.performLookup(user, time);
+        }
+        return null;
     }
 
     /**
@@ -531,6 +537,26 @@ public class CoreProtectAPI extends Queue {
             return false;
         }
 
+        long commandTime = System.currentTimeMillis() / 1000L;
+        if (ConfigHandler.isFolia && PaperAdapter.ADAPTER != null && !PaperAdapter.ADAPTER.isOwnedByCurrentRegion(player)) {
+            CoreProtect activePlugin = this.plugin != null ? this.plugin : CoreProtect.getInstance();
+            if (activePlugin == null || !activePlugin.isEnabled()) {
+                return false;
+            }
+            return Scheduler.executeEntityTask(activePlugin, player, () -> {
+                if (isEnabledForPlayer(player) && !Consumer.isPersistenceHalted()) {
+                    Location loc = player.getLocation();
+                    World w = loc == null ? null : loc.getWorld();
+                    if (w != null) {
+                        Config cfg = Config.getConfig(w);
+                        if (cfg != null && cfg.PLAYER_COMMANDS) {
+                            queuePlayerCommand(player, content, commandTime, loc);
+                        }
+                    }
+                }
+            }, null);
+        }
+
         Location location = player.getLocation();
         World world = location == null ? null : location.getWorld();
         if (world == null) {
@@ -539,7 +565,7 @@ public class CoreProtectAPI extends Queue {
 
         Config config = Config.getConfig(world);
         return config != null && config.PLAYER_COMMANDS
-                && queuePlayerCommand(player, content, System.currentTimeMillis() / 1000L, location);
+                && queuePlayerCommand(player, content, commandTime, location);
     }
 
     /**
@@ -583,6 +609,15 @@ public class CoreProtectAPI extends Queue {
     public boolean logContainerTransaction(String user, Location location) {
         if (!isEnabled() || !isValidUserAndLocation(user, location)) {
             return false;
+        }
+
+        if (isForeignFoliaRegion(location)) {
+            Location captured = location.clone();
+            return dispatchToLocationRegion(captured, () -> {
+                if (isEnabled()) {
+                    InventoryChangeListener.inventoryTransaction(user, captured, null);
+                }
+            });
         }
 
         return InventoryChangeListener.inventoryTransaction(user, location, null);
@@ -1260,10 +1295,10 @@ public class CoreProtectAPI extends Queue {
                 QueryGuard.applyDefaultTimeout(statement);
                 if (lookup == 1) {
                     // L1: Enforce safe default API row cap (10,000) even when useLimit=false to prevent OOM.
-                    if (useLimit && offset > net.coreprotect.database.LookupRaw.MAX_OFFSET_ROWS) return result;
+                    if (useLimit && (rowCount <= 0 || offset > net.coreprotect.database.LookupRaw.MAX_OFFSET_ROWS)) return result;
                     int effectiveOffset = useLimit ? Math.max(0, offset) : 0;
                     int effectiveRowCount = useLimit
-                            ? Math.min(Math.max(1, rowCount), QueryGuard.DEFAULT_API_MAX_ROWS)
+                            ? Math.min(rowCount, QueryGuard.DEFAULT_API_MAX_ROWS)
                             : QueryGuard.DEFAULT_API_MAX_ROWS;
                     result = Lookup.performPartialLookup(statement, null, uuids, restrictUsers, restrictBlocks, excludeBlocks, excludeUsers, actionList, location, argRadius, null, startTime, endTime, effectiveOffset, effectiveRowCount, restrictWorld, true);
                 }

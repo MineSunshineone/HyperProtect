@@ -762,8 +762,13 @@ public final class LookupPlanner {
                     winnersSql.append(" LIMIT ?").addInt(limitCount);
                 }
             }
-            else if (limitOffset > -1 && limitCount > -1) {
-                winnersSql.append(" LIMIT ? OFFSET ?").addInt(limitCount).addInt(limitOffset);
+            else if (limitCount > -1) {
+                if (limitOffset > -1) {
+                    winnersSql.append(" LIMIT ? OFFSET ?").addInt(limitCount).addInt(limitOffset);
+                }
+                else {
+                    winnersSql.append(" LIMIT ?").addInt(limitCount);
+                }
             }
             return new Plan(prependNearCandidateCte(winnersSql.build(), ctx), e2HydrationTables, joinRollbackOuter, resolvedMetaColumn);
         }
@@ -783,7 +788,7 @@ public final class LookupPlanner {
             }
         }
 
-        boolean hasLimit = useKeyset || (limitOffset > -1 && limitCount > -1);
+        boolean hasLimit = useKeyset || limitCount > -1;
         if (hasLimit || !willWrapOuter) {
             assembled.append(queryOrder);
         }
@@ -795,8 +800,13 @@ public final class LookupPlanner {
                 assembled.append(" LIMIT ?").addInt(limitCount);
             }
         }
-        else if (limitOffset > -1 && limitCount > -1) {
-            assembled.append(" LIMIT ? OFFSET ?").addInt(limitCount).addInt(limitOffset);
+        else if (limitCount > -1) {
+            if (limitOffset > -1) {
+                assembled.append(" LIMIT ? OFFSET ?").addInt(limitCount).addInt(limitOffset);
+            }
+            else {
+                assembled.append(" LIMIT ?").addInt(limitCount);
+            }
         }
 
         BoundSql finalSql = assembled.build();
