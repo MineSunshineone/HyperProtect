@@ -9,6 +9,7 @@ import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.Color;
 import net.coreprotect.utility.VersionUtils;
 import net.coreprotect.utility.ErrorReporter;
+import top.minesunshineone.hyperprotect.runtime.BuildMetadata;
 
 /**
  * Service responsible for checking compatibility of Minecraft, Java versions,

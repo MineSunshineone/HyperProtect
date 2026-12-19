@@ -31,13 +31,13 @@ import top.minesunshineone.hyperprotect.integration.craftengine.CraftEngineProvi
 import top.minesunshineone.hyperprotect.status.StatusDetails;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.patch.Patch;
-import net.coreprotect.services.BuildMetadata;
 import net.coreprotect.services.CoreProtectRuntime;
 import net.coreprotect.services.UpdateCheckService;
 import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.Color;
 import net.coreprotect.utility.ErrorReporter;
 import net.coreprotect.utility.OperationTiming;
+import top.minesunshineone.hyperprotect.runtime.BuildMetadata;
 
 public class StatusCommand {
 
