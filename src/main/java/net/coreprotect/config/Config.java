@@ -18,8 +18,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.CancellationException;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 
 import org.bukkit.Bukkit;
@@ -29,9 +27,7 @@ import org.bukkit.World;
 
 import net.coreprotect.CoreProtect;
 import net.coreprotect.command.parser.TimeParser;
-import net.coreprotect.consumer.Consumer;
 import net.coreprotect.database.TablePrefix;
-import net.coreprotect.thread.Scheduler;
 import net.coreprotect.utility.VersionUtils;
 
 public class Config {
@@ -852,44 +848,15 @@ public class Config {
         applyParsedConfig(loadFiles(configFolder, ConfigFile.CONFIG));
     }
 
-    // this should only be called on the main thread
     private static void parseConfig(final Map<String, byte[]> data) {
-        if (!Bukkit.isPrimaryThread()) {
-            // we call reloads asynchronously
-            // for now this solution is good enough to ensure we only modify on the main thread
-            final CompletableFuture<Void> complete = new CompletableFuture<>();
-            final CompletableFuture<Void> shutdown = Consumer.databaseReloadShutdownSignal();
-
-            Scheduler.runTask(CoreProtect.getInstance(), () -> {
-                if (shutdown.isDone()) {
-                    return;
-                }
-                try {
-                    applyParsedConfig(data);
-                }
-                catch (final Throwable thr) {
-                    if (thr instanceof ThreadDeath) {
-                        throw (ThreadDeath) thr;
-                    }
-                    complete.completeExceptionally(thr);
-                    return;
-                }
-                complete.complete(null);
-            });
-
-            CompletableFuture.anyOf(complete, shutdown).join();
-            if (!complete.isDone()) {
-                complete.cancel(false);
-                throw new CancellationException("Configuration reload cancelled for shutdown");
-            }
-            complete.join();
-            return;
-        }
-
-        applyParsedConfig(data);
+        ConfigHandler.supplyOnPrimaryThread(() -> prepareConfig(data), Runnable::run);
     }
 
     static void applyParsedConfig(final Map<String, byte[]> data) {
+        prepareConfig(data).run();
+    }
+
+    private static Runnable prepareConfig(final Map<String, byte[]> data) {
         final Config newGlobal = new Config();
         // we need to load global first since it is used for config defaults
         final byte[] defaultData = data.get("config");
@@ -931,12 +898,14 @@ public class Config {
             worldConfigs.putIfAbsent(worldName, config);
         }
 
-        global = newGlobal;
-        // Replace entries instead of clearing first, so a configured world never reads the global config mid reload
-        EXACT_CONFIG_BY_WORLD_NAME.putAll(exactWorldConfigs);
-        EXACT_CONFIG_BY_WORLD_NAME.keySet().retainAll(exactWorldConfigs.keySet());
-        CONFIG_BY_WORLD_NAME.putAll(worldConfigs);
-        CONFIG_BY_WORLD_NAME.keySet().retainAll(worldConfigs.keySet());
+        return () -> {
+            global = newGlobal;
+            // Replace entries instead of clearing first, so a configured world never reads the global config mid reload
+            EXACT_CONFIG_BY_WORLD_NAME.putAll(exactWorldConfigs);
+            EXACT_CONFIG_BY_WORLD_NAME.keySet().retainAll(exactWorldConfigs.keySet());
+            CONFIG_BY_WORLD_NAME.putAll(worldConfigs);
+            CONFIG_BY_WORLD_NAME.keySet().retainAll(worldConfigs.keySet());
+        };
     }
 
     public void addMissingOptions(final File file) throws IOException {

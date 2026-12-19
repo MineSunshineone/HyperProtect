@@ -45,6 +45,7 @@ public final class ConfigCleanup {
         List<String> pendingComments = new ArrayList<>();
         boolean lastBlank = false;
         boolean changed = false;
+        boolean keepingParentBlock = true;
 
         for (String line : lines) {
             String trimmed = line.trim();
@@ -65,15 +66,30 @@ public final class ConfigCleanup {
                 continue;
             }
 
+            int indent = leadingIndent(line);
             String key = parseKey(line);
             if (key == null) {
+                if (indent > 0 && !keepingParentBlock) {
+                    pendingComments.clear();
+                    changed = true;
+                    continue;
+                }
                 flushComments(pendingComments, output, lastBlank);
                 output.add(line);
                 lastBlank = false;
                 continue;
             }
 
-            if (normalizedAllowed.contains(key)) {
+            boolean keep;
+            if (indent == 0) {
+                keep = normalizedAllowed.contains(key);
+                keepingParentBlock = keep;
+            }
+            else {
+                keep = keepingParentBlock || normalizedAllowed.contains(key);
+            }
+
+            if (keep) {
                 flushComments(pendingComments, output, lastBlank);
                 output.add(line);
                 lastBlank = false;
@@ -136,6 +152,14 @@ public final class ConfigCleanup {
         output.addAll(pendingComments);
         pendingComments.clear();
         return false;
+    }
+
+    private static int leadingIndent(String line) {
+        int i = 0;
+        while (i < line.length() && Character.isWhitespace(line.charAt(i))) {
+            i++;
+        }
+        return i;
     }
 
     private static String parseKey(String line) {

@@ -32,7 +32,6 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
@@ -101,6 +100,7 @@ import top.minesunshineone.hyperprotect.database.postgres.PostgresSchema;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresTuningGenerator;
 import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
 import top.minesunshineone.hyperprotect.farm.FarmControlEngine;
+import top.minesunshineone.hyperprotect.runtime.PrimaryThreadCall;
 
 public class ConfigHandler {
 
@@ -1189,32 +1189,36 @@ public class ConfigHandler {
         return new ServerStateSnapshot(captureOnlinePlayers(), captureWorldNames());
     }
 
+    private static final ThreadLocal<Boolean> ENABLE_THREAD = new ThreadLocal<>();
+
+    public static boolean isGlobalPrimaryThread() {
+        if (Bukkit.getServer() == null || Boolean.TRUE.equals(ENABLE_THREAD.get())) {
+            return true;
+        }
+        if (!isFolia) {
+            return Bukkit.isPrimaryThread();
+        }
+        try {
+            return Bukkit.isGlobalTickThread();
+        }
+        catch (NoSuchMethodError | UnsupportedOperationException ignored) {
+            return false;
+        }
+    }
+
     private static <T> T supplyOnPrimaryThread(Supplier<T> supplier) {
-        if (Bukkit.isPrimaryThread()) {
-            return supplier.get();
+        return supplyOnPrimaryThread(supplier, ignored -> {});
+    }
+
+    static <T> T supplyOnPrimaryThread(Supplier<T> prepare, java.util.function.Consumer<T> publish) {
+        if (isGlobalPrimaryThread()) {
+            T value = prepare.get();
+            publish.accept(value);
+            return value;
         }
-        final CompletableFuture<T> complete = new CompletableFuture<>();
-        final CompletableFuture<Void> shutdown = Consumer.databaseReloadShutdownSignal();
-        Scheduler.runTask(CoreProtect.getInstance(), () -> {
-            if (shutdown.isDone()) {
-                return;
-            }
-            try {
-                complete.complete(supplier.get());
-            }
-            catch (Throwable throwable) {
-                if (throwable instanceof ThreadDeath) {
-                    throw (ThreadDeath) throwable;
-                }
-                complete.completeExceptionally(throwable);
-            }
-        });
-        CompletableFuture.anyOf(complete, shutdown).join();
-        if (!complete.isDone()) {
-            complete.cancel(false);
-            throw new CancellationException("Configuration reload cancelled for shutdown");
-        }
-        return complete.join();
+        var call = new PrimaryThreadCall<>(Consumer.databaseReloadShutdownSignal(), prepare, publish);
+        Scheduler.scheduleSyncDelayedTask(CoreProtect.getInstance(), call, call::retire, null, 0);
+        return call.await(15, java.util.concurrent.TimeUnit.SECONDS);
     }
 
     private static void runOnPrimaryThread(Runnable task) {
@@ -2791,7 +2795,7 @@ public class ConfigHandler {
     }
 
     public static boolean loadWorlds(Statement statement) {
-        if (Bukkit.isPrimaryThread()) {
+        if (isGlobalPrimaryThread()) {
             return loadWorlds(statement, captureWorldNames());
         }
         return loadWorldsFromDatabase(statement);
@@ -2907,6 +2911,19 @@ public class ConfigHandler {
     }
 
     public static boolean performInitialization(boolean startup) {
+        if (!startup || !isFolia) return initializeStorage(startup);
+        // During Folia onEnable the global scheduler has not started ticking. Only the
+        // synchronous enable thread may initialize directly; reloads still use the scheduler.
+        ENABLE_THREAD.set(true);
+        try {
+            return initializeStorage(true);
+        }
+        finally {
+            ENABLE_THREAD.remove();
+        }
+    }
+
+    private static boolean initializeStorage(boolean startup) {
         boolean databaseCutoverStarted = false;
         ServerStateSnapshot snapshot;
         ReloadSnapshot preReloadSnapshot = (!startup) ? captureReloadSnapshot() : null;

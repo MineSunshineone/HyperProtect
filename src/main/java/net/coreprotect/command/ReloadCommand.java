@@ -54,7 +54,7 @@ public class ReloadCommand {
                         claim.close();
                         timing.finish();
                     }
-                }).start();
+                }, "HyperProtect-Reload").start();
             }
             catch (RuntimeException | Error e) {
                 claim.close();
