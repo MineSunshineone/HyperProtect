@@ -6,7 +6,7 @@
   <a href="https://github.com/MineSunshineone/HyperProtect/actions/workflows/build.yml"><img src="https://github.com/MineSunshineone/HyperProtect/actions/workflows/build.yml/badge.svg" alt="CI" /></a>
   <a href="https://bstats.org/plugin/bukkit/HyperProtect/35912"><img src="https://img.shields.io/bstats/servers/35912?label=bStats%20Servers&color=3b82f6" alt="bStats Servers" /></a>
   <a href="https://github.com/MineSunshineone/HyperProtect/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Artistic--2.0-blue.svg" alt="Artistic License 2.0" /></a>
-  <img src="https://img.shields.io/badge/Paper%20%2F%20Folia-1.21%E2%80%9326.4-orange" alt="Paper & Folia 1.21-26.4" />
+  <img src="https://img.shields.io/badge/Paper%20%2F%20Folia-1.21%E2%80%9326.4.1-orange" alt="Paper & Folia 1.21-26.4.1" />
   <a href="https://qm.qq.com/q/3XXJQfqu2Q"><img src="https://img.shields.io/badge/QQ%20%E4%BA%A4%E6%B5%81%E7%BE%A4-1064723125-12B7F5?logo=tencentqq&logoColor=white" alt="QQ 交流群 1064723125" /></a>
 </p>
 
@@ -27,7 +27,7 @@
 
 ---
 
-**HyperProtect** 是面向现代 **Paper / Purpur / Folia 1.21–26.4** 服务端的高性能 [CoreProtect](https://github.com/PlayPro/CoreProtect) 社区分支，原生支持 **PostgreSQL 17 + TimescaleDB (Hypercore)**、**PostgreSQL 17 原生声明式分区**、**MySQL 8+**，并提供零 NMS **CraftEngine** 联动与完整中文体验。
+**HyperProtect** 是面向现代 **Paper / Purpur / Folia 1.21–26.4.1** 服务端的高性能 [CoreProtect](https://github.com/PlayPro/CoreProtect) 社区分支，原生支持 **PostgreSQL 17 + TimescaleDB (Hypercore)**、**PostgreSQL 17 原生声明式分区**、**MySQL 8+**，并提供零 NMS **CraftEngine** 联动与完整中文体验。
 
 > **与 CoreProtect 功能 100% 一致**：完整保留所有命令（`/co`、`/hp`）、权限（`coreprotect.*` / `hyperprotect.*`）、`CoreProtectAPI` 及全部日志与回滚功能（高噪声项仅默认关闭，可随时在 `config.yml` 开启；旧版 SQLite 已替换为 PostgreSQL / TimescaleDB / MySQL）。
 >
@@ -38,8 +38,8 @@
 - **100% 无缝替代 CoreProtect**：保留 `provides: [CoreProtect]`、`net.coreprotect.CoreProtectAPI`、所有 `/co` 与 `/hp` 命令及 `coreprotect.*` / `hyperprotect.*` 权限，所有依赖 CoreProtectAPI 的第三方插件可直接无缝联动。
 - **现代高性能存储引擎**：原生支持 **PostgreSQL 17 + TimescaleDB**（Hypercore 列式压缩、128×128 空间网格索引、追加写事件表配合独立 `hp_rollback_state`、按条件使用 `drop_chunks` 清理过期块）、**PostgreSQL 17** 原生分区表，以及 **MySQL 8+** 兼容。
 - **高吞吐低占用写入管线**：有界多生产者队列与异步磁盘溢写、按堆内存自适应的预算管理（`memory.profile: auto`）、二进制 `COPY` / `UNNEST` 批量写入、LZ4 二进制编码与 SHA-256 元数据/头颅去重。
-- **Paper 与 Folia 1.21–26.4 原生适配**：区域安全的异步查询、游标分页与直达跳页、6 ms 协作式 Folia 区域分片回滚，完整覆盖 1.21–26.4 全部方块与实体。
-- **零 NMS CraftEngine 与 WorldEdit 联动**：软依赖支持 **CraftEngine** 自定义方块、家具、物品及本地化中文名称，完整兼容 **WorldEdit / FAWE** 操作记录。
+- **Paper 与 Folia 1.21–26.4.1 原生适配**：区域安全的异步查询、游标分页与直达跳页、6 ms 协作式 Folia 区域分片回滚，完整覆盖 1.21–26.4.1 全部方块与实体。
+- **零 NMS CraftEngine 与 WorldEdit 联动**：软依赖支持 **CraftEngine `26.5–26.12+`** 自定义方块、家具、物品及本地化中文名称，完整兼容 **WorldEdit `7.3+` / FAWE `2.11+`** 操作记录。
 - **智能默认配置与 `x9999` 容器合并**：默认开启生产级防刷屏策略，支持红石机器容器高频交互 `x9999` 智能合并（贵重/带 NBT/自定义物品保持精确逐条记录），保留经典 `#tnt` / `#creeper` / `#bed` 爆炸归因。
 - **在线无痛迁移工具**：内置 `/hp migrate`，可将旧版 CoreProtect MySQL 数据流式迁移至 PostgreSQL / TimescaleDB，支持断点续传与可选噪声过滤。
 - **中文优先与多语言体验**：内置 `zh-cn` / `zh-tw` / `en` 离线语言包、Adventure 原生可翻译组件、可点击分页、中文参数别名（如 `t:7天`、`a:容器`、`b:橡木楼梯`），更新检查直接对接 Modrinth。
@@ -86,8 +86,8 @@
 
 ## 运行要求与快速开始
 
-- **服务端**：Paper、Purpur 或 Folia **1.21 – 26.4**
-- **Java 运行环境**：**Java 21+**
+- **服务端**：Paper、Purpur 或 Folia **1.21 – 26.4.1**
+- **Java 运行环境**：**Java 21+**（Minecraft 26.x 服务端需 Java 25+）
 - **数据库**：**PostgreSQL 17 + TimescaleDB + `pg_trgm`**（**强烈推荐，默认模式**）、**PostgreSQL 17** 或 **MySQL 8+**
 
 > **强烈推荐**：为了让所有服主获得最极致的存储压缩率（Hypercore 列存压缩）与查询/模糊搜索性能，**强烈推荐在 PostgreSQL 服务端安装 `timescaledb` 与 `pg_trgm` 扩展**。TimescaleDB 为 PostgreSQL 服务端原生扩展，需由服主先在数据库宿主机上安装并重启 PostgreSQL：
@@ -134,6 +134,14 @@ Hey Claude, help me migrate my HyperProtect PostgreSQL 17 database to TimescaleD
    - 在维护窗口设置 `timescaledb-index-maintenance: true` 后执行 `/hp reload` 或重启。后台任务检查当前数据库、schema 和表前缀的缺失及旧版索引。索引操作可能阻塞写入：等锁超时 5 秒，单条语句超时 60 秒。检查日志后将开关改回 `false` 并重载，避免后续重复启动维护。
    - 要求 TimescaleDB ≥ 2.18 且已确认锁容量充足。检查或升级失败时，排除原因后在维护窗口再次重载；已有原生 PG17 分区的数据库仍保持原生模式。
 
+## 增强兼容
+
+| 插件 | 支持版本范围 | 说明 |
+| :--- | :--- | :--- |
+| **CraftEngine** | `26.5 – 26.12+` | 自定义方块、家具、物品、虚拟容器及中文名联动；旧版 `0.0.x` 自动安全降级 |
+| **WorldEdit** | `7.3+` | 完整记录选区修改与方块实体数据（最低 API 校验 `7.1+`） |
+| **FastAsyncWorldEdit (FAWE)** | `2.11+` | 异步批处理记录（2.x 系列，编译基线 `2.15.0`） |
+
 ## 常用命令与检查器
 
 所有命令均同时支持 `/hp`、`/hyperprotect`、`/co`、`/core`、`/coreprotect`（完整说明见 [docs/commands.md](docs/commands.md)）：
@@ -157,7 +165,7 @@ HyperProtect 使用 [bStats](https://bstats.org/plugin/bukkit/HyperProtect/35912
 
 ## 从源码构建
 
-由于依赖 `paper-api:26.4.build.57-alpha`，编译需要 **JDK 25**（通过 `--release 21` 输出 **Java 21** 字节码，可在 Java 21+ / 25 服务端运行）：
+由于依赖 `paper-api:26.4.1.build.81-alpha`，编译需要 **JDK 25**（通过 `--release 21` 输出 **Java 21** 字节码，可在 Java 21+ / 25 服务端运行）：
 
 ```bash
 mvn test     # 运行单元测试

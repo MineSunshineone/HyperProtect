@@ -135,7 +135,7 @@ public class ConfigHandler {
     public static final String JAVA_VERSION = "21.0";
     public static final String MINECRAFT_VERSION = "1.21";
     public static final String PATCH_VERSION = "26.12.10";
-    public static final String LATEST_VERSION = "26.4";
+    public static final String LATEST_VERSION = "26.4.1";
     public static String path = "plugins/CoreProtect/";
     public static String host = "127.0.0.1";
     public static int port = 3306;

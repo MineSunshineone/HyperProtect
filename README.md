@@ -6,7 +6,7 @@
   <a href="https://github.com/MineSunshineone/HyperProtect/actions/workflows/build.yml"><img src="https://github.com/MineSunshineone/HyperProtect/actions/workflows/build.yml/badge.svg" alt="CI" /></a>
   <a href="https://bstats.org/plugin/bukkit/HyperProtect/35912"><img src="https://img.shields.io/bstats/servers/35912?label=bStats%20Servers&color=3b82f6" alt="bStats Servers" /></a>
   <a href="https://github.com/MineSunshineone/HyperProtect/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Artistic--2.0-blue.svg" alt="Artistic License 2.0" /></a>
-  <img src="https://img.shields.io/badge/Paper%20%2F%20Folia-1.21%E2%80%9326.4-orange" alt="Paper & Folia 1.21-26.4" />
+  <img src="https://img.shields.io/badge/Paper%20%2F%20Folia-1.21%E2%80%9326.4.1-orange" alt="Paper & Folia 1.21-26.4.1" />
   <a href="https://qm.qq.com/q/3XXJQfqu2Q"><img src="https://img.shields.io/badge/QQ%20Group-1064723125-12B7F5?logo=tencentqq&logoColor=white" alt="QQ Group 1064723125" /></a>
 </p>
 
@@ -27,7 +27,7 @@
 
 ---
 
-**HyperProtect** is a high-performance, drop-in fork of [CoreProtect](https://github.com/PlayPro/CoreProtect) built for modern **Paper / Purpur / Folia 1.21–26.4** servers, powered by **PostgreSQL 17 + TimescaleDB (Hypercore)**, **native PostgreSQL 17 partitioning**, **MySQL 8+**, and zero-NMS **CraftEngine** integration.
+**HyperProtect** is a high-performance, drop-in fork of [CoreProtect](https://github.com/PlayPro/CoreProtect) built for modern **Paper / Purpur / Folia 1.21–26.4.1** servers, powered by **PostgreSQL 17 + TimescaleDB (Hypercore)**, **native PostgreSQL 17 partitioning**, **MySQL 8+**, and zero-NMS **CraftEngine** integration.
 
 > **100% CoreProtect Feature Parity**: Retains all CoreProtect commands (`/co`, `/hp`), permissions (`coreprotect.*` & `hyperprotect.*`), `CoreProtectAPI`, and logging/rollback features (high-noise loggers are off by default in `config.yml` and can be re-enabled anytime; legacy SQLite is replaced by PostgreSQL / TimescaleDB / MySQL).
 >
@@ -38,8 +38,8 @@
 - **Complete CoreProtect Drop-in Compatibility**: Keeps `provides: [CoreProtect]`, `net.coreprotect.CoreProtectAPI`, all `/co` & `/hp` commands, and `coreprotect.*` + `hyperprotect.*` permissions so third-party plugins work without modification.
 - **Modern Storage Backends**: Native **PostgreSQL 17 + TimescaleDB** (Hypercore columnar compression, 128×128 spatial grid pruning, append-only event tables with separate `hp_rollback_state`, `drop_chunks` for eligible expired chunks), **PostgreSQL 17** declarative partitioning, and **MySQL 8+** compatibility.
 - **High-Throughput, Low-Footprint Pipeline**: Bounded MPSC queue with asynchronous disk spill, proportional heap-aware memory budgets (`memory.profile: auto`), binary `COPY` / `UNNEST` batching, LZ4 binary codecs, and SHA-256 metadata/skull deduplication.
-- **Paper & Folia 1.21–26.4 Native**: Region-safe async lookups, keyset pagination with direct page jumps, cooperative 6 ms Folia region-scheduled rollbacks, and full 1.21–26.4 block/entity coverage.
-- **Zero-NMS CraftEngine & WorldEdit**: Soft-depend integration for **CraftEngine** custom blocks, furniture, items, and localized names, plus **WorldEdit / FAWE** logging.
+- **Paper & Folia 1.21–26.4.1 Native**: Region-safe async lookups, keyset pagination with direct page jumps, cooperative 6 ms Folia region-scheduled rollbacks, and full 1.21–26.4.1 block/entity coverage.
+- **Zero-NMS CraftEngine & WorldEdit**: Soft-depend integration for **CraftEngine `26.5–26.12+`** custom blocks, furniture, items, and localized names, plus **WorldEdit `7.3+` / FAWE `2.11+`** logging.
 - **Smart Defaults & `x9999` Coalescing**: Optional `x9999` bulk machine-container merging while keeping valuable/NBT/custom items exact, plus classic `#tnt`/`#creeper`/`#bed` explosion attribution.
 - **Online CoreProtect Migration**: Built-in `/hp migrate` streams legacy CoreProtect MySQL databases directly into PostgreSQL/TimescaleDB with checkpoint resume and optional noise filtering.
 - **Localization and Update Checks**: Built-in `en` / `zh-cn` / `zh-tw` localization, Adventure native translatable components, clickable pagination, and Modrinth update notifications.
@@ -86,8 +86,8 @@ Traditional CoreProtect deployments on MySQL/SQLite suffer from massive single-t
 
 ## Requirements & Quick Start
 
-- **Server**: Paper, Purpur, or Folia **1.21 – 26.4**
-- **Java**: **Java 21+** runtime
+- **Server**: Paper, Purpur, or Folia **1.21 – 26.4.1**
+- **Java**: **Java 21+** runtime (Java 25+ for Minecraft 26.x servers)
 - **Database**: **PostgreSQL 17 + TimescaleDB + `pg_trgm`** (**strongly recommended, default**), **PostgreSQL 17**, or **MySQL 8+**
 
 > **Strongly Recommended**: Install both the **`timescaledb`** and **`pg_trgm`** PostgreSQL extensions for maximum storage compression (Hypercore columnstore) and query/text-search performance. Because TimescaleDB is a native PostgreSQL server extension, install it on your PostgreSQL host first and restart PostgreSQL:
@@ -134,6 +134,14 @@ Hey Claude, help me migrate my HyperProtect PostgreSQL 17 database to TimescaleD
    - During a maintenance window set `timescaledb-index-maintenance: true` and run `/hp reload` (or restart). The worker checks the **active** database/schema/prefix for missing and legacy indexes. Index DDL may block writes; the lock timeout is 5 seconds and the per-statement timeout is 60 seconds. Inspect warnings, then set the option back to `false` and reload to prevent future runs.
    - Requires TimescaleDB ≥ 2.18 and verified, sufficient lock capacity. If a check or build fails, correct the cause and repeat during a maintenance window; an existing native PG17 partition layout stays native.
 
+## Enhanced Compatibility
+
+| Plugin | Supported Versions | Notes |
+| :--- | :--- | :--- |
+| **CraftEngine** | `26.5 – 26.12+` | Custom blocks, furniture, items, virtual containers, and localized names; legacy `0.0.x` safely degrades to no-op |
+| **WorldEdit** | `7.3+` | Edit session and block-entity logging (minimum API check `7.1+`) |
+| **FastAsyncWorldEdit (FAWE)** | `2.11+` | Async batch processor logging (2.x line; built against `2.15.0`) |
+
 ## Commands & Inspector
 
 Commands accept `/hp`, `/hyperprotect`, `/co`, `/core`, or `/coreprotect` (full reference in [docs/commands.md](https://github.com/MineSunshineone/HyperProtect/blob/main/docs/commands.md)).
@@ -157,7 +165,7 @@ HyperProtect uses [bStats](https://bstats.org/plugin/bukkit/HyperProtect/35912) 
 
 ## Building
 
-Requires **JDK 25** to compile against `paper-api:26.4.build.57-alpha` (`--release 21` outputs **Java 21** bytecode, compatible with Java 21+ / 25 servers):
+Requires **JDK 25** to compile against `paper-api:26.4.1.build.81-alpha` (`--release 21` outputs **Java 21** bytecode, compatible with Java 21+ / 25 servers):
 
 ```bash
 mvn test     # Run unit tests

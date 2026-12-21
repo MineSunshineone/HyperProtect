@@ -53,7 +53,6 @@ import net.momirealms.craftengine.core.item.ItemDefinition;
 import net.momirealms.craftengine.core.item.processor.CustomNameProcessor;
 import net.momirealms.craftengine.core.item.processor.ItemNameProcessor;
 import net.momirealms.craftengine.core.item.processor.ItemProcessor;
-import net.momirealms.craftengine.core.item.processor.NetworkItemProcessor;
 import net.momirealms.craftengine.core.item.processor.OverwritableItemNameProcessor;
 import net.momirealms.craftengine.core.plugin.locale.ClientLangData;
 import net.momirealms.craftengine.core.plugin.locale.ServerLangData;
@@ -64,7 +63,7 @@ import net.momirealms.craftengine.core.world.CEWorld;
 import net.momirealms.craftengine.core.world.WorldPosition;
 
 /**
- * CraftEngine 26.11 provider implementation.
+ * CraftEngine 26.5+ provider implementation (verified through 26.12).
  *
  * <p>Only this class and {@link CraftEngineListener} are permitted to import
  * {@code net.momirealms.craftengine.*}. Zero NMS and zero {@code net.momirealms.craftengine.libraries.*}
@@ -82,6 +81,8 @@ public final class CraftEngineHook implements CraftEngineProvider {
     private static final Field DISPLAY_SAVED_ITEM_FIELD = findField(DisplayItemFurnitureController.class, "savedItem");
     private static final Field DISPLAY_BEHAVIOR_FIELD = findField(DisplayItemFurnitureController.class, "behavior");
     private static final Field OVERWRITABLE_MODIFIER_FIELD = findField(OverwritableItemNameProcessor.class, "modifier");
+    private static final Method CLIENT_BOUND_PROCESSORS_METHOD = findMethod(ItemDefinition.class, "clientBoundProcessors");
+    private static volatile boolean legacyStorageWorldLookup;
 
     private volatile CraftEngineLocaleSnapshot localeSnapshot = CraftEngineLocaleSnapshot.EMPTY;
     private volatile LoadedCounts loadedCounts = LoadedCounts.EMPTY;
@@ -94,6 +95,15 @@ public final class CraftEngineHook implements CraftEngineProvider {
             Field field = owner.getDeclaredField(name);
             field.setAccessible(true);
             return field;
+        }
+        catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Method findMethod(Class<?> owner, String name) {
+        try {
+            return owner.getMethod(name);
         }
         catch (Throwable ignored) {
             return null;
@@ -225,7 +235,7 @@ public final class CraftEngineHook implements CraftEngineProvider {
             return false;
         }
         try {
-            return CraftEngineBlocks.place(location, state, UpdateFlags.UPDATE_CLIENTS | UpdateFlags.UPDATE_KNOWN_SHAPE, false, false);
+            return CraftEngineBlocks.place(location, state, UpdateFlags.UPDATE_CLIENTS | UpdateFlags.UPDATE_KNOWN_SHAPE, false);
         }
         catch (Throwable e) {
             ErrorReporter.report(e);
@@ -523,7 +533,7 @@ public final class CraftEngineHook implements CraftEngineProvider {
             return null;
         }
         try {
-            CEWorld ceWorld = BukkitWorldManager.instance().getStorageWorld(block.getWorld());
+            CEWorld ceWorld = resolveStorageWorld(block.getWorld());
             if (ceWorld == null) {
                 return null;
             }
@@ -546,7 +556,7 @@ public final class CraftEngineHook implements CraftEngineProvider {
 
     private boolean markBlockEntityChanged(Block block) {
         try {
-            CEWorld ceWorld = BukkitWorldManager.instance().getStorageWorld(block.getWorld());
+            CEWorld ceWorld = resolveStorageWorld(block.getWorld());
             if (ceWorld == null) {
                 return false;
             }
@@ -560,6 +570,19 @@ public final class CraftEngineHook implements CraftEngineProvider {
         catch (Throwable ignored) {
         }
         return false;
+    }
+
+    private static CEWorld resolveStorageWorld(World world) {
+        if (!legacyStorageWorldLookup) {
+            try {
+                return BukkitWorldManager.instance().getStorageWorld(world);
+            }
+            catch (NoSuchMethodError ignored) {
+                legacyStorageWorldLookup = true;
+            }
+        }
+        net.momirealms.craftengine.core.world.World adapted = BukkitAdaptor.adapt(world);
+        return adapted == null ? null : adapted.storageWorld();
     }
 
     BukkitFurniture findFurnitureAtBlock(Block block) {
@@ -816,7 +839,7 @@ public final class CraftEngineHook implements CraftEngineProvider {
             if (translationManager != null && translationManager.clientLangData() != null) {
                 zhClientLang = translationManager.clientLangData().get("zh_cn");
             }
-            Map<String, ServerLangData> serverLangData = translationManager == null ? Collections.emptyMap() : translationManager.serverLangData();
+            Map<String, ServerLangData> serverLangData = readServerLangData(translationManager);
 
             CraftEngineLocaleSnapshot.Builder builder = CraftEngineLocaleSnapshot.builder();
 
@@ -959,35 +982,44 @@ public final class CraftEngineHook implements CraftEngineProvider {
         }
     }
 
-    private String extractItemNameTemplate(ItemDefinition def) {
+    String extractItemNameTemplate(ItemDefinition def) {
         if (def == null) {
             return null;
         }
-        String found = findNameInProcessors(def.clientBoundProcessors());
-        if (found != null) {
-            return found;
-        }
-        return findNameInProcessors(def.processors());
+        String found = findNameInProcessors(readClientBoundProcessors(def));
+        return found != null ? found : findNameInProcessors(def.processors());
     }
 
-    private String findNameInProcessors(ItemProcessor[] processors) {
+    static Map<String, ServerLangData> readServerLangData(TranslationManager translationManager) {
+        if (translationManager == null) {
+            return Collections.emptyMap();
+        }
+        try {
+            Map<String, ServerLangData> data = translationManager.serverLangData();
+            return data == null ? Collections.emptyMap() : data;
+        }
+        catch (NoSuchMethodError ignored) {
+            return Collections.emptyMap();
+        }
+    }
+
+    private static Object[] readClientBoundProcessors(ItemDefinition def) {
+        if (CLIENT_BOUND_PROCESSORS_METHOD == null) {
+            return null;
+        }
+        try {
+            return (Object[]) CLIENT_BOUND_PROCESSORS_METHOD.invoke(def);
+        }
+        catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private String findNameInProcessors(Object[] processors) {
         if (processors == null) {
             return null;
         }
-        for (ItemProcessor processor : processors) {
-            String name = extractProcessorName(processor);
-            if (name != null) {
-                return name;
-            }
-        }
-        return null;
-    }
-
-    private String findNameInProcessors(NetworkItemProcessor[] processors) {
-        if (processors == null) {
-            return null;
-        }
-        for (NetworkItemProcessor processor : processors) {
+        for (Object processor : processors) {
             String name = extractProcessorName(processor);
             if (name != null) {
                 return name;
