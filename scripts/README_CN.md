@@ -13,6 +13,20 @@
 
 ---
 
+## 快速入口：只在原生 PostgreSQL 转 TimescaleDB 时使用
+
+**只更新插件就不用运行脚本。** 需要转换时，保留同一版本的 `scripts/` 目录，在仓库根目录用 `psql` 连接目标库（下例库名为 `hyperprotect`）。默认仅检查，不移动数据。先用新版插件在原生模式启动一次完成回填，停服并备份，确认数据库已安装兼容的 TimescaleDB。
+
+```sh
+psql -X -d hyperprotect -f scripts/migrate-timescaledb.psql
+# 确认数据库、schema、前缀正确且显示 9 张原生事件表后：
+psql -X -d hyperprotect -v step=prepare -f scripts/migrate-timescaledb.psql
+# 改为 database-type: timescaledb，在维护模式启动一次，确认超表创建后再次停服。
+psql -X -d hyperprotect -v step=copy -f scripts/migrate-timescaledb.psql
+```
+
+自定义目标时，检查和准备命令加 `-v schema=游戏库模式名 -v prefix=co_`，复制时直接读取备份清单。若自定义备份名，所有步骤均加同一个 `-v backup=备份模式名`。复制中断可重跑 `copy`；`restore_jobs` 只恢复调度。备份默认保留。核对历史记录并再次停服后，才可选择 `-v step=drop_verified_backup`。不要加 `-1`，不要与其他写入、迁移或清理并行。下文是各步骤的说明与独立 SQL 用法，不需要重复执行。
+
 ## 第一步：安装 TimescaleDB（如尚未安装）
 
 TimescaleDB 为 PostgreSQL 服务端原生扩展，需先在数据库宿主机安装并加入 `shared_preload_libraries` 后重启 PostgreSQL：

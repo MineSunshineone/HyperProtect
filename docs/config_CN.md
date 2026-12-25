@@ -6,7 +6,7 @@
 
 ## 数据库存储
 
-HyperProtect 支持 `timescaledb`（新安装的默认值）、`postgresql` 和 `mysql`，不提供嵌入式数据库。在 `timescaledb` 模式下，插件启动时会尝试启用 `timescaledb` 和 `pg_trgm`。如果 TimescaleDB 不可用，或目标库已经存在原生 PG17 分区表（例如之前因扩展不可用而回退建表），插件会使用原生 PostgreSQL 17 分区，并在启动日志和 `/hp status` 中提示。连接参数见[默认配置](../src/main/resources/config.yml)，从 PG17 迁移到 TimescaleDB 请参阅[迁移指南](../scripts/README_CN.md)。
+HyperProtect 支持 `timescaledb`（新安装的默认值，支持 TimescaleDB `2.17–2.32+`；PostgreSQL 18 需 `>= 2.23`，推荐 `>= 2.32.3`）、`postgresql`（PostgreSQL `17 / 18 / 19`，`20` 待验证）和 `mysql`（MySQL `8.0 / 8.4 / 9.x / 26.10` 与 MariaDB `11+`），不提供嵌入式数据库。在 `timescaledb` 模式下，插件启动时会尝试启用 `timescaledb` 和 `pg_trgm`。如果 TimescaleDB 不可用，或目标库已经存在原生分区表（例如之前因扩展不可用而回退建表），插件会使用原生 PostgreSQL 声明式分区，并在启动日志和 `/hp status` 中提示。连接参数见[默认配置](../src/main/resources/config.yml)，从原生 PostgreSQL 迁移到 TimescaleDB 请参阅[迁移指南](../scripts/README_CN.md)。
 
 新安装请使用空数据库或空 schema。插件使用配置的表前缀（默认 `hp_`）建表，审计类型 ID 为 32 位。更换数据库引擎、数据库、schema 或表前缀会切换到另一份数据，不会迁移已有历史。
 
@@ -15,6 +15,31 @@ HyperProtect 支持 `timescaledb`（新安装的默认值）、`postgresql` 和 
 后台会检查现有 MySQL 库的 `entity_spawn(block_rowid, removed)` 索引。若缺失，在维护窗口设置 `mysql-index-maintenance: true` 后执行 `/hp reload` 或重启。后台仅请求在线建索引，等锁上限 4 秒，JDBC 语句超时 60 秒；失败可稍后重试，或由管理员执行警告中的 SQL。完成后关闭开关。新建的表已包含此索引。
 
 `timescaledb-index-maintenance` 默认 `false`。仅在允许审计写入短时等待的维护窗口开启，并执行 `/hp reload`。任务只检查当前生效的目标；失败项可在下一个维护窗口重试。结束后关闭并重载。该选项不改变数据保留期限，也不适用于原生 PostgreSQL 或 MySQL。
+
+### 数据库检查与维护（`coreprotect.database`，默认 OP）
+
+1. `/hp database check` 只读检查当前目标。PG 显示扩展、分块与索引建议，失效行是估算值，不是可回收空间。MySQL / MariaDB 检查实体关联索引。运行正常时不用做任何操作。
+2. `/hp database optimize` 只预览补建和修复已识别的索引。若确实需要，先备份，再由同一管理员在 2 分钟内提交提示中的 `/hp database optimize confirm <确认码>`。点击只填入命令，不会直接执行。新预览替换上一次预览。目标或计划变化需重新预览。
+3. `/hp database progress` 查看本次或最近一次手动操作。每项单独提交；中途繁忙或失败时保留已完成项，低峰重新检查即可。此命令不清理历史、不切换引擎。
+
+`/hp database optimize trim` 单独预览删除 TimescaleDB 中已有 `(time,rowid)` 主键覆盖的标准单列时间索引。若有外部报表、精确计数或同名自建索引，建议保留。压缩表仍受 `timescaledb-index-maintenance`、版本及锁容量限制；开启该设置并重载也会启动原有后台索引维护。`/hp database optimize repack` 是独立的原生 PG 19+ 维护入口，无需执行 `purge`。
+
+### 可选的数据库维护策略
+
+升级保留原配置即可。以下两项默认为 `0`，无需手工添加；无效值也不启用。它们面向不同数据库，不应同时作为通用调优模板开启。
+
+- `timescaledb-block-target-mib: 0`：可设 `64..65536`，单位 MiB，是含索引的**目标**，不是硬上限。要求 `timescaledb-hot-window: auto`。每 6 小时后台检查一次最近 24 小时内结束的最新 `block` 块，只有未压缩、已有可读统计、宽度与当前设置一致时才评估。24 小时块大于目标的 125% 且按世界和网格估算每段至少 2000 行，才将未来块切成 12 小时。12 小时块小于目标的 37.5% 或每段低于 500 行时恢复 24 小时。开启意味着允许管理现有 12/24 小时设置；不接管其他间隔。仅影响未来建块，过渡块可能较短。不改保留期、分组和旧数据。设回 `0` 会停止调整，不会自动还原最后一次间隔。
+- `postgres-repack-max-mib: 0`：仅原生 PG 19+。可设 `32..4096`，限制单表含索引的输入大小，不限制临时文件、WAL 和磁盘峰值。可单独通过 `/hp database optimize repack` 预览，也可在手动清理带 `#optimize` 且常规 VACUUM 完成后，依次评估 `rollback_state`、`entity_spawn`，每次最多对一张至少 32 MiB、估算空闲比例 ≥45%、没有其他会话占用的表执行 `REPACK (CONCURRENTLY, ANALYZE)`。需数据库管理员预装 `pgstattuple`、授予统计函数执行及目标表 `MAINTAIN` 权限；插件不自动安装或提权。缺权限、锁竞争、事务内、超过上限均不强制重写。最终切换仍需短时排他锁；请先备份，确认有可用的复制槽、充足磁盘和 WAL 空间，低峰执行，结束后关闭。不要为了测试该选项在生产服运行清理命令，清理本身会删除数据。
+- 后台索引维护遇到连接池饱和、等待连接、队列落盘、待写入达到一批（1000 条）或回滚排队时会让路；TimescaleDB 的重型索引操作还会检查目标表及其块的锁。跳过时不把未完成迁移标为成功。待低峰再执行 `/hp reload`；不是自动循环重试。锁检查是瞬时判断，并非无锁保证。
+
+### 按版本自适应的数据库特性
+
+- **原生 PostgreSQL 17 / 18 / 19**：启动时读取 `server_version_num`，确认服务端支持 LZ4 才指定 `BYTEA COMPRESSION lz4`。空间网格始终显式 `STORED`。PG 18 起按字节列读取 `pg_stat_io`，追加写表只为有存储的分区设置 `vacuum_truncate=false`。PG 18 可调整 `io_workers`，PG 19 改用 `io_min_workers` / `io_max_workers`；并行 autovacuum 仅作建议，`REPACK` 需要显式开启并执行维护。`pg_upgrade` 到 19 后，如非 libc 的字符分类与 `LC_CTYPE` 不同，应在维护窗口重建受影响的 `pg_trgm` 索引。
+- **TimescaleDB 2.17 – 2.32+：** 在 TimescaleDB `>= 2.18` 上自动使用标准列存语法（`timescaledb.enable_columnstore` / `add_columnstore_policy` / `convert_to_columnstore`），并在 `2.17.x` 上自动回退旧版压缩语法。按 SemVer 严格门控各项特性：`>= 2.17.1` 启用 `enable_chunk_skipping`，`>= 2.22` 启用 `sparse_index`，`>= 2.23` 支持 PostgreSQL 18（推荐 `>= 2.32.3` 以包含 PG 18 `COPY`、后台作业、分块锁与向量化过滤修复），`>= 2.26` 启用复合 `bloom(c1, c2)` 与可选冷块合并。
+- 新超表使用 `(time,rowid)` 主键倒序翻页，不再额外创建默认单列时间索引。已有索引不会被删除；依赖不设上限的纯时间统计时应保留该索引。
+- **先升级扩展，再升级 PostgreSQL**：PG 18.7 / 17.12 起，TimescaleDB 调度器修复版本为 2.27.3、2.28.5、2.29.3、2.30.3、2.31.2 或 2.32.1+（各自分支）。未修复时即使能正常读写，后台压缩也可能全部失败。2.32.3 的官方构建不支持 PG 19；已安装但版本不兼容的扩展会中止初始化，不会被当作缺失扩展自动改建原生分区。
+- **旧列存数据**：`action` 是 `SMALLINT`。2.27 前不再为它生成 Bloom 索引；旧块如已有该索引，请按上游 #9579 升级说明检查，插件不自动改写。新目录未记录独立压缩时间时，状态页仍显示压缩前后大小，时间显示未知。
+- **MySQL 8.0 / 8.4 LTS / 9.7 LTS / 26.10 与 MariaDB 11.4 / 11.8 LTS：** 统一使用可移植的 `CAST(... AS BINARY)`（避免使用 MySQL 已弃用的 `BINARY` 运算符），新建表显式声明 `DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci` 与连接排序规则对齐，并使用新版 `sslMode` 参数替代弃用的 `useSSL`（`enable-ssl: true` 在 MySQL Connector/J 下为 `sslMode=REQUIRED`、在 MariaDB Connector/J 下为 `sslMode=trust`；关闭 `enable-ssl` 时，设置 `mysql-allow-public-key-retrieval: true` 会启用 `sslMode=DISABLED` 与 `allowPublicKeyRetrieval=true` 以兼容 MySQL 8.4/9.x 非 TLS `caching_sha2_password` 并提示优先启用 TLS，保持 `mysql-allow-public-key-retrieval: false` 则在 MySQL Connector/J 下保留 `sslMode=PREFERRED` 机会性 TLS）。启动时自动识别 MariaDB，将只读连接池超时变量切换为 `max_statement_time`（替代 MySQL 的 `max_execution_time`），并在非 TLS 下显式设置 `sslMode=disable`（同时启用 `allowLocalInfile=false` 与 `permitNoResults=true`）以安全兼容 MariaDB Connector/J 3.x/4.0；推荐使用 MariaDB Connector/J `>= 3.5.0` 以支持 `connectionCollation`。
 
 ## 状态与更新检查
 

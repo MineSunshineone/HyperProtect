@@ -27,7 +27,7 @@
 
 ---
 
-**HyperProtect** is a high-performance, drop-in fork of [CoreProtect](https://github.com/PlayPro/CoreProtect) built for modern **Paper / Purpur / Folia 1.21–26.4.1** servers, powered by **PostgreSQL 17 + TimescaleDB (Hypercore)**, **native PostgreSQL 17 partitioning**, **MySQL 8+**, and zero-NMS **CraftEngine** integration.
+**HyperProtect** is a high-performance, drop-in fork of [CoreProtect](https://github.com/PlayPro/CoreProtect) built for modern **Paper / Purpur / Folia 1.21–26.4.1** servers, powered by **PostgreSQL 17/18 + TimescaleDB (Hypercore)**, **native PostgreSQL 17/18+ partitioning**, **MySQL 8.0/8.4/9.x/26.10 & MariaDB 11+**, and zero-NMS **CraftEngine** integration.
 
 > **100% CoreProtect Feature Parity**: Retains all CoreProtect commands (`/co`, `/hp`), permissions (`coreprotect.*` & `hyperprotect.*`), `CoreProtectAPI`, and logging/rollback features (high-noise loggers are off by default in `config.yml` and can be re-enabled anytime; legacy SQLite is replaced by PostgreSQL / TimescaleDB / MySQL).
 >
@@ -36,7 +36,7 @@
 ## Key Enhancements Beyond CoreProtect
 
 - **Complete CoreProtect Drop-in Compatibility**: Keeps `provides: [CoreProtect]`, `net.coreprotect.CoreProtectAPI`, all `/co` & `/hp` commands, and `coreprotect.*` + `hyperprotect.*` permissions so third-party plugins work without modification.
-- **Modern Storage Backends**: Native **PostgreSQL 17 + TimescaleDB** (Hypercore columnar compression, 128×128 spatial grid pruning, append-only event tables with separate `hp_rollback_state`, `drop_chunks` for eligible expired chunks), **PostgreSQL 17** declarative partitioning, and **MySQL 8+** compatibility.
+- **Storage**: Native PostgreSQL partitions, TimescaleDB hot rowstore and cold columnstore, or MySQL / MariaDB. Run `/hp database check` for a read-only inspection. See [configuration](docs/config.md) for version requirements and optional maintenance.
 - **High-Throughput, Low-Footprint Pipeline**: Bounded MPSC queue with asynchronous disk spill, proportional heap-aware memory budgets (`memory.profile: auto`), binary `COPY` / `UNNEST` batching, LZ4 binary codecs, and SHA-256 metadata/skull deduplication.
 - **Paper & Folia 1.21–26.4.1 Native**: Region-safe async lookups, keyset pagination with direct page jumps, cooperative 6 ms Folia region-scheduled rollbacks, and full 1.21–26.4.1 block/entity coverage.
 - **Zero-NMS CraftEngine & WorldEdit**: Soft-depend integration for **CraftEngine `26.5–26.12+`** custom blocks, furniture, items, and localized names, plus **WorldEdit `7.3+` / FAWE `2.11+`** logging.
@@ -46,14 +46,14 @@
 
 ## Why HyperProtect Is Fast & Storage-Efficient
 
-Traditional CoreProtect deployments on MySQL/SQLite suffer from massive single-table B-tree bloat, slow `UPDATE`/`DELETE` lock contention during rollbacks and purges, and repetitive NBT/skull storage. HyperProtect redesigns the storage and query engine from the ground up for **PostgreSQL 17 + TimescaleDB**:
+Traditional CoreProtect deployments on MySQL/SQLite suffer from massive single-table B-tree bloat, slow `UPDATE`/`DELETE` lock contention during rollbacks and purges, and repetitive NBT/skull storage. HyperProtect redesigns the storage and query engine from the ground up for **PostgreSQL 17/18 + TimescaleDB**:
 
 ### Why It's Fast
 
 - **Bounded Ingestion and Batch Writes**: New events and retained retries share the main queue capacity. Eligible overflow is staged for asynchronous disk writes; live objects use a separate bounded reserve. PostgreSQL batches use binary `COPY` / `UNNEST` and Hi-Lo ID allocation.
 - **Time Partitioning + 128×128 Spatial Grid Indexing**: Tables are chunked by `time` (12h / 3d / 7d) and indexed on `(wid, grid_x, grid_z, time DESC, rowid DESC)` and `(wid, x, z, y, time DESC, rowid DESC)`. `/co i`, `/co l`, and `/co near` prune chunks by time, push `grid_x`/`grid_z` (`=` / `ANY`), probe hot chunks first on Page 1, and use scalar `time <= ?` keyset cursors on Page 2+ so queries avoid scanning cold history.
 - **Deferred Joins & Base-Table Reads**: Lookup and inspector queries read base hypertables directly and defer `hp_item_meta_map` / `hp_rollback_state` joins to only the final page rows; `#rolledback` and container/sign restores reverse-drive directly from the tiny `hp_rollback_state` table.
-- **Online Retention**: On PG17 and TimescaleDB, `/hp purge t:30d` and scheduled retention allow audit writes to continue. Eligible expired partitions or chunks can be dropped as a unit. Partial ranges and active entity references need additional checks. See [configuration](docs/config.md) for scoped purges, lock waits and `#optimize`.
+- **Online Retention**: On PostgreSQL 17/18+ and TimescaleDB, `/hp purge t:30d` and scheduled retention allow audit writes to continue. Eligible expired partitions or chunks can be dropped as a unit. Partial ranges and active entity references need additional checks. See [configuration](docs/config.md) for scoped purges, lock waits and `#optimize`.
 
 ### Why It Saves Storage
 
@@ -62,9 +62,9 @@ Traditional CoreProtect deployments on MySQL/SQLite suffer from massive single-t
 - **LZ4 Codecs & SHA-256 Deduplication**: Item NBT metadata and skull profiles are LZ4-compressed and content-deduplicated into `hp_item_meta_map` and `hp_skull_profile_map`; repeated enchanted/custom items or skulls store only an 8-byte reference instead of duplicating kilobytes of binary data per row.
 - **`x9999` Machine Coalescing & Clean Defaults**: High-frequency farm containers (`#hopper`, `#dropper`, `#crafter`, `#copper_golem`) coalesce bulk transfers into compact records while keeping valuable/NBT/CraftEngine items logged individually.
 
-### Backend Comparison: MySQL vs PostgreSQL 17 vs TimescaleDB
+### Backend Comparison: MySQL / MariaDB vs PostgreSQL 17/18+ vs TimescaleDB
 
-| Aspect | MySQL 8+ (Classic) | Native PostgreSQL 17 | PostgreSQL 17 + TimescaleDB |
+| Aspect | MySQL 8.0/8.4/9.x/26.10 & MariaDB 11+ | Native PostgreSQL 17/18+ | PostgreSQL 17/18 + TimescaleDB |
 | :--- | :--- | :--- | :--- |
 | **Table Layout** | Monolithic single table | Declarative time partitions (12h / 3d / 7d) | Automatic time hypertables (12h / 3d / 7d) |
 | **Cold Storage Compression** | Row-based InnoDB only | Row-based + LZ4 payload codecs | **Hypercore columnar compression** + Bloom/MinMax sparse indexes |
@@ -84,11 +84,15 @@ Traditional CoreProtect deployments on MySQL/SQLite suffer from massive single-t
   <img src="https://raw.githubusercontent.com/MineSunshineone/HyperProtect/main/docs/assets/benchmark-storage-en.svg" alt="HyperProtect vs Legacy MySQL Storage & Compression Benchmark (5.5B Rows, 335 Days)" width="100%" />
 </p>
 
+## Upgrading from 26.12.10
+
+**If your current setup works well, upgrading is optional.** To upgrade, stop cleanly, back up the database and plugin directory, replace the JAR and restart. Keep the same backend, schema, prefix and configuration. No migration or SQL is required. Verify `/hp status`, `/hp database check`, one old lookup and one new event. If nothing needs attention, you are done.
+
 ## Requirements & Quick Start
 
 - **Server**: Paper, Purpur, or Folia **1.21 – 26.4.1**
 - **Java**: **Java 21+** runtime (Java 25+ for Minecraft 26.x servers)
-- **Database**: **PostgreSQL 17 + TimescaleDB + `pg_trgm`** (**strongly recommended, default**), **PostgreSQL 17**, or **MySQL 8+**
+- **Database**: **PostgreSQL 17/18 + TimescaleDB (`2.17–2.32+`; `>= 2.18` canonical columnstore, `>= 2.23` for PG 18, `>= 2.32.3` recommended) + `pg_trgm`** (**strongly recommended, default**), **PostgreSQL 17/18+** (native 19; 20 unverified), or **MySQL 8.0/8.4 LTS/9.7 LTS/26.10 / MariaDB 11.4/11.8 LTS**
 
 > **Strongly Recommended**: Install both the **`timescaledb`** and **`pg_trgm`** PostgreSQL extensions for maximum storage compression (Hypercore columnstore) and query/text-search performance. Because TimescaleDB is a native PostgreSQL server extension, install it on your PostgreSQL host first and restart PostgreSQL:
 > - [Timescale Docs | Install TimescaleDB on Windows](https://docs.timescaledb.cn/self-hosted/latest/install/installation-windows/)
@@ -111,7 +115,7 @@ postgresql-password: "" # or HYPERPROTECT_PG_PASSWORD env var
 
 3. **Automatic Extension Setup & Fallback Alerts (Zero Manual DDL)**:
    - On startup, HyperProtect automatically attempts `CREATE EXTENSION IF NOT EXISTS timescaledb` (when `database-type: timescaledb` is configured and tables are not already natively partitioned) and `CREATE EXTENSION IF NOT EXISTS pg_trgm` (for fast chat/command substring lookups).
-   - If `timescaledb` is not installed on the PostgreSQL server, not preloaded in `shared_preload_libraries`, cannot be enabled due to role privileges, or **native PG17 partitioned tables already exist** (for example, `timescaledb` was previously selected before installing the extension, causing an automatic fallback that created native PG17 partitions), HyperProtect **gracefully falls back to / stays in native PostgreSQL 17 partitioning** so your server still starts, and logs localized warnings on startup and in `/hp status`.
+   - If `timescaledb` is not installed on the PostgreSQL server, not preloaded in `shared_preload_libraries`, cannot be enabled due to role privileges, or **native partitioned tables already exist** (for example, `timescaledb` was previously selected before installing the extension, causing an automatic fallback that created native partitions), HyperProtect **gracefully falls back to / stays in native PostgreSQL partitioning** so your server still starts, and logs localized warnings on startup and in `/hp status`.
    - If you use a **least-privilege (non-superuser)** database role, run the following once as a database admin before first startup:
 
 ```sql
@@ -119,20 +123,9 @@ CREATE EXTENSION IF NOT EXISTS timescaledb;
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
 ```
 
-   - If you intentionally want plain PostgreSQL 17 without TimescaleDB, set `database-type: postgresql` in `config.yml`.
+   - If you intentionally want plain PostgreSQL without TimescaleDB, set `database-type: postgresql` in `config.yml`.
 
-4. **If You Are on Plain PostgreSQL 17 (Self-Check & Lossless Migration to TimescaleDB)**:
-   - Run `/hp status` to verify your active engine (`PostgreSQL 17 + TimescaleDB` vs. `PostgreSQL 17 (Native)`); if `timescaledb` was previously selected before installing the extension, tables may have fallen back to native PG17 partitions.
-   - See the **[PG17 → TimescaleDB Migration Guide](https://github.com/MineSunshineone/HyperProtect/blob/main/scripts/README.md)** for SQL self-checks (with expected output) and the 3-step lossless migration scripts — or take a `pg_dump` and hand this straight to your AI agent:
-
-```text
-Hey Claude, help me migrate my HyperProtect PostgreSQL 17 database to TimescaleDB following https://github.com/MineSunshineone/HyperProtect/blob/main/scripts/README.md
-```
-
-5. **Optional off-peak index maintenance**:
-   - Startup and reload leave heavy indexes on already compressed hypertables unchanged by default. Skipping these upgrades does not change the audit data or prevent normal use. Do not delete `<prefix>schema_migrations`.
-   - During a maintenance window set `timescaledb-index-maintenance: true` and run `/hp reload` (or restart). The worker checks the **active** database/schema/prefix for missing and legacy indexes. Index DDL may block writes; the lock timeout is 5 seconds and the per-statement timeout is 60 seconds. Inspect warnings, then set the option back to `false` and reload to prevent future runs.
-   - Requires TimescaleDB ≥ 2.18 and verified, sufficient lock capacity. If a check or build fails, correct the cause and repeat during a maintenance window; an existing native PG17 partition layout stays native.
+4. **Migrate only when changing backends.** Native PostgreSQL can stay native. To switch to TimescaleDB, follow the [offline migration guide](scripts/README.md). For legacy CoreProtect MySQL imports use `/hp migrate`, not `/hp database optimize`.
 
 ## Enhanced Compatibility
 
@@ -155,6 +148,7 @@ Commands accept `/hp`, `/hyperprotect`, `/co`, `/core`, or `/coreprotect` (full 
 | `/hp status` (`/co status`) | Show installed and latest stable versions, initial database version, storage, queue, pools, CPU, heap, budgets and integrations. |
 | `/hp status detail` (or `/hp status 2`) | Age since the earliest valid HP version record under this prefix, and whole database size. HP memory estimates the in-memory queue, spill buffers, dedup weights, farm arrays and sampled active rollback data, not the JVM heap or the plugin’s exact retained size. TimescaleDB shows the newest compressed chunk, earliest cold threshold, next policy check and projected compression. Sizes use the next batch’s current footprint and same-table historical compression ratio, excluding future writes. Without samples only the input size is shown. Storage probes run asynchronously on demand. Database size is cached for 5 minutes, compression for 30 seconds. Batches over 64 chunks skip the size estimate. |
 | `/hp purge t:<time>` (`/co purge`) | Remove old history. Cutoff-only purges can run online on PG and TimescaleDB; scoped purges pause writes. |
+| `/hp database check` | Read-only checks. Preview with `/hp database optimize`, confirm as prompted, then follow `/hp database progress`. Requires `coreprotect.database`. |
 | `/hp migrate` | Stream legacy CoreProtect MySQL data into PostgreSQL/TimescaleDB: `/hp migrate start [prefix:co_] [t:90d] [filter:clean\|none]` (`status` / `stop` / `reset` supported). |
 
 ## Metrics (bStats)

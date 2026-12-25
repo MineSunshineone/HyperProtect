@@ -4,9 +4,9 @@
 -- Never run concurrently with Step 1/2 or edit the receipts/backup tables.
 DO $cleanup$
 DECLARE
-    target_schema TEXT := 'public';
-    table_prefix  TEXT := 'hp_';
-    backup_schema TEXT := 'hp_pg17_backup';
+    target_schema TEXT := COALESCE(NULLIF(current_setting('hyperprotect.migration_schema', true), ''), 'public');
+    table_prefix  TEXT := COALESCE(NULLIF(current_setting('hyperprotect.migration_prefix', true), ''), 'hp_');
+    backup_schema TEXT := COALESCE(NULLIF(current_setting('hyperprotect.migration_backup', true), ''), 'hp_pg17_backup');
     suffixes CONSTANT text[] := ARRAY['block','container','item','entity_container','entity_interaction','chat','command','session','sign'];
     t text;
     tbl text;

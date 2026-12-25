@@ -4,9 +4,9 @@
 -- to abandon a partial copy, use the restore_jobs mode below and KEEP the backup.
 DO $migrate$
 DECLARE
-    target_schema TEXT := 'public';
-    table_prefix  TEXT := 'hp_';
-    backup_schema TEXT := 'hp_pg17_backup';
+    target_schema TEXT := COALESCE(NULLIF(current_setting('hyperprotect.migration_schema', true), ''), 'public');
+    table_prefix  TEXT := COALESCE(NULLIF(current_setting('hyperprotect.migration_prefix', true), ''), 'hp_');
+    backup_schema TEXT := COALESCE(NULLIF(current_setting('hyperprotect.migration_backup', true), ''), 'hp_pg17_backup');
     operation TEXT := 'copy'; -- copy | restore_jobs (does not copy, verify, or remove data)
     suffixes CONSTANT text[] := ARRAY['block','container','item','entity_container','entity_interaction','chat','command','session','sign'];
     ts_schema text;
@@ -32,6 +32,7 @@ BEGIN
     -- Fail instead of silently copying a policy-filtered subset. SET LOCAL must be
     -- renewed after each COMMIT; it never changes permissions or leaks into the caller.
     SET LOCAL row_security = off;
+    operation := COALESCE(NULLIF(current_setting('hyperprotect.migration_operation', true), ''), operation);
     IF operation NOT IN ('copy','restore_jobs') OR operation IS NULL THEN
         RAISE EXCEPTION 'Unknown migration operation: %', operation;
     END IF;

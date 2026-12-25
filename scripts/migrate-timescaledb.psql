@@ -1,0 +1,65 @@
+-- Run from a fresh psql -X session. Without -v step=... this only reports the target.
+-- Keep this file beside the three SQL scripts. Never use -1 (the copy commits per partition).
+\set ON_ERROR_STOP on
+\if :{?step}
+\else
+  \set step check
+\endif
+\if :{?schema}
+\else
+  \set schema public
+\endif
+\if :{?prefix}
+\else
+  \set prefix hp_
+\endif
+\if :{?backup}
+\else
+  \set backup hp_pg17_backup
+\endif
+
+SELECT :'step'='check' AS inspect, :'step'='prepare' AS prepare, :'step'='drop_verified_backup' AS cleanup \gset hp_
+SELECT current_database() AS database, current_user AS role, current_setting('server_version') AS postgres,
+       (SELECT extversion FROM pg_extension WHERE extname='timescaledb') AS timescaledb,
+       :'backup' AS backup_schema, to_regnamespace(format('%I', :'backup')) IS NOT NULL AS backup_exists;
+\if :hp_inspect
+  SELECT :'schema' AS target_schema, :'prefix' AS table_prefix,
+         count(*) FILTER (WHERE c.relkind='p') AS native_event_tables
+  FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+  WHERE n.nspname=:'schema' AND c.relname IN (SELECT :'prefix'||suffix FROM unnest(ARRAY[
+    'block','container','item','entity_container','entity_interaction','chat','command','session','sign']) AS suffix);
+  \echo 'Plugin-only upgrades need no migration. To convert native partitions: back up, stop writers, then use -v step=prepare.'
+\else
+  -- The session lock lives across the copy script's internal commits and is released on disconnect.
+  SELECT pg_try_advisory_lock(hashtextextended('HyperProtect:migrate:'||current_database(),0)) AS locked \gset hp_
+  \if :hp_locked
+  \else
+    DO $$ BEGIN RAISE EXCEPTION 'Another HyperProtect migration is active'; END $$;
+  \endif
+  SELECT :'step' IN ('prepare','copy','restore_jobs','drop_verified_backup') AND length(:'backup') BETWEEN 1 AND 63
+         AND length(:'schema') BETWEEN 1 AND 63 AND :'prefix' ~ '^[a-z_][a-z0-9_]{0,20}$' AS valid \gset hp_
+  \if :hp_valid
+  \else
+    DO $$ BEGIN RAISE EXCEPTION 'Check step, schema, prefix and backup'; END $$;
+  \endif
+  \if :hp_prepare
+    \echo 'Preparing schema' :schema 'with table prefix' :prefix
+  \else
+    -- Use the actual source recorded by Step 1. No repeated schema/prefix edits or guesses.
+    SELECT DISTINCT target_schema AS schema, table_prefix AS prefix FROM :"backup".migration_sources \gset
+    \echo 'Using recorded schema' :schema 'with table prefix' :prefix
+  \endif
+  SELECT set_config('hyperprotect.migration_schema', :'schema', false),
+         set_config('hyperprotect.migration_prefix', :'prefix', false),
+         set_config('hyperprotect.migration_backup', :'backup', false),
+         set_config('hyperprotect.migration_operation', CASE WHEN :'step'='restore_jobs' THEN 'restore_jobs' ELSE 'copy' END, false);
+  \if :hp_prepare
+    \ir migrate-pg17-to-timescaledb-step1-prepare.sql
+    \echo 'Start once with database-type: timescaledb in maintenance mode. Stop again, then run -v step=copy.'
+  \elif :hp_cleanup
+    \ir migrate-pg17-to-timescaledb-step3-cleanup.sql
+  \else
+    \ir migrate-pg17-to-timescaledb-step2-copy.sql
+  \endif
+  SELECT pg_advisory_unlock(hashtextextended('HyperProtect:migrate:'||current_database(),0));
+\endif

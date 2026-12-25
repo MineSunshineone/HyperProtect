@@ -29,9 +29,9 @@
 DO $migrate$
 DECLARE
     -- Customize these three settings if your config.yml uses non-default values:
-    target_schema TEXT := 'public';
-    table_prefix  TEXT := 'hp_';
-    backup_schema TEXT := 'hp_pg17_backup';
+    target_schema TEXT := COALESCE(NULLIF(current_setting('hyperprotect.migration_schema', true), ''), 'public');
+    table_prefix  TEXT := COALESCE(NULLIF(current_setting('hyperprotect.migration_prefix', true), ''), 'hp_');
+    backup_schema TEXT := COALESCE(NULLIF(current_setting('hyperprotect.migration_backup', true), ''), 'hp_pg17_backup');
 
     event_tables CONSTANT TEXT[] := ARRAY[
         'block', 'container', 'item', 'entity_container',
@@ -140,7 +140,7 @@ BEGIN
             'DELETE FROM %I.%I WHERE name IN ('
             || '''pg_opt_v1_block_chunk_24h'', ''pg_opt_v1_drop_rowid_idx'', '
             || '''pg_opt_v1_restore_block_rowid_idx'', ''pg_opt_v1_grid_covering_idx'', '
-            || '''pg_opt_v1_trgm_message_idx'', ''pg_opt_v1_storage_params_and_stats'', '
+            || '''pg_opt_v1_trgm_message_idx'', ''pg_opt_v1_storage_params_and_stats'', ''pg_opt_v2_pg18_vacuum_params'', '
             || '''pg_compressed_time_rowid_v1'', ''pg_opt_v1_skull_profile_idx'')',
             target_schema, table_prefix || 'schema_migrations'
         );

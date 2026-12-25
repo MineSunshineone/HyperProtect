@@ -13,6 +13,20 @@ This guide is for HyperProtect deployments currently running on **native Postgre
 
 ---
 
+## Quick path: native PostgreSQL to TimescaleDB only
+
+**Skip this for a JAR upgrade.** Keep the `scripts/` files from one release together and run `psql` from the repository root against your target database (example: `hyperprotect`). Default mode only inspects. Start the new plugin once in native mode for backfill, stop all writers, take a restorable backup and install a compatible TimescaleDB build before preparation.
+
+```sh
+psql -X -d hyperprotect -f scripts/migrate-timescaledb.psql
+# Check the database, schema, prefix and all nine native event tables before proceeding.
+psql -X -d hyperprotect -v step=prepare -f scripts/migrate-timescaledb.psql
+# Set database-type: timescaledb. Start once in maintenance mode to create hypertables. Stop again.
+psql -X -d hyperprotect -v step=copy -f scripts/migrate-timescaledb.psql
+```
+
+For custom names add `-v schema=game -v prefix=co_` to inspection and preparation only. Copy reads the source manifest. If overriding `-v backup=backup_name`, use the same name throughout. Retry `copy` after interruptions; `restore_jobs` only restores scheduling. The backup stays by default. Only after checking historical lookups and stopping writers again should you consider `-v step=drop_verified_backup`. Never use `-1` or run concurrent writers or migration sessions. The steps below explain the same workflow and standalone SQL alternative; do not run both.
+
 ## Step 1: Install TimescaleDB (If Not Yet Installed)
 
 TimescaleDB is a native PostgreSQL server extension. Install it on your PostgreSQL host, add `timescaledb` to `shared_preload_libraries`, and restart PostgreSQL:
