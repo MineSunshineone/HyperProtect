@@ -115,6 +115,32 @@ public final class JdbcSavepoints {
         }
     }
 
+    /**
+     * Rolls back any uncommitted transaction state and restores {@code autoCommit = true},
+     * ensuring cleanup exceptions on broken connections never mask {@code primaryFailure}.
+     */
+    public static void rollbackAndRestoreAutoCommit(Connection connection, Throwable primaryFailure)
+            throws SQLException {
+        if (connection == null) return;
+        SQLException cleanupFailure = null;
+        try {
+            connection.rollback();
+        }
+        catch (SQLException e) {
+            if (primaryFailure != null) primaryFailure.addSuppressed(e);
+            else cleanupFailure = e;
+        }
+        try {
+            connection.setAutoCommit(true);
+        }
+        catch (SQLException e) {
+            if (primaryFailure != null) primaryFailure.addSuppressed(e);
+            else if (cleanupFailure != null) cleanupFailure.addSuppressed(e);
+            else cleanupFailure = e;
+        }
+        if (cleanupFailure != null) throw cleanupFailure;
+    }
+
     private static Savepoint createSavepoint(Connection connection, String prefix) throws SQLException {
         Savepoint named;
         try {

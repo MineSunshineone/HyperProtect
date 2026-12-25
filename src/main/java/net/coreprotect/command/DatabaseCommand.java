@@ -81,6 +81,10 @@ final class DatabaseCommand {
             say(sender, Phrase.build(Phrase.DATABASE_BUSY));
             return;
         }
+        if (!check && Database.isIndexMaintenanceRunning()) {
+            say(sender, Phrase.build(Phrase.UPGRADE_IN_PROGRESS));
+            return;
+        }
         Object pool = ConfigHandler.hikariDataSource;
         Options request = confirm ? preview.options : options(mode);
         if (!running.compareAndSet(false, true)) {
@@ -113,7 +117,7 @@ final class DatabaseCommand {
             return;
         }
         if (write && !Database.beginManualMaintenance()) {
-            finish(sender, Phrase.build(Phrase.DATABASE_BUSY));
+            finish(sender, Phrase.build(Database.isIndexMaintenanceRunning() ? Phrase.UPGRADE_IN_PROGRESS : Phrase.DATABASE_BUSY));
             return;
         }
         try (Connection c = Database.openInspectionConnection()) {
@@ -130,6 +134,10 @@ final class DatabaseCommand {
             c.setReadOnly(true);
             DatabasePlan plan = DatabasePlan.inspect(c, o);
             if (!write) {
+                if (!check && Database.isIndexMaintenanceRunning()) {
+                    finish(sender, Phrase.build(Phrase.UPGRADE_IN_PROGRESS));
+                    return;
+                }
                 showPlan(sender, root, owner, pool, o, check, plan);
                 return;
             }
@@ -140,7 +148,7 @@ final class DatabaseCommand {
             }
             c.setReadOnly(false);
             if (o.mode() == Mode.REPACK && o.type().isPostgreSQL()) {
-                try (var s = c.createStatement()) { s.execute("SET statement_timeout='60s'"); }
+                try (var s = c.createStatement()) { s.execute("SET statement_timeout=0"); }
             }
             int done = 0, total = plan.steps().size();
             for (Step step : plan.steps()) {

@@ -4,6 +4,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.logging.Logger;
 
+import top.minesunshineone.hyperprotect.database.capability.JdbcSavepoints;
 import top.minesunshineone.hyperprotect.database.capability.TimescaleVersionProfile;
 
 /** Opt-in feedback for future block chunks only. Does not scan events or rewrite history. */
@@ -73,6 +74,7 @@ final class TimescaleBlockSizing {
         // The active dimension must still match the sample: no repeated changes until
         // another full chunk closes, and no takeover of a custom interval.
         c.setAutoCommit(false);
+        Throwable primaryFailure = null;
         try (var st = c.createStatement(); var dim = c.prepareStatement(DIMENSION)) {
             st.execute("SET LOCAL lock_timeout='500ms'");
             st.execute("SET LOCAL statement_timeout='3s'");
@@ -89,9 +91,12 @@ final class TimescaleBlockSizing {
             LOGGER.info("TimescaleDB future " + table + " chunks: " + width + "s -> " + next + "s (target " + targetMiB + " MiB)");
             return true;
         }
+        catch (SQLException | RuntimeException | Error failure) {
+            primaryFailure = failure;
+            throw failure;
+        }
         finally {
-            c.rollback();
-            c.setAutoCommit(true);
+            JdbcSavepoints.rollbackAndRestoreAutoCommit(c, primaryFailure);
         }
     }
 }

@@ -13,8 +13,9 @@ import java.util.Properties;
  * <ul>
  *   <li>MySQL deprecation of the {@code BINARY expr} operator (uses portable {@code CAST(expr AS BINARY)})</li>
  *   <li>MariaDB rejection of MySQL's {@code max_execution_time} session variable (uses {@code max_statement_time} in seconds)</li>
- *   <li>MySQL 8.4 LTS / 9.x {@code caching_sha2_password} authentication over non-TLS connections
- *       ({@code sslMode=DISABLED} + {@code allowPublicKeyRetrieval=true}) and TLS ({@code sslMode=REQUIRED})</li>
+ *   <li>MySQL 8.4 LTS / 9.x {@code caching_sha2_password} authentication with opportunistic TLS
+ *       ({@code sslMode=PREFERRED}, plus optional {@code allowPublicKeyRetrieval=true} fallback) and
+ *       strict TLS ({@code sslMode=REQUIRED})</li>
  *   <li>MariaDB Connector/J 4.0 breaking {@code sslMode=verify-full} default ({@code sslMode=disable} when TLS is off,
  *       {@code sslMode=trust} when enabled) and {@code permitNoResults=true} compatibility</li>
  *   <li>MySQL 8+/9+ ({@code utf8mb4_0900_ai_ci}) and MariaDB 11.8+ ({@code utf8mb4_uca1400_ai_ci})
@@ -127,9 +128,10 @@ public final class MysqlDialectProfile {
      *   <li>MySQL Connector/J ({@code !isMariaDbDriver}):
      *     <ul>
      *       <li>{@code enableSsl == true}: sets {@code sslMode=REQUIRED} and clears {@code allowPublicKeyRetrieval}.</li>
-     *       <li>{@code enableSsl == false && allowPublicKeyRetrieval == true}: sets {@code sslMode=DISABLED} and
-     *           {@code allowPublicKeyRetrieval=true} so MySQL 8.4 LTS / 9.x {@code caching_sha2_password}
-     *           authenticates cleanly on local/private non-TLS connections.</li>
+     *       <li>{@code enableSsl == false && allowPublicKeyRetrieval == true}: keeps opportunistic TLS
+     *           ({@code sslMode=PREFERRED}) and sets {@code allowPublicKeyRetrieval=true} so servers requiring
+     *           TLS still negotiate TLS while unencrypted local MySQL 8.4 LTS / 9.x
+     *           {@code caching_sha2_password} connections can fall back cleanly.</li>
      *       <li>{@code enableSsl == false && allowPublicKeyRetrieval == false}: sets {@code sslMode=PREFERRED}
      *           (opportunistic TLS) and clears {@code allowPublicKeyRetrieval}.</li>
      *     </ul>
@@ -165,13 +167,14 @@ public final class MysqlDialectProfile {
             properties.setProperty("sslMode", "REQUIRED");
             properties.remove("allowPublicKeyRetrieval");
         }
-        else if (allowPublicKeyRetrieval) {
-            properties.setProperty("sslMode", "DISABLED");
-            properties.setProperty("allowPublicKeyRetrieval", "true");
-        }
         else {
             properties.setProperty("sslMode", "PREFERRED");
-            properties.remove("allowPublicKeyRetrieval");
+            if (allowPublicKeyRetrieval) {
+                properties.setProperty("allowPublicKeyRetrieval", "true");
+            }
+            else {
+                properties.remove("allowPublicKeyRetrieval");
+            }
         }
     }
 
@@ -287,7 +290,7 @@ public final class MysqlDialectProfile {
                     : "disabled by default";
             if (allowPublicKeyRetrieval) {
                 warnings.add("MySQL " + version.majorMinorString() + " has mysql_native_password " + authStatus
-                        + "; using allowPublicKeyRetrieval=true for non-TLS caching_sha2_password authentication. "
+                        + "; using opportunistic TLS (sslMode=PREFERRED on MySQL Connector/J) and using allowPublicKeyRetrieval=true fallback for unencrypted caching_sha2_password authentication. "
                         + "Enabling TLS (enable-ssl: true) is recommended for non-local connections.");
             }
             else {

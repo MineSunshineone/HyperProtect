@@ -8,6 +8,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 import net.coreprotect.database.DatabaseType;
 import net.coreprotect.database.TablePrefix;
@@ -18,22 +19,39 @@ import top.minesunshineone.hyperprotect.database.DatabasePlan.Mode;
 import top.minesunshineone.hyperprotect.database.DatabasePlan.Options;
 import top.minesunshineone.hyperprotect.database.DatabasePlan.Step;
 import top.minesunshineone.hyperprotect.database.capability.DatabaseCatalogProbe;
+import top.minesunshineone.hyperprotect.database.capability.JdbcSavepoints;
 import top.minesunshineone.hyperprotect.database.capability.TimescaleVersionProfile;
 
 /** Read-only inventory and explicit, individually atomic maintenance of plugin-owned indexes. */
 public final class PostgresInspection {
+    private static final Pattern LEGACY_LOWER_TRGM_GIN = Pattern.compile(
+            " USING gin \\(lower\\((?:message|\\(message\\)::text)\\) (?:(?:\"[^\"]+\"|[a-z0-9_]+)\\.)?gin_trgm_ops\\)$",
+            Pattern.CASE_INSENSITIVE);
+
     private PostgresInspection() {}
 
-    private record Index(long oid, String definition, boolean replaceable, boolean primary) {}
+    record Index(long oid, String definition, boolean valid, boolean standardShape, boolean noPredicate, boolean primary) {
+        boolean replaceable() {
+            return valid && standardShape && noPredicate;
+        }
+
+        boolean invalidRebuildable() {
+            return !valid && standardShape;
+        }
+    }
+
     private record Table(long oid, Map<String, Index> indexes) {}
 
     private static Map<String, Table> catalog(Connection c, String prefix) throws SQLException {
         var tables = new HashMap<String, Table>();
         try (var q = c.prepareStatement("""
                 SELECT t.relname,t.oid,i.relname,i.oid,pg_get_indexdef(i.oid),
-                       x.indisvalid AND NOT (x.indisunique OR x.indisprimary OR x.indisexclusion OR x.indisreplident
-                       OR x.indisclustered OR i.relispartition) AND x.indpred IS NULL AND i.reloptions IS NULL
-                       AND i.reltablespace=0 AND obj_description(i.oid,'pg_class') IS NULL, x.indisvalid AND x.indisprimary
+                       x.indisvalid,
+                       NOT (x.indisunique OR x.indisprimary OR x.indisexclusion OR x.indisreplident
+                       OR x.indisclustered OR i.relispartition) AND i.reloptions IS NULL
+                       AND i.reltablespace=0 AND obj_description(i.oid,'pg_class') IS NULL,
+                       x.indpred IS NULL,
+                       x.indisvalid AND x.indisprimary
                 FROM pg_catalog.pg_class t JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace
                 LEFT JOIN pg_catalog.pg_index x ON x.indrelid=t.oid
                 LEFT JOIN pg_catalog.pg_class i ON i.oid=x.indexrelid
@@ -45,7 +63,11 @@ public final class PostgresInspection {
                 while (r.next()) {
                     long oid = r.getLong(2);
                     Table t = tables.computeIfAbsent(r.getString(1), k -> new Table(oid, new HashMap<>()));
-                    if (r.getString(3) != null) t.indexes.put(r.getString(3), new Index(r.getLong(4), r.getString(5), r.getBoolean(6), r.getBoolean(7)));
+                    if (r.getString(3) != null) {
+                        t.indexes.put(r.getString(3), new Index(
+                                r.getLong(4), r.getString(5), r.getBoolean(6),
+                                r.getBoolean(7), r.getBoolean(8), r.getBoolean(9)));
+                    }
                 }
             }
         }
@@ -61,8 +83,8 @@ public final class PostgresInspection {
     }
 
     // Do not rebuild arbitrary user definitions merely because the name matches.
-    private static boolean legacy(Index index, String sql) {
-        if (!index.replaceable) return false;
+    static boolean legacy(Index index, String sql) {
+        if (!index.replaceable()) return false;
         String actual = index.definition.replace("\"time\"", "time");
         String columns = sql.substring(sql.indexOf('('));
         if (columns.endsWith(" INCLUDE (x, y, z)")) {
@@ -72,11 +94,15 @@ public final class PostgresInspection {
         if (columns.endsWith("time DESC, rowid DESC)")) {
             return actual.endsWith(" USING btree " + columns.replace(", rowid DESC)", ")"));
         }
-        return sql.contains(" USING gin ") && actual.endsWith(" USING gin (lower(message) gin_trgm_ops)");
+        return sql.contains(" USING gin ") && LEGACY_LOWER_TRGM_GIN.matcher(actual).find();
+    }
+
+    static boolean needsRebuild(Index index, String sql) {
+        return legacy(index, sql) || index.invalidRebuildable();
     }
 
     private static boolean canTrim(Table table, Index idx) {
-        return idx != null && idx.replaceable && idx.definition.endsWith(" USING btree (\"time\" DESC)")
+        return idx != null && idx.replaceable() && idx.definition.endsWith(" USING btree (\"time\" DESC)")
                 && table.indexes.values().stream().anyMatch(i -> i.primary
                         && i.definition.endsWith(" USING btree (\"time\", rowid)"));
     }
@@ -108,6 +134,13 @@ public final class PostgresInspection {
             describeLayout(c, p, profile, notes);
         }
         describeHeaps(c, p, notes);
+        var invalid = tables.values().stream()
+                .flatMap(t -> t.indexes.entrySet().stream())
+                .filter(e -> !e.getValue().valid)
+                .map(Map.Entry::getKey)
+                .sorted()
+                .toList();
+        if (!invalid.isEmpty()) notes.add(Phrase.build(Phrase.DB_ACTION, "INVALID", String.join(", ", invalid)));
         if (o.mode() == Mode.REPACK) {
             if (o.type().isTimescaleDB() || !caps.supportsNativeRepack()) notes.add(Phrase.build(Phrase.DB_NOT_APPLICABLE));
             else if (o.repackMiB() == 0) notes.add(Phrase.build(Phrase.DB_OPTION, "postgres-repack-max-mib"));
@@ -126,7 +159,7 @@ public final class PostgresInspection {
                 var t = tables.get(table);
                 if (t == null) throw new SQLException("Missing plugin table: " + table);
                 Index idx = t.indexes.get(name);
-                if (idx != null && !legacy(idx, entry.getValue())) continue;
+                if (idx != null && !needsRebuild(idx, entry.getValue())) continue;
                 if (compressed.contains(table) && !allowCompressed) deferred.add(name);
                 else steps.add(new Step(idx == null ? Kind.CREATE : Kind.REBUILD, table, name, t.oid, idx == null ? 0 : idx.oid));
             }
@@ -182,6 +215,7 @@ public final class PostgresInspection {
         }
         if (!PostgresMaintenance.canStartIndexDdl(c, step.table(), step.kind() != Kind.CREATE)) throw new SQLException("Table busy", "55P03");
         c.setAutoCommit(false);
+        Throwable primaryFailure = null;
         try (var st = c.createStatement()) {
             st.execute("SET LOCAL lock_timeout='1s'");
             st.execute("SET LOCAL statement_timeout='60s'");
@@ -195,7 +229,7 @@ public final class PostgresInspection {
             String sql = expected(o.prefix(), PostgresSchema.trgmOperatorClass(c)).get(step.name());
             boolean valid = switch (step.kind()) {
                 case CREATE -> sql != null && old == null;
-                case REBUILD -> sql != null && old != null && old.oid == step.indexOid() && legacy(old, sql);
+                case REBUILD -> sql != null && old != null && old.oid == step.indexOid() && needsRebuild(old, sql);
                 case TRIM -> o.mode() == Mode.TRIM && o.type().isTimescaleDB()
                         && PostgresSchema.ALL_EVENT_TABLES.stream().anyMatch(t -> step.table().equals(o.prefix() + t))
                         && step.name().equals(step.table() + "_time_idx") && canTrim(before, old) && old.oid == step.indexOid();
@@ -214,13 +248,17 @@ public final class PostgresInspection {
                 st.execute(sql);
             }
             Table after = catalog(c, o.prefix()).get(step.table());
-            boolean exists = after.indexes.containsKey(step.name());
-            if (exists != (step.kind() != Kind.TRIM)) throw new SQLException("Index not verified");
+            Index afterIdx = after == null ? null : after.indexes.get(step.name());
+            boolean verified = step.kind() == Kind.TRIM ? afterIdx == null : (afterIdx != null && afterIdx.valid);
+            if (!verified) throw new SQLException("Index not verified");
             c.commit();
         }
+        catch (SQLException | RuntimeException | Error failure) {
+            primaryFailure = failure;
+            throw failure;
+        }
         finally {
-            c.rollback();
-            c.setAutoCommit(true);
+            JdbcSavepoints.rollbackAndRestoreAutoCommit(c, primaryFailure);
         }
     }
 }

@@ -1387,7 +1387,13 @@ public class Database extends Queue {
     }
 
     public static void endManualMaintenance() {
-        manualMaintenance = false;
+        synchronized (INDEX_WORKER_MONITOR) {
+            manualMaintenance = false;
+        }
+    }
+
+    public static boolean isIndexMaintenanceRunning() {
+        return indexWorkerRunning;
     }
 
     public static boolean maintenanceReady() {

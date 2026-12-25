@@ -28,6 +28,11 @@ DECLARE
     tracked_column name;
     check_stats boolean;
     retry boolean;
+    total_leaves integer := 0;
+    min_time bigint;
+    max_time bigint;
+    has_rows boolean;
+    time_not_null boolean;
 BEGIN
     -- Fail instead of silently copying a policy-filtered subset. SET LOCAL must be
     -- renewed after each COMMIT; it never changes permissions or leaks into the caller.
@@ -68,12 +73,18 @@ BEGIN
                     USING ERRCODE = '42501';
             END IF;
             targets := array_append(targets, dst);
+            total_leaves := total_leaves + COALESCE(cardinality(children), 0);
             -- Do not silently drop a source column by copying only the intersection.
             SELECT string_agg(s.attname, ', ') INTO missing FROM pg_attribute s
             WHERE s.attrelid=src AND s.attnum>0 AND NOT s.attisdropped AND s.attgenerated=''
               AND NOT EXISTS (SELECT FROM pg_attribute d WHERE d.attrelid=dst AND d.attnum>0 AND NOT d.attisdropped AND d.attgenerated='' AND d.attname=s.attname);
             IF missing IS NOT NULL THEN RAISE EXCEPTION 'No writable destination for %.% column(s): %', target_schema, tbl, missing; END IF;
         END LOOP;
+        IF total_leaves > 32
+           AND COALESCE(NULLIF(current_setting('max_locks_per_transaction', true), '')::integer, 64) < GREATEST(256, total_leaves * 2) THEN
+            RAISE WARNING 'max_locks_per_transaction (%) is low for % source partitions; recommend >= 512 in postgresql.conf before large migrations or Step 3 cleanup',
+                current_setting('max_locks_per_transaction', true), total_leaves;
+        END IF;
 
         EXECUTE format('UPDATE %I.migration_sources SET verified_target=NULL', backup_schema);
         -- Snapshot and pause atomically. A retry must not replace the original state with FALSE.
@@ -89,6 +100,8 @@ BEGIN
 
         FOREACH tbl IN ARRAY names LOOP
             src := to_regclass(format('%I.%I', backup_schema, tbl));
+            SELECT COALESCE(bool_and(attnotnull), false) INTO time_not_null
+              FROM pg_attribute WHERE attrelid=src AND attname='time' AND NOT attisdropped;
             SELECT string_agg(format('%I',attname), ', ' ORDER BY attnum),
                    string_agg(format('s.%I',attname), ', ' ORDER BY attnum),
                    string_agg(format('d.%I',attname), ', ' ORDER BY attnum)
@@ -97,13 +110,31 @@ BEGIN
             -- A native partitioned parent with no children cannot contain rows.
             FOR leaf IN SELECT n.nspname, c.relname FROM pg_inherits i JOIN pg_class c ON c.oid=i.inhrelid
                         JOIN pg_namespace n ON n.oid=c.relnamespace WHERE i.inhparent=src ORDER BY c.relname LOOP
+                EXECUTE format('SELECT min(time), max(time) FROM %I.%I', leaf.nspname, leaf.relname)
+                    INTO min_time, max_time;
+                IF min_time IS NULL THEN
+                    EXECUTE format('SELECT EXISTS (SELECT FROM %I.%I)', leaf.nspname, leaf.relname) INTO has_rows;
+                    IF NOT has_rows THEN CONTINUE; END IF;
+                END IF;
                 EXECUTE format('INSERT INTO %I.%I (%s) SELECT %s FROM %I.%I ON CONFLICT (time,rowid) DO NOTHING',
                     target_schema,tbl,cols,cols,leaf.nspname,leaf.relname);
                 -- The target can also contain legitimate events from the initialization boot.
                 -- Every source key must exist with identical payload (including NULLs and bytea).
-                EXECUTE format('SELECT s.time,s.rowid FROM %I.%I s LEFT JOIN %I.%I d USING (time,rowid)
-                    WHERE d.rowid IS NULL OR ROW(%s) IS DISTINCT FROM ROW(%s) LIMIT 1',
-                    leaf.nspname,leaf.relname,target_schema,tbl,src_cols,dst_cols) INTO bad;
+                -- Bound d.time by the leaf's [min_time, max_time] so TimescaleDB prunes unrelated chunks.
+                IF time_not_null AND min_time IS NOT NULL AND max_time IS NOT NULL THEN
+                    EXECUTE format('SELECT q.time, q.rowid FROM (
+                        SELECT s.time, s.rowid FROM %I.%I s
+                        LEFT JOIN %I.%I d ON d.time >= $1 AND d.time <= $2 AND d.time = s.time AND d.rowid = s.rowid
+                        WHERE d.rowid IS NULL OR ROW(%s) IS DISTINCT FROM ROW(%s)
+                        OFFSET 0
+                    ) q LIMIT 1',
+                        leaf.nspname,leaf.relname,target_schema,tbl,src_cols,dst_cols)
+                        INTO bad USING min_time, max_time;
+                ELSE
+                    EXECUTE format('SELECT s.time,s.rowid FROM %I.%I s LEFT JOIN %I.%I d USING (time,rowid)
+                        WHERE d.rowid IS NULL OR ROW(%s) IS DISTINCT FROM ROW(%s) LIMIT 1',
+                        leaf.nspname,leaf.relname,target_schema,tbl,src_cols,dst_cols) INTO bad;
+                END IF;
                 IF bad.rowid IS NOT NULL THEN
                     RAISE EXCEPTION 'Verification failed: %.%, partition %, time=%, rowid=%. Backup retained; correct the conflict before retrying.',
                         target_schema,tbl,leaf.relname,bad.time,bad.rowid;

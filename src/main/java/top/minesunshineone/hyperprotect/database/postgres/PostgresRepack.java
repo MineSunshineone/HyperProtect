@@ -42,8 +42,14 @@ final class PostgresRepack {
 
     record Candidate(String table, String qualified, long oid, long bytes) {}
 
+    /** Scales REPACK timeout linearly from 60s (<= 256 MiB) up to 900s (15m at 4096 MiB). */
+    static int timeoutSeconds(long bytes) {
+        long blocks = (Math.max(1L, bytes) + 256L * MIB - 1L) / (256L * MIB);
+        return (int) Math.clamp(blocks * 60L, 60L, 900L);
+    }
+
     static void execute(Connection c, Candidate target) throws SQLException {
-        repack(c, target.qualified());
+        repack(c, target.qualified(), target.bytes());
         LOGGER.info("Repacked " + target.qualified() + " concurrently (input " + target.bytes() / MIB + " MiB).");
     }
 
@@ -92,23 +98,57 @@ final class PostgresRepack {
         return null;
     }
 
-    private static void repack(Connection c, String qualified) throws SQLException {
+    private static void repack(Connection c, String qualified, long bytes) throws SQLException {
         // CONCURRENTLY cannot run in a transaction, and its final file swap still needs an
-        // exclusive lock. Preserve a stricter session timeout, including on cancellation.
+        // exclusive lock. Scale timeout to relation size while preserving stricter role settings.
+        int timeoutSec = timeoutSeconds(bytes);
+        int timeoutMs = timeoutSec * 1000;
         try (var st = c.createStatement()) {
-            st.setQueryTimeout(60);
-            int previous;
-            try (var r = st.executeQuery("SELECT setting::int FROM pg_catalog.pg_settings WHERE name='lock_timeout'")) {
-                if (!r.next()) throw new SQLException("Cannot verify lock_timeout");
-                previous = r.getInt(1);
+            st.setQueryTimeout(timeoutSec);
+            int prevLock = -1;
+            int prevStmt = -1;
+            try (var r = st.executeQuery(
+                    "SELECT name, setting::int FROM pg_catalog.pg_settings WHERE name IN ('lock_timeout','statement_timeout')")) {
+                while (r.next()) {
+                    if ("lock_timeout".equals(r.getString(1))) prevLock = r.getInt(2);
+                    else if ("statement_timeout".equals(r.getString(1))) prevStmt = r.getInt(2);
+                }
             }
-            boolean change = previous == 0 || previous > 1000;
-            if (change) st.execute("SET lock_timeout='1s'");
+            if (prevLock < 0 || prevStmt < 0) throw new SQLException("Cannot verify session timeouts");
+            boolean changeLock = prevLock == 0 || prevLock > 1000;
+            boolean changeStmt = prevStmt == 0 || prevStmt > timeoutMs;
+            if (changeLock) st.execute("SET lock_timeout='1s'");
+            Throwable primaryFailure = null;
             try {
+                if (changeStmt) st.execute("SET statement_timeout=" + timeoutMs);
                 st.execute("REPACK (CONCURRENTLY, ANALYZE) " + qualified);
             }
+            catch (SQLException | RuntimeException | Error failure) {
+                primaryFailure = failure;
+                throw failure;
+            }
             finally {
-                if (change) st.execute("SET lock_timeout=" + previous);
+                SQLException cleanupFailure = null;
+                if (changeStmt) {
+                    try {
+                        st.execute("SET statement_timeout=" + prevStmt);
+                    }
+                    catch (SQLException e) {
+                        if (primaryFailure != null) primaryFailure.addSuppressed(e);
+                        else cleanupFailure = e;
+                    }
+                }
+                if (changeLock) {
+                    try {
+                        st.execute("SET lock_timeout=" + prevLock);
+                    }
+                    catch (SQLException e) {
+                        if (primaryFailure != null) primaryFailure.addSuppressed(e);
+                        else if (cleanupFailure != null) cleanupFailure.addSuppressed(e);
+                        else cleanupFailure = e;
+                    }
+                }
+                if (cleanupFailure != null) throw cleanupFailure;
             }
         }
     }
