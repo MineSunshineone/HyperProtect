@@ -93,6 +93,10 @@ public class HelpCommand {
             lines.add(suggestLine(root + " status", root + " status", Phrase.build(Phrase.HELP_STATUS)));
             lines.add(suggestLine(root + " status detail", root + " status detail", Phrase.build(Phrase.STATUS_STORAGE_HEADER)));
         }
+        else if (normalized.equals("database")) {
+            lines.add(suggestLine(root + " database check", root + " database check", Phrase.build(Phrase.HELP_DATABASE_COMMAND)));
+            lines.add(Phrase.build(Phrase.DB_USAGE, root + " database"));
+        }
         else if (normalized.equals("migrate")) {
             lines.add(suggestLine(root + " migrate ", root + " migrate <start|status|stop|reset> [prefix:co_] [t:90d] [filter:clean|none]",
                     Phrase.build(Phrase.HELP_MIGRATE_COMMAND)));
@@ -168,6 +172,7 @@ public class HelpCommand {
         lines.add(suggestLine(root + " undo", root + " undo / apply / cancel", Phrase.build(Phrase.HELP_UNDO_OVERVIEW)));
         lines.add(suggestLine(root + " purge t:30d", root + " purge " + Color.GREY + params, Phrase.build(Phrase.HELP_PURGE_COMMAND)));
         lines.add(suggestLine(root + " status", root + " status", Phrase.build(Phrase.HELP_STATUS_COMMAND)));
+        lines.add(suggestLine(root + " database check", root + " database check", Phrase.build(Phrase.HELP_DATABASE_COMMAND)));
         lines.add(suggestLine(root + " migrate ", root + " migrate " + Color.GREY + "<start|status|stop>", Phrase.build(Phrase.HELP_MIGRATE_COMMAND)));
         lines.add(suggestLine(root + " reload", root + " reload", Phrase.build(Phrase.HELP_RELOAD_COMMAND)));
         lines.add(Color.DARK_AQUA + Phrase.build(Phrase.HELP_OVERVIEW_EXAMPLES_LABEL) + " " + Color.WHITE + Phrase.build(Phrase.HELP_OVERVIEW_EXAMPLES_BODY));
@@ -202,7 +207,7 @@ public class HelpCommand {
         lines.add(Color.GREY + Color.ITALIC + Phrase.build(Phrase.HELP_PARAMETER, root + " help " + Phrase.build(Phrase.HELP_SYNTAX_PARAM)));
     }
 
-    private static String suggestLine(String suggestCmd, String displayCmd, String description) {
+    static String suggestLine(String suggestCmd, String displayCmd, String description) {
         String hover = Color.GREY + Phrase.build(Phrase.HELP_CLICK_SUGGEST, Color.WHITE + suggestCmd.trim());
         String clickable = Chat.COMPONENT_TAG_OPEN + Chat.COMPONENT_SUGGEST
                 + "|" + Chat.escapeComponent(suggestCmd)

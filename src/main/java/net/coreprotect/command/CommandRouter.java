@@ -59,6 +59,8 @@ public final class CommandRouter {
                 (sender, command, label, fullArgs) -> NetworkDebugCommand.runCommand(sender, sender.hasPermission("coreprotect.networking"), fullArgs)));
         router.register(new SimpleSubcommand("give", Collections.emptySet(), "coreprotect.give",
                 (sender, command, label, fullArgs) -> GiveCommand.runCommand(sender, command, label, sender.hasPermission("coreprotect.give"), fullArgs)));
+        router.register(new SimpleSubcommand("database", Collections.emptySet(), "coreprotect.database",
+                (sender, command, label, fullArgs) -> DatabaseCommand.run(sender, label, fullArgs)));
         router.register(new SimpleSubcommand("migrate", Collections.emptySet(), "coreprotect.migrate",
                 (sender, command, label, fullArgs) -> MigrateCommand.runCommand(sender, label, sender.hasPermission("coreprotect.migrate"), fullArgs)));
         return router;

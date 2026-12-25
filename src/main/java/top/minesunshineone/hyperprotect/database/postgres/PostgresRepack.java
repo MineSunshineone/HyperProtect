@@ -10,7 +10,7 @@ import top.minesunshineone.hyperprotect.database.capability.DatabaseCatalogProbe
 import top.minesunshineone.hyperprotect.database.capability.DatabaseVendor;
 import top.minesunshineone.hyperprotect.database.capability.PostgresVersionProfile;
 
-/** Optional final step of native PostgreSQL #optimize. Never used by startup or automatic retention. */
+/** Opt-in native PostgreSQL maintenance. Never used by startup or automatic retention. */
 final class PostgresRepack {
     private static final Logger LOGGER = Logger.getLogger("HyperProtect");
     private static final long MIB = 1L << 20;
@@ -33,13 +33,29 @@ final class PostgresRepack {
     /** Accept one candidate only. The cap limits the input, not available disk or total WAL. */
     static boolean tryOne(Connection c, String prefix, int maxMiB, PostgresPurgeExecutor.CancellationCheck cancel)
             throws SQLException, InterruptedException {
-        if (maxMiB < 32 || maxMiB > 4096 || !c.getAutoCommit() || c.isReadOnly()) return false;
+        if (c.isReadOnly()) return false;
+        Candidate target = candidate(c, prefix, maxMiB, cancel);
+        if (target == null) return false;
+        execute(c, target);
+        return true;
+    }
+
+    record Candidate(String table, String qualified, long oid, long bytes) {}
+
+    static void execute(Connection c, Candidate target) throws SQLException {
+        repack(c, target.qualified());
+        LOGGER.info("Repacked " + target.qualified() + " concurrently (input " + target.bytes() / MIB + " MiB).");
+    }
+
+    static Candidate candidate(Connection c, String prefix, int maxMiB, PostgresPurgeExecutor.CancellationCheck cancel)
+            throws SQLException, InterruptedException {
+        if (maxMiB < 32 || maxMiB > 4096 || !c.getAutoCommit()) return null;
         var version = DatabaseCatalogProbe.probeServerVersion(c, DatabaseVendor.POSTGRESQL);
-        if (!PostgresVersionProfile.forVersion(version, false).supportsNativeRepack()) return false;
+        if (!PostgresVersionProfile.forVersion(version, false).supportsNativeRepack()) return null;
         String ns = DatabaseCatalogProbe.probeExtensionSchema(c, "pgstattuple");
         if (ns == null) {
             LOGGER.warning("Optional REPACK skipped: pgstattuple is not installed or its schema is unreadable.");
-            return false;
+            return null;
         }
         String measure = "SELECT approx_free_percent FROM " + DatabaseCapabilities.extensionPrefix(ns)
                 + "pgstattuple_approx(?::oid::regclass)";
@@ -51,13 +67,15 @@ final class PostgresRepack {
                 if (cancel != null) cancel.check();
                 String table = safe + suffix;
                 candidate.setString(1, table);
+                long oid;
                 String qualified;
                 long bytes;
                 try (var r = candidate.executeQuery()) {
                     if (!r.next()) continue;
                     bytes = r.getLong(3);
                     if (bytes < 32 * MIB || bytes > maxMiB * MIB) continue;
-                    stats.setLong(1, r.getLong(1));
+                    oid = r.getLong(1);
+                    stats.setLong(1, oid);
                     qualified = r.getString(2);
                 }
                 if (!PostgresMaintenance.relationIdle(c, table, true)) continue;
@@ -68,12 +86,10 @@ final class PostgresRepack {
                 }
                 if (cancel != null) cancel.check();
                 if (!PostgresMaintenance.relationIdle(c, table, true)) continue;
-                repack(c, qualified);
-                LOGGER.info("Repacked " + qualified + " concurrently after VACUUM (input " + bytes / MIB + " MiB).");
-                return true;
+                return new Candidate(table, qualified, oid, bytes);
             }
         }
-        return false;
+        return null;
     }
 
     private static void repack(Connection c, String qualified) throws SQLException {

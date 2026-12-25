@@ -1163,7 +1163,7 @@ public class Database extends Queue {
         var pool = ConfigHandler.hikariDataSource;
         // Sample before borrowing, or a one-connection pool always looks saturated.
         int targetMiB = config.TIMESCALE_BLOCK_TARGET_MIB;
-        if (targetMiB > 0 && (indexWorkerRunning || maintenanceUnderPressure(pool))) targetMiB = 0;
+        if (targetMiB > 0 && (manualMaintenance || indexWorkerRunning || maintenanceUnderPressure(pool))) targetMiB = 0;
         try (Connection connection = getConnection(false)) {
             if (connection != null && ConfigHandler.databaseType == DatabaseType.POSTGRESQL_TIMESCALEDB
                     && pool == ConfigHandler.hikariDataSource && config == Config.getGlobal() && config.TIMESCALE_HOT_WINDOW_SECONDS == 0) {
@@ -1205,7 +1205,7 @@ public class Database extends Queue {
         Config global = Config.getGlobal();
         long retentionSeconds = global != null ? global.autoPurgeRetentionSeconds() : 0L;
         DatabaseType dbType = ConfigHandler.databaseType;
-        if (retentionSeconds < Config.MIN_AUTO_PURGE_RETENTION_SECONDS
+        if (manualMaintenance || retentionSeconds < Config.MIN_AUTO_PURGE_RETENTION_SECONDS
                 || dbType == null || !dbType.isPostgreSQL()
                 || !ConfigHandler.serverRunning
                 || ConfigHandler.purgeRunning
@@ -1318,7 +1318,7 @@ public class Database extends Queue {
     private static boolean coldMergeAllowed() {
         return ConfigHandler.serverRunning && ConfigHandler.databaseType == DatabaseType.POSTGRESQL_TIMESCALEDB
                 && !ConfigHandler.purgeRunning && !AUTO_PURGE_RUNNING.get() && !ConfigHandler.converterRunning
-                && !ConfigHandler.migrationRunning && !isMigrationLeaseActive() && !indexWorkerRunning
+                && !ConfigHandler.migrationRunning && !isMigrationLeaseActive() && !indexWorkerRunning && !manualMaintenance
                 && !Consumer.isDatabaseReloadBlocked() && !Consumer.isPersistenceHalted();
     }
 
@@ -1375,11 +1375,45 @@ public class Database extends Queue {
     private static final Object INDEX_WORKER_MONITOR = new Object();
     private static IndexMaintenanceTarget requestedIndexMaintenance;
     private static volatile boolean indexWorkerRunning;
+    private static volatile boolean manualMaintenance;
+
+    /** Reserve the same maintenance window as the automatic index worker, without queuing DDL. */
+    public static boolean beginManualMaintenance() {
+        synchronized (INDEX_WORKER_MONITOR) {
+            if (manualMaintenance || indexWorkerRunning) return false;
+            manualMaintenance = true;
+            return true;
+        }
+    }
+
+    public static void endManualMaintenance() {
+        manualMaintenance = false;
+    }
+
+    public static boolean maintenanceReady() {
+        return ConfigHandler.serverRunning && databaseAccessAllowed(false) && !isMigrationLeaseActive()
+                && !Consumer.isBackgroundPurgeRunning() && !maintenanceUnderPressure(ConfigHandler.hikariDataSource);
+    }
+
+    /** A disposable registered session keeps timeouts out of both gameplay pools. */
+    public static Connection openInspectionConnection() throws SQLException {
+        Consumer.lockDatabaseAccess();
+        try {
+            if (!databaseAccessAllowed(false) || !isActiveDatabaseOpen()) return null;
+            Connection c = ConfigHandler.databaseType.isMySQL() ? openDirectMySQLConnection(70000)
+                    : openDirectPostgresMaintenanceConnection(ConfigHandler.databaseType);
+            registerConnection(c);
+            return c;
+        }
+        finally {
+            Consumer.unlockDatabaseAccess();
+        }
+    }
 
     /** Re-inspect the activated target, not a process-global pending flag from a previous schema. */
     public static boolean scheduleDeferredIndexMaintenance() {
         synchronized (INDEX_WORKER_MONITOR) {
-            if (!indexMaintenanceEnabled() || ConfigHandler.hikariDataSource == null) {
+            if (manualMaintenance || !indexMaintenanceEnabled() || ConfigHandler.hikariDataSource == null) {
                 requestedIndexMaintenance = null;
                 return false;
             }

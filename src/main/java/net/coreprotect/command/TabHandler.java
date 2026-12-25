@@ -32,7 +32,7 @@ import net.coreprotect.language.LocalizedNames;
 public class TabHandler implements TabCompleter {
 
     private static final String[] HELP = { "inspect", "i", "rollback", "restore", "lookup", "near", "page", "purge", "teleport", "tp", "status", "stats", "version",
-            "migrate", "reload", "undo", "consumer",
+            "database", "migrate", "reload", "undo", "consumer",
             "params", "users", "time", "radius", "c:", "coord:", "coords:", "location:", "action", "include", "i:", "exclude", "filter" };
     private static final String[] PARAMS = new String[] { "user:", "time:", "radius:", "action:", "include:", "exclude:", "filter:", "#container" };
     private static final String[] ACTIONS = new String[] { "block", "+block", "-block", "click", "kill", "spawn", "+container", "-container", "container", "chat", "command", "+inventory", "-inventory", "inventory", "item", "+item", "-item", "sign", "session", "+session", "-session", "username" };
@@ -67,6 +67,14 @@ public class TabHandler implements TabCompleter {
         String currentArg = args[args.length - 1].toLowerCase(Locale.ROOT).trim();
         String lastArg = args.length > 1 ? args[args.length - 2].toLowerCase(Locale.ROOT).trim() : "";
 
+        if (argument0.equals("database")) {
+            if (!canUseSubcommand(sender, "database")) return List.of();
+            if (args.length == 2) return StringUtil.copyPartialMatches(currentArg, List.of("check", "optimize", "progress"), new ArrayList<>());
+            if (args.length == 3 && lastArg.equals("optimize")) {
+                return StringUtil.copyPartialMatches(currentArg, List.of("trim", "repack", "confirm"), new ArrayList<>());
+            }
+            return List.of();
+        }
         if (argument0.equals("status") || argument0.equals("stats") || argument0.equals("version")) {
             return args.length == 2 && canUseSubcommand(sender, "status")
                     ? StringUtil.copyPartialMatches(currentArg, List.of("detail"), new ArrayList<>()) : List.of();
@@ -152,6 +160,8 @@ public class TabHandler implements TabCompleter {
             case "stats":
             case "version":
                 return canUseSubcommand(sender, "status");
+            case "database":
+                return canUseSubcommand(sender, "database");
             case "migrate":
                 return canUseSubcommand(sender, "migrate");
             case "reload":

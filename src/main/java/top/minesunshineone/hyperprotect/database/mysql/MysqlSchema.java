@@ -86,6 +86,20 @@ public final class MysqlSchema {
                 + " ADD INDEX entity_spawn_block_rowid_index(block_rowid,removed), ALGORITHM=INPLACE, LOCK=NONE";
     }
 
+    private static final String SPAWN_INDEX_QUERY = "SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name=? "
+                + "GROUP BY index_name HAVING MAX(CASE WHEN seq_in_index=1 AND column_name='block_rowid' THEN 1 ELSE 0 END)=1 "
+                + "AND MAX(CASE WHEN seq_in_index=2 AND column_name='removed' THEN 1 ELSE 0 END)=1";
+
+    public static boolean hasSpawnBlockIndex(Connection connection, String prefix) throws SQLException {
+        try (PreparedStatement check = connection.prepareStatement(SPAWN_INDEX_QUERY)) {
+            check.setQueryTimeout(5);
+            check.setString(1, prefix + "entity_spawn");
+            try (ResultSet rs = check.executeQuery()) {
+                return rs.next();
+            }
+        }
+    }
+
     /**
      * Verifies that {@code <prefix>entity_spawn} has a composite index on {@code (block_rowid, removed)}.
      * When {@code allowDdl} is {@code true}, creates it online using {@code ALGORITHM=INPLACE, LOCK=NONE};
@@ -96,10 +110,7 @@ public final class MysqlSchema {
         String resolvedPrefix = prefix == null ? "" : prefix;
         String table = resolvedPrefix + "entity_spawn";
         String ddlSql = buildSpawnBlockIndexDdl(resolvedPrefix);
-        String query = "SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name=? "
-                + "GROUP BY index_name HAVING MAX(CASE WHEN seq_in_index=1 AND column_name='block_rowid' THEN 1 ELSE 0 END)=1 "
-                + "AND MAX(CASE WHEN seq_in_index=2 AND column_name='removed' THEN 1 ELSE 0 END)=1";
-        try (PreparedStatement check = connection.prepareStatement(query)) {
+        try (PreparedStatement check = connection.prepareStatement(SPAWN_INDEX_QUERY)) {
             check.setQueryTimeout(5);
             check.setString(1, table);
             try (ResultSet rs = check.executeQuery()) {

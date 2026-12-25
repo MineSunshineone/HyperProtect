@@ -88,6 +88,7 @@ public final class CommandExecutorPool {
             lookupExecutor = null;
             shutdownExecutor(rollbackExecutor);
             rollbackExecutor = null;
+            DatabaseCommand.reset();
         }
     }
 

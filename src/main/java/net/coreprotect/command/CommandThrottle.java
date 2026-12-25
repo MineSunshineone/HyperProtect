@@ -318,7 +318,7 @@ public final class CommandThrottle {
         });
     }
 
-    private static Object key(CommandSender sender) {
+    static Object key(CommandSender sender) {
         if (sender == null) {
             return null;
         }
