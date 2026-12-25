@@ -135,8 +135,12 @@ public final class EntityInteractionLookup {
                 int displayY = displayLocation == null ? row.originY : displayLocation.y;
                 int displayZ = displayLocation == null ? row.originZ : displayLocation.z;
                 if (!found) {
-                    TeleportCommand.recordLookupCoordinate(commandSender, displayWorldId, displayX, displayY, displayZ);
-                    result.add(Color.WHITE + "----- " + Color.DARK_AQUA + Phrase.build(Phrase.INTERACTIONS_HEADER) + Color.WHITE + " ----- " + ChatUtils.getCoordinates(resolvedCommand, displayWorldId, displayX, displayY, displayZ, false, false));
+                    String header = Color.WHITE + "----- " + Color.DARK_AQUA + Phrase.build(Phrase.INTERACTIONS_HEADER) + Color.WHITE + " -----";
+                    if (displayLocation != null) {
+                        TeleportCommand.recordLookupCoordinate(commandSender, displayWorldId, displayX, displayY, displayZ);
+                        header += " " + ChatUtils.getCoordinates(resolvedCommand, displayWorldId, displayX, displayY, displayZ, false, false);
+                    }
+                    result.add(header);
                 }
                 found = true;
 
@@ -151,6 +155,11 @@ public final class EntityInteractionLookup {
                 String targetIdentifier = (tooltipType != null && !tooltipType.isEmpty() && !"unknown".equals(tooltipType)) ? tooltipType : target;
                 String targetComponent = LocalizedNames.formatEntityComponent(targetIdentifier, tooltip);
                 result.add(timeAgo + " " + Color.WHITE + "- " + Phrase.build(Phrase.LOOKUP_ENTITY_INTERACTION, Color.DARK_AQUA + rollbackFormat + actorDisplay + Color.WHITE + rollbackFormat, Color.DARK_AQUA + rollbackFormat + targetComponent + Color.WHITE + coordinateInfo, selector));
+                // Without a shared entity position, each interaction can have a different origin.
+                if (displayLocation == null) {
+                    TeleportCommand.recordLookupCoordinate(commandSender, displayWorldId, displayX, displayY, displayZ);
+                    result.add(Color.GREY + "^ " + ChatUtils.getCoordinates(resolvedCommand, displayWorldId, displayX, displayY, displayZ, true, true));
+                }
                 PluginChannelListener.getInstance().sendData(commandSender, row.time, Phrase.LOOKUP_ENTITY_INTERACTION, selector, resultUser, target, -1, displayX, displayY, displayZ, displayWorldId, rollbackFormat, false, false);
             }
 

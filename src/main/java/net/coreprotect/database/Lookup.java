@@ -1,7 +1,9 @@
 package net.coreprotect.database;
 
+import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -9,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 import org.bukkit.Location;
 import org.bukkit.block.Block;
@@ -25,6 +28,11 @@ import net.coreprotect.model.lookup.LookupRollbackState;
 import net.coreprotect.model.lookup.LookupSummaryPage;
 import net.coreprotect.model.lookup.LookupSummaryRow;
 import net.coreprotect.model.rollback.RollbackRowSnapshot;
+
+import top.minesunshineone.hyperprotect.database.capability.DatabaseCatalogProbe;
+import top.minesunshineone.hyperprotect.database.capability.DatabaseServerVersion;
+import top.minesunshineone.hyperprotect.database.capability.DatabaseVendor;
+import top.minesunshineone.hyperprotect.database.capability.MysqlDialectProfile;
 
 public class Lookup extends Queue {
 
@@ -473,22 +481,115 @@ public class Lookup extends Queue {
         return new LookupSummaryPage(totalRows, rows);
     }
 
+    private static final int MAX_WINDOW_FUNCTION_CACHE_ENTRIES = 32;
+    private static final ConcurrentHashMap<String, Boolean> WINDOW_FUNCTION_SUPPORT_CACHE = new ConcurrentHashMap<>();
+
     public static boolean supportsSummaryWindowFunctions(Statement statement) {
+        if (statement == null) {
+            return false;
+        }
         try {
-            DatabaseMetaData metadata = statement.getConnection().getMetaData();
-            String product = metadata.getDatabaseProductName().toLowerCase(java.util.Locale.ROOT);
-            if (product.contains("postgresql")) {
-                return true;
-            }
-            int major = metadata.getDatabaseMajorVersion();
-            int minor = metadata.getDatabaseMinorVersion();
-            if (product.contains("mariadb")) {
-                return major > 10 || (major == 10 && minor >= 2);
-            }
-            return product.contains("mysql") && major >= 8;
+            return supportsSummaryWindowFunctions(statement.getConnection());
         }
         catch (Exception e) {
             return false;
+        }
+    }
+
+    public static boolean supportsSummaryWindowFunctions(Connection connection) {
+        if (connection == null) {
+            return false;
+        }
+        try {
+            String cacheKey = buildWindowFunctionCacheKey(connection);
+            if (cacheKey != null) {
+                Boolean cached = WINDOW_FUNCTION_SUPPORT_CACHE.get(cacheKey);
+                if (cached != null) {
+                    return cached.booleanValue();
+                }
+            }
+            boolean supported = probeSummaryWindowFunctionSupport(connection);
+            if (cacheKey != null) {
+                if (WINDOW_FUNCTION_SUPPORT_CACHE.size() >= MAX_WINDOW_FUNCTION_CACHE_ENTRIES) {
+                    WINDOW_FUNCTION_SUPPORT_CACHE.clear();
+                }
+                WINDOW_FUNCTION_SUPPORT_CACHE.put(cacheKey, Boolean.valueOf(supported));
+            }
+            return supported;
+        }
+        catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static boolean probeSummaryWindowFunctionSupport(Connection connection) {
+        DatabaseVendor vendor = DatabaseCatalogProbe.probeVendor(connection, null);
+        if (vendor.isPostgreSQL()) {
+            return true;
+        }
+        if (!vendor.isMySqlFamily()) {
+            return false;
+        }
+        DatabaseServerVersion version = DatabaseCatalogProbe.probeServerVersion(connection, vendor);
+        return MysqlDialectProfile.supportsWindowFunctions(vendor, version);
+    }
+
+    private static String buildWindowFunctionCacheKey(Connection connection) {
+        try {
+            DatabaseMetaData metadata = connection.getMetaData();
+            if (metadata == null) {
+                return null;
+            }
+            String product = safeMetaString(metadata::getDatabaseProductName);
+            String productVersion = safeMetaString(metadata::getDatabaseProductVersion);
+            String url = safeMetaString(metadata::getURL);
+            String driver = safeMetaString(metadata::getDriverName);
+            int major = safeMetaInt(metadata::getDatabaseMajorVersion);
+            int minor = safeMetaInt(metadata::getDatabaseMinorVersion);
+            if (product == null && productVersion == null && url == null && driver == null && major <= 0) {
+                return null;
+            }
+            boolean isPostgres = (product != null && product.toLowerCase(java.util.Locale.ROOT).contains("postgres"))
+                    || (url != null && url.toLowerCase(java.util.Locale.ROOT).contains("postgres"));
+            if (!isPostgres && (productVersion == null || productVersion.isBlank()) && major <= 0) {
+                return null;
+            }
+            return (url == null ? "" : url) + '|'
+                    + (driver == null ? "" : driver) + '|'
+                    + (product == null ? "" : product) + '|'
+                    + (productVersion == null ? "" : productVersion) + '|'
+                    + major + '.' + minor;
+        }
+        catch (SQLException | RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    @FunctionalInterface
+    private interface MetaStringSupplier {
+        String get() throws SQLException;
+    }
+
+    @FunctionalInterface
+    private interface MetaIntSupplier {
+        int get() throws SQLException;
+    }
+
+    private static String safeMetaString(MetaStringSupplier supplier) {
+        try {
+            return supplier.get();
+        }
+        catch (SQLException | AbstractMethodError | RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static int safeMetaInt(MetaIntSupplier supplier) {
+        try {
+            return supplier.get();
+        }
+        catch (SQLException | AbstractMethodError | RuntimeException ignored) {
+            return 0;
         }
     }
 

@@ -77,7 +77,7 @@ BEGIN
         EXECUTE format('UPDATE %I.migration_sources SET verified_target=NULL', backup_schema);
         -- Snapshot and pause atomically. A retry must not replace the original state with FALSE.
         FOR job IN SELECT job_id, hypertable_name, scheduled FROM timescaledb_information.jobs
-                   WHERE hypertable_schema=target_schema AND hypertable_name=ANY(names) AND proc_name='policy_compression' LOOP
+                   WHERE hypertable_schema=target_schema AND hypertable_name=ANY(names) AND proc_name IN ('policy_compression','policy_columnstore') LOOP
             EXECUTE format('INSERT INTO %I.migration_jobs VALUES ($1,$2,$3) ON CONFLICT (job_id) DO NOTHING', backup_schema)
                 USING job.job_id, job.hypertable_name, job.scheduled;
             IF job.scheduled THEN EXECUTE format('SELECT %I.alter_job($1, scheduled => FALSE)', ts_schema) USING job.job_id; END IF;
@@ -151,7 +151,7 @@ BEGIN
     -- Shared by normal completion and manual recovery. Do not touch unrelated/new jobs.
     FOR job IN EXECUTE format('SELECT * FROM %I.migration_jobs ORDER BY job_id',backup_schema) LOOP
         IF EXISTS (SELECT FROM timescaledb_information.jobs j WHERE j.job_id=job.job_id) THEN
-            IF NOT EXISTS (SELECT FROM timescaledb_information.jobs j WHERE j.job_id=job.job_id AND j.proc_name='policy_compression'
+            IF NOT EXISTS (SELECT FROM timescaledb_information.jobs j WHERE j.job_id=job.job_id AND j.proc_name IN ('policy_compression','policy_columnstore')
                             AND j.hypertable_schema=target_schema AND j.hypertable_name=job.table_name) THEN
                 RAISE EXCEPTION 'Job % no longer identifies the recorded compression policy; inspect before retrying', job.job_id;
             END IF;

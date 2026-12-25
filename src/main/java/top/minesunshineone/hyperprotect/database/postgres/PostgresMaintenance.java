@@ -3,7 +3,6 @@ package top.minesunshineone.hyperprotect.database.postgres;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Savepoint;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -13,13 +12,16 @@ import java.util.Objects;
 import java.util.logging.Logger;
 
 import net.coreprotect.database.DatabaseType;
+import top.minesunshineone.hyperprotect.database.capability.DatabaseCapabilities;
+import top.minesunshineone.hyperprotect.database.capability.JdbcSavepoints;
 
 /**
- * Runtime diagnostics and maintenance helpers for PostgreSQL 17 and TimescaleDB deployments.
+ * Runtime diagnostics and maintenance helpers for PostgreSQL 17/18/19+ and TimescaleDB deployments.
  *
  * <p>On startup, inspects {@code max_locks_per_transaction}, {@code max_connections},
- * TimescaleDB chunk count, {@code jit}, {@code shared_buffers}, and {@code timescaledb.enable_chunk_skipping}
- * to log concise, actionable tuning hints derived from {@link PostgresTuningGenerator}.
+ * TimescaleDB chunk count, {@code jit}, {@code shared_buffers}, {@code timescaledb.enable_chunk_skipping},
+ * and (on PostgreSQL 18+) {@code io_method}/{@code io_workers} to log concise, actionable tuning hints
+ * derived from {@link PostgresTuningGenerator}.
  */
 public final class PostgresMaintenance {
 
@@ -32,13 +34,30 @@ public final class PostgresMaintenance {
     public static final int DEFAULT_RECOMMENDED_MAX_LOCKS_PER_TRANSACTION = 4096;
 
     /**
-     * Conservative shared memory bytes per lock slot in PostgreSQL 17 (64-bit):
+     * Conservative shared memory bytes per lock slot in PostgreSQL (64-bit):
      * {@code LOCK} (~136 B) + 2×{@code PROCLOCK} (~128 B) + hash entries &amp; overhead (~86 B) ≈ 350 B.
      */
     public static final long ESTIMATED_BYTES_PER_LOCK_SLOT = 350L;
 
     /** Minimum recommended {@code shared_buffers} before logging a startup tuning hint (256 MiB). */
     public static final long MIN_RECOMMENDED_SHARED_BUFFERS_BYTES = 256L * PostgresTuningGenerator.MIB;
+
+    /**
+     * Version-safe aggregate I/O statistics read from {@code pg_catalog.pg_stat_io}.
+     * Uses PostgreSQL 18+ {@code read_bytes}/{@code write_bytes}/{@code extend_bytes} columns
+     * on PG &ge; 18 and {@code op_bytes}-scaled counts on PG 17.
+     */
+    public record PgStatIoSummary(
+            long reads,
+            long writes,
+            long extendsCount,
+            long hits,
+            long evictions,
+            long readBytes,
+            long writeBytes,
+            long extendBytes,
+            boolean usesPg18ByteColumns) {
+    }
 
     /**
      * Snapshot of live PostgreSQL / TimescaleDB startup settings and actionable tuning hints
@@ -143,13 +162,52 @@ public final class PostgresMaintenance {
     }
 
     /**
-     * Estimates PostgreSQL 17 shared lock table memory footprint in MiB using nominal
+     * Estimates PostgreSQL shared lock table memory footprint in MiB using nominal
      * {@code max_locks_per_transaction * max_connections} slots (plus typical ~38 background worker slots).
      */
     public static long estimateLockTableShmemMiB(int maxLocksPerTransaction, int maxConnections) {
         long effectiveBackends = Math.max(1L, maxConnections) + 38L;
         long totalBytes = (long) Math.max(1, maxLocksPerTransaction) * effectiveBackends * ESTIMATED_BYTES_PER_LOCK_SLOT;
         return Math.max(1L, (totalBytes + (1024L * 1024L - 1L)) / (1024L * 1024L));
+    }
+
+    // A queued DDL lock can make new writers wait behind an older writer.
+    // Check the target and its chunks, not unrelated tables or databases.
+    // There is still a race after the snapshot, so the worker keeps both timeouts.
+    static boolean canStartIndexDdl(Connection connection, String table, boolean exclusive) {
+        if (relationIdle(connection, table, exclusive)) return true;
+        LOGGER.warning("Deferred index maintenance on " + table
+                + ": relation busy or unverifiable; retry off-peak with /hp reload.");
+        return false;
+    }
+
+    static boolean relationIdle(Connection connection, String table, boolean exclusive) {
+        String sql = """
+                WITH target AS (
+                    SELECT c.oid FROM pg_catalog.pg_class c
+                    JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+                    WHERE n.nspname=current_schema() AND c.relname=?
+                ), relations AS (
+                    SELECT oid FROM target UNION ALL
+                    SELECT inhrelid FROM pg_catalog.pg_inherits JOIN target ON inhparent=target.oid
+                )
+                SELECT EXISTS (SELECT FROM target) AND NOT EXISTS (
+                    SELECT FROM pg_catalog.pg_locks l JOIN relations r ON r.oid=l.relation
+                    WHERE l.locktype='relation' AND l.pid IS DISTINCT FROM pg_backend_pid()
+                      AND l.database=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database())
+                      AND (? OR NOT l.granted OR l.mode NOT IN ('AccessShareLock','RowShareLock','ShareLock')))
+                """;
+        Boolean idle = JdbcSavepoints.queryOptional(connection, "hp_index_pressure", () -> {
+            try (var check = connection.prepareStatement(sql)) {
+                check.setQueryTimeout(2);
+                check.setString(1, table);
+                check.setBoolean(2, exclusive);
+                try (ResultSet rs = check.executeQuery()) {
+                    return rs.next() && rs.getBoolean(1);
+                }
+            }
+        }, null);
+        return Boolean.TRUE.equals(idle);
     }
 
     /**
@@ -207,16 +265,22 @@ public final class PostgresMaintenance {
 
     static StartupTuningDiagnostics checkStartupTuningDiagnostics(Connection connection, DatabaseType effectiveMode,
             Logger logger, boolean chunkSkippingVerified) {
+        return checkStartupTuningDiagnostics(connection, effectiveMode, logger, chunkSkippingVerified, null);
+    }
+
+    static StartupTuningDiagnostics checkStartupTuningDiagnostics(Connection connection, DatabaseType effectiveMode,
+            Logger logger, boolean chunkSkippingVerified, DatabaseCapabilities capabilities) {
         Objects.requireNonNull(connection, "connection");
         DatabaseType resolvedMode = (effectiveMode != null && effectiveMode.isPostgreSQL())
                 ? effectiveMode
                 : DatabaseType.POSTGRESQL;
         Logger targetLogger = logger != null ? logger : LOGGER;
 
-        Map<String, String> settings = querySettingsBatch(connection,
-                resolvedMode.isTimescaleDB()
-                        ? "'jit','shared_buffers','max_locks_per_transaction','timescaledb.enable_chunk_skipping'"
-                        : "'jit','shared_buffers','max_locks_per_transaction'");
+        // Include PG 18+ AIO/vacuum/auth GUCs in the same pg_settings lookup:
+        // PG 17 cleanly omits unknown names with zero extra round-trips and zero errors.
+        String names = "'jit','shared_buffers','max_locks_per_transaction','io_method','password_encryption'";
+        if (resolvedMode.isTimescaleDB()) names += ",'timescaledb.enable_chunk_skipping'";
+        Map<String, String> settings = querySettingsBatch(connection, names);
         String jit = settings != null ? settings.get("jit") : queryStringSetting(connection, "SHOW jit");
         String rawSharedBuffers = settings != null ? settings.get("shared_buffers") : queryStringSetting(connection, "SHOW shared_buffers");
         Long sharedBuffersBytes = PostgresTuningGenerator.parsePostgresSizeBytes(rawSharedBuffers);
@@ -226,15 +290,25 @@ public final class PostgresMaintenance {
         String chunkSkipping = resolvedMode.isTimescaleDB()
                 ? (settings != null ? settings.get("timescaledb.enable_chunk_skipping") : queryStringSetting(connection, "SHOW timescaledb.enable_chunk_skipping"))
                 : null;
+        String ioMethod = settings != null ? settings.get("io_method") : null;
+        String passwordEncryption = settings != null ? settings.get("password_encryption") : null;
 
         long estimatedBudgetBytes = (sharedBuffersBytes != null && sharedBuffersBytes >= 512L * PostgresTuningGenerator.MIB)
                 ? Math.max(4L * PostgresTuningGenerator.GIB, sharedBuffersBytes * 3L)
                 : 4L * PostgresTuningGenerator.GIB;
         int cores = Math.max(2, Runtime.getRuntime().availableProcessors());
-        PostgresTuningGenerator.TuningRecommendation rec =
-                PostgresTuningGenerator.compute(estimatedBudgetBytes, cores, resolvedMode);
+        PostgresTuningGenerator.TuningRecommendation rec = capabilities != null
+                ? PostgresTuningGenerator.compute(estimatedBudgetBytes, cores, capabilities)
+                : PostgresTuningGenerator.compute(estimatedBudgetBytes, cores, resolvedMode);
 
-        List<String> hints = new ArrayList<>(4);
+        if (capabilities != null) {
+            String tsCompatWarning = capabilities.postgresProfile().timescaleCompatibilityWarning();
+            if (tsCompatWarning != null && !tsCompatWarning.isBlank()) {
+                targetLogger.warning(tsCompatWarning);
+            }
+        }
+
+        List<String> hints = new ArrayList<>(5);
         if (jit != null && "on".equalsIgnoreCase(jit.trim())) {
             hints.add("jit = on for this session (HyperProtect lookup connections already set jit = off)");
         }
@@ -248,6 +322,14 @@ public final class PostgresMaintenance {
         if (maxLocks != null && maxLocks > 0 && maxLocks < MIN_SAFE_MAX_LOCKS_PER_TRANSACTION) {
             hints.add("max_locks_per_transaction = " + maxLocks
                     + " (recommended >= " + rec.recommendedMaxLocksPerTransaction() + ")");
+        }
+        if (capabilities != null && capabilities.supportsAsyncIo()
+                && ioMethod != null && "sync".equalsIgnoreCase(ioMethod.trim())) {
+            hints.add("io_method = sync disables PostgreSQL 18+ asynchronous I/O (recommended io_method = 'worker' or 'io_uring' on Linux in postgresql.conf)");
+        }
+        if (capabilities != null && capabilities.supportsAsyncIo()
+                && passwordEncryption != null && "md5".equalsIgnoreCase(passwordEncryption.trim())) {
+            hints.add("password_encryption = md5 is deprecated in PostgreSQL 18 (migrate to scram-sha-256)");
         }
 
         List<String> immutableHints = List.copyOf(hints);
@@ -265,6 +347,98 @@ public final class PostgresMaintenance {
                 immutableHints);
     }
 
+    /**
+     * Builds a version-safe {@code pg_catalog.pg_stat_io} aggregate query:
+     * uses {@code read_bytes}, {@code write_bytes}, and {@code extend_bytes} on PostgreSQL &ge; 18
+     * (where {@code op_bytes} was removed), and {@code op_bytes}-scaled counts on PostgreSQL &le; 17.
+     */
+    public static String buildPgStatIoQuery(DatabaseCapabilities capabilities) {
+        boolean bytes = capabilities != null && capabilities.usesPgStatIoByteColumns();
+        String sizes = bytes
+                ? "COALESCE(SUM(read_bytes), 0)::bigint, COALESCE(SUM(write_bytes), 0)::bigint, COALESCE(SUM(extend_bytes), 0)::bigint "
+                : "COALESCE(SUM(reads * op_bytes), 0)::bigint, COALESCE(SUM(writes * op_bytes), 0)::bigint, COALESCE(SUM(extends * op_bytes), 0)::bigint ";
+        return "SELECT COALESCE(SUM(reads), 0)::bigint, COALESCE(SUM(writes), 0)::bigint, "
+                + "COALESCE(SUM(extends), 0)::bigint, COALESCE(SUM(hits), 0)::bigint, COALESCE(SUM(evictions), 0)::bigint, "
+                + sizes + "FROM pg_catalog.pg_stat_io";
+    }
+
+    /**
+     * Reads a version-safe aggregate I/O snapshot from {@code pg_catalog.pg_stat_io}.
+     * Savepoint-protected and never throws on missing privileges, older PG versions, or mock connections.
+     *
+     * @return aggregate I/O statistics, or {@code null} when unreadable
+     */
+    public static PgStatIoSummary readPgStatIoSummary(Connection connection, DatabaseCapabilities capabilities) {
+        if (connection == null) {
+            return null;
+        }
+        boolean usesByteCols = capabilities != null && capabilities.usesPgStatIoByteColumns();
+        String sql = buildPgStatIoQuery(capabilities);
+        return JdbcSavepoints.queryOptional(connection, "hp_pg_stat_io", () -> {
+            try (Statement statement = connection.createStatement()) {
+                if (statement == null) {
+                    return null;
+                }
+                try (ResultSet rs = statement.executeQuery(sql)) {
+                    if (rs != null && rs.next()) {
+                        return new PgStatIoSummary(
+                                rs.getLong(1),
+                                rs.getLong(2),
+                                rs.getLong(3),
+                                rs.getLong(4),
+                                rs.getLong(5),
+                                rs.getLong(6),
+                                rs.getLong(7),
+                                rs.getLong(8),
+                                usesByteCols);
+                    }
+                }
+            }
+            return null;
+        }, null);
+    }
+
+    /**
+     * Best-effort read-only check for tables in {@code current_schema()} still using the deprecated
+     * {@code hypercore} table access method (deprecated in TimescaleDB 2.21, removed in 2.22).
+     * Logs an actionable advisory warning before upgrading to TimescaleDB &ge; 2.22; never emits
+     * {@code SET ACCESS METHOD hypercore} and never throws on restricted permissions.
+     */
+    static List<String> checkDeprecatedHypercoreAccessMethod(Connection connection, String prefix, Logger logger) {
+        if (connection == null) {
+            return List.of();
+        }
+        Logger targetLogger = logger != null ? logger : LOGGER;
+        String sql = "SELECT c.relname FROM pg_catalog.pg_class c "
+                + "JOIN pg_catalog.pg_am a ON a.oid = c.relam "
+                + "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+                + "WHERE n.nspname = current_schema() AND a.amname = 'hypercore'";
+        List<String> affected = JdbcSavepoints.queryOptional(connection, "hp_check_hypercore_am", () -> {
+            List<String> names = new ArrayList<>();
+            try (Statement statement = connection.createStatement()) {
+                if (statement == null) {
+                    return names;
+                }
+                try (ResultSet rs = statement.executeQuery(sql)) {
+                    while (rs != null && rs.next()) {
+                        String relname = rs.getString(1);
+                        if (relname != null && !relname.isBlank()) {
+                            names.add(relname.trim());
+                        }
+                    }
+                }
+            }
+            return names;
+        }, List.of());
+        if (!affected.isEmpty()) {
+            targetLogger.warning("Detected table(s) using the deprecated 'hypercore' table access method ("
+                    + String.join(", ", affected)
+                    + "). TimescaleDB >= 2.22 removes the 'hypercore' access method and blocks upgrades until migrated. "
+                    + "Before upgrading TimescaleDB, run: ALTER TABLE <table_name> SET ACCESS METHOD heap;");
+        }
+        return List.copyOf(affected);
+    }
+
     private static Integer parseOptionalInt(String raw) {
         if (raw == null || raw.isBlank()) {
             return null;
@@ -280,15 +454,12 @@ public final class PostgresMaintenance {
     private static Map<String, String> querySettingsBatch(Connection connection, String quotedNameList) {
         // For timescaledb.enable_chunk_skipping, prefer reset_val from pg_settings so session-level
         // SET timescaledb.enable_chunk_skipping = on during schema init does not mask a server default of off.
-        String sql = "SELECT name, "
-                + "CASE WHEN name = 'timescaledb.enable_chunk_skipping' "
-                + "THEN COALESCE(NULLIF(reset_val, ''), setting) ELSE current_setting(name, true) END "
-                + "FROM pg_settings WHERE name = ANY (ARRAY[" + quotedNameList + "])";
-        Savepoint savepoint = null;
-        try {
-            if (!connection.getAutoCommit()) {
-                savepoint = connection.setSavepoint();
-            }
+        String valueExpression = quotedNameList.contains("'timescaledb.enable_chunk_skipping'")
+                ? "CASE WHEN name = 'timescaledb.enable_chunk_skipping' THEN COALESCE(NULLIF(reset_val, ''), setting) "
+                        + "ELSE current_setting(name, true) END"
+                : "current_setting(name, true)";
+        String sql = "SELECT name, " + valueExpression + " FROM pg_settings WHERE name = ANY (ARRAY[" + quotedNameList + "])";
+        return JdbcSavepoints.queryOptional(connection, "hp_pg_settings", () -> {
             Map<String, String> result = null;
             try (Statement statement = connection.createStatement();
                  ResultSet rs = statement.executeQuery(sql)) {
@@ -303,38 +474,23 @@ public final class PostgresMaintenance {
                     }
                 }
             }
-            releaseQuietly(connection, savepoint);
             return (result != null && !result.isEmpty()) ? result : null;
-        }
-        catch (SQLException ignored) {
-            rollbackAndReleaseQuietly(connection, savepoint);
-            return null;
-        }
+        }, null);
     }
 
     private static String queryStringSetting(Connection connection, String sql) {
-        Savepoint savepoint = null;
-        try {
-            if (!connection.getAutoCommit()) {
-                savepoint = connection.setSavepoint();
-            }
+        return JdbcSavepoints.queryOptional(connection, "hp_pg_show", () -> {
             try (Statement statement = connection.createStatement();
                  ResultSet rs = statement.executeQuery(sql)) {
-                String value = null;
                 if (rs != null && rs.next()) {
                     String raw = rs.getString(1);
                     if (raw != null && !raw.isBlank()) {
-                        value = raw.trim();
+                        return raw.trim();
                     }
                 }
-                releaseQuietly(connection, savepoint);
-                return value;
             }
-        }
-        catch (SQLException ignored) {
-            rollbackAndReleaseQuietly(connection, savepoint);
-        }
-        return null;
+            return null;
+        }, null);
     }
 
     private static Integer queryIntSetting(Connection connection, String sql) {
@@ -352,43 +508,15 @@ public final class PostgresMaintenance {
 
     private static Long queryChunkCount(Connection connection) {
         String sql = "SELECT COUNT(*) FROM timescaledb_information.chunks WHERE hypertable_schema = current_schema()";
-        Savepoint savepoint = null;
-        try {
-            if (!connection.getAutoCommit()) {
-                savepoint = connection.setSavepoint();
-            }
+        return JdbcSavepoints.queryOptional(connection, "hp_ts_chunks", () -> {
             try (Statement statement = connection.createStatement();
                  ResultSet rs = statement.executeQuery(sql)) {
                 Long count = rs != null && rs.next() ? rs.getLong(1) : null;
-                if (count != null && (rs.wasNull() || count < 0)) count = null;
-                releaseQuietly(connection, savepoint);
+                if (count != null && (rs.wasNull() || count < 0)) {
+                    return null;
+                }
                 return count;
             }
-        }
-        catch (SQLException ignored) {
-            rollbackAndReleaseQuietly(connection, savepoint);
-        }
-        return null;
-    }
-
-    private static void releaseQuietly(Connection connection, Savepoint savepoint) {
-        if (savepoint != null) {
-            try {
-                connection.releaseSavepoint(savepoint);
-            }
-            catch (SQLException ignored) {
-            }
-        }
-    }
-
-    private static void rollbackAndReleaseQuietly(Connection connection, Savepoint savepoint) {
-        if (savepoint != null) {
-            try {
-                connection.rollback(savepoint);
-                connection.releaseSavepoint(savepoint);
-            }
-            catch (SQLException ignored) {
-            }
-        }
+        }, null);
     }
 }

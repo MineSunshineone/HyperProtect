@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Locale;
 
 import net.coreprotect.config.ColdChunkMergePolicy;
+import top.minesunshineone.hyperprotect.database.capability.TimescaleVersionProfile;
 
 /** One bounded merge on a dedicated connection. Never changes the ingestion interval, compression or retention policy. */
 public final class PostgresColdChunkMerge {
@@ -27,7 +28,7 @@ public final class PostgresColdChunkMerge {
                        format('%%I.%%I', c.chunk_schema, c.chunk_name) AS rel,
                        s.after_compression_total_bytes AS bytes
                 FROM timescaledb_information.chunks c
-                LEFT JOIN %s.chunk_compression_stats(?::regclass) s USING (chunk_schema,chunk_name)
+                LEFT JOIN %s(?::regclass) s USING (chunk_schema,chunk_name)
                 WHERE c.hypertable_schema=? AND c.hypertable_name=?
                   AND c.range_start_integer >= ? AND c.range_end_integer <= ?
             ) SELECT min(lo), max(hi), array_agg(rel::regclass::oid::bigint ORDER BY lo), string_agg(rel, ',' ORDER BY lo)
@@ -51,13 +52,13 @@ public final class PostgresColdChunkMerge {
         try (Statement ddl = c.createStatement()) {
             ddl.execute("SET LOCAL lock_timeout='2s'");
             ddl.execute("SET LOCAL statement_timeout='60s'");
-            String ext;
+            TimescaleVersionProfile tsProfile;
             try (ResultSet rs = ddl.executeQuery("SELECT n.nspname,e.extversion,current_schema() FROM pg_extension e "
                     + "JOIN pg_namespace n ON n.oid=e.extnamespace WHERE e.extname='timescaledb'")) {
                 if (!rs.next() || !schema.equals(rs.getString(3))) return "not the configured TimescaleDB schema";
                 var version = PostgresSchema.TimescaleVersion.parse(rs.getString(2));
-                if (version == null || !version.isAtLeast(new PostgresSchema.TimescaleVersion(2, 26, 0))) return "requires TimescaleDB >= 2.26";
-                ext = quote(rs.getString(1));
+                tsProfile = TimescaleVersionProfile.forVersion(version, rs.getString(1));
+                if (!tsProfile.supportsColdChunkMerge()) return "requires TimescaleDB >= 2.26";
             }
             try (PreparedStatement geometry = c.prepareStatement("SELECT 1 FROM timescaledb_information.dimensions "
                     + "WHERE hypertable_schema=? AND hypertable_name=? GROUP BY hypertable_schema,hypertable_name "
@@ -65,7 +66,7 @@ public final class PostgresColdChunkMerge {
                 geometry.setString(1,schema); geometry.setString(2,table);
                 try (ResultSet rs = geometry.executeQuery()) { if (!rs.next()) return "not a single BIGINT time dimension"; }
             }
-            try (PreparedStatement find = c.prepareStatement(FIND.formatted(ext))) {
+            try (PreparedStatement find = c.prepareStatement(FIND.formatted(tsProfile.chunkStatsFunction()))) {
                 find.setLong(1,span); find.setString(2,relation); find.setString(3,schema); find.setString(4,table);
                 find.setLong(5,floor); find.setLong(6,cutoff); find.setLong(7,span); find.setLong(8,span);
                 find.setLong(9,span); find.setLong(10,policy.maxMiB()*1048576L);
@@ -76,7 +77,7 @@ public final class PostgresColdChunkMerge {
                 ddl.execute("LOCK TABLE " + group.lockTargets() + " IN ACCESS EXCLUSIVE MODE NOWAIT");
                 if (!group.equals(candidate(find))) return "candidates changed";
                 Array ids = c.createArrayOf("int8", group.ids().toArray(Long[]::new));
-                try (PreparedStatement merge = c.prepareStatement("CALL " + ext + ".merge_chunks(?::bigint[]::oid[]::regclass[])")) {
+                try (PreparedStatement merge = c.prepareStatement(tsProfile.mergeChunksPreparedSql())) {
                     merge.setArray(1,ids);
                     merge.execute();
                 }

@@ -13,7 +13,7 @@ import net.coreprotect.model.rollback.RollbackUpdateTargets;
 /**
  * Plan B Append-Only Rollback Override Store ({@code <prefix>rollback_state}).
  *
- * <p>In PostgreSQL 17 and TimescaleDB modes, all event tables ({@code co_block}, {@code co_container},
+ * <p>In PostgreSQL 17/18+ and TimescaleDB modes, all event tables ({@code co_block}, {@code co_container},
  * {@code co_item}, {@code co_entity_container}, {@code co_sign}, {@code co_entity_interaction}) are 100%
  * Append-Only and NEVER receive {@code UPDATE} statements. Rollback/restore state changes are recorded exclusively
  * in the compact heap table {@code co_rollback_state(table_id, event_rowid, event_time, rolled_back)}:
@@ -21,8 +21,11 @@ import net.coreprotect.model.rollback.RollbackUpdateTargets;
  *   <li>Setting {@code rolled_back IN (1, 2, 3)}: {@code INSERT ... ON CONFLICT (table_id, event_rowid) DO UPDATE}</li>
  *   <li>Restoring {@code rolled_back = 0}: {@code DELETE FROM co_rollback_state WHERE table_id = ? AND event_rowid = ?}</li>
  * </ul>
- * This eliminates cold chunk decompression during multi-week rollbacks (<100ms for 500k rows) and accelerates
- * {@code /co restore} by 100x.
+ * Rollback markers never rewrite historical events or decompress their chunks.
+ *
+ * <p>PostgreSQL 18+ {@code RETURNING OLD} / {@code NEW} is intentionally not used here: every mutation already
+ * executes in a single round-trip via {@code executeUpdate()} and callers only consume affected-row counts,
+ * never before-vs-after state deltas.
  */
 public final class PostgresRollbackState {
 
@@ -88,12 +91,21 @@ public final class PostgresRollbackState {
         }
     }
 
+    // Timed events are already resolved. A repeated marker should lock the matching row
+    // but not generate another heap version. A corrected event time must still be stored.
+    private static final String UPSERT_CONFLICT = "ON CONFLICT(table_id,event_rowid) DO UPDATE "
+            + "SET event_time=EXCLUDED.event_time,rolled_back=EXCLUDED.rolled_back";
+
+    static String timedConflictSql(String prefix) {
+        String table = PostgresSchema.validatePrefix(prefix) + "rollback_state";
+        return UPSERT_CONFLICT + " WHERE (" + table + ".event_time," + table + ".rolled_back)"
+                + " IS DISTINCT FROM (EXCLUDED.event_time,EXCLUDED.rolled_back)";
+    }
+
     public static String upsertSql(String prefix) {
         String p = PostgresSchema.validatePrefix(prefix);
         return "INSERT INTO " + p + "rollback_state (table_id, event_rowid, event_time, rolled_back) "
-                + "VALUES (?, ?, ?, ?) "
-                + "ON CONFLICT (table_id, event_rowid) DO UPDATE "
-                + "SET rolled_back = EXCLUDED.rolled_back, event_time = EXCLUDED.event_time";
+                + "VALUES (?, ?, ?, ?) " + timedConflictSql(p);
     }
 
     public static String deleteSql(String prefix) {
@@ -103,7 +115,8 @@ public final class PostgresRollbackState {
 
     /**
      * Applies rollback state overrides for a batch of events.
-     * When {@code rolledBack == 0}, deletes any override row; when {@code rolledBack in {1, 2, 3}}, upserts it.
+     * Returns the deleted row count for restores or the number of resolved unique keys per batch
+     * for upserts (including markers already in the requested state).
      */
     public static int apply(Connection connection, String prefix, short tableId, int rolledBack, List<EventRef> events) throws SQLException {
         Objects.requireNonNull(connection, "connection");
@@ -118,7 +131,7 @@ public final class PostgresRollbackState {
             String p = PostgresSchema.validatePrefix(prefix);
             String sql = rolledBack == 0 ? "DELETE FROM " + p + "rollback_state WHERE table_id=? AND event_rowid=ANY(?::bigint[])"
                     : "INSERT INTO " + p + "rollback_state(table_id,event_rowid,event_time,rolled_back) SELECT ?,id,t,? FROM unnest(?::bigint[],?::bigint[]) AS u(id,t) "
-                            + "ON CONFLICT(table_id,event_rowid) DO UPDATE SET event_time=EXCLUDED.event_time,rolled_back=EXCLUDED.rolled_back";
+                            + timedConflictSql(p);
             int changed = 0;
             try (PreparedStatement ps = connection.prepareStatement(sql)) {
                 for (int from = 0; from < events.size(); from += DEFAULT_BATCH_SIZE) {
@@ -139,7 +152,9 @@ public final class PostgresRollbackState {
                             ps.setArray(3, ids);
                             ps.setArray(4, times);
                         }
-                        changed += ps.executeUpdate();
+                        int affected = ps.executeUpdate();
+                        // Preserve apply's logical count for successful, already-correct upserts.
+                        changed += rolledBack == 0 ? affected : unique.size();
                     }
                     finally {
                         ids.free();
@@ -151,45 +166,17 @@ public final class PostgresRollbackState {
             }
             return changed;
         }
-        if (rolledBack == 0) {
-            int deleted = 0;
-            try (PreparedStatement ps = connection.prepareStatement(deleteSql(prefix))) {
-                int pending = 0;
-                for (EventRef event : events) {
-                    ps.setShort(1, tableId);
-                    ps.setLong(2, event.rowId());
-                    ps.addBatch();
-                    if (++pending == DEFAULT_BATCH_SIZE) {
-                        deleted += sumUpdateCounts(ps.executeBatch());
-                        pending = 0;
-                    }
-                }
-                if (pending > 0) {
-                    deleted += sumUpdateCounts(ps.executeBatch());
-                }
-            }
-            return deleted;
-        }
-
-        int upserted = 0;
-        try (PreparedStatement ps = connection.prepareStatement(upsertSql(prefix))) {
-            int pending = 0;
-            for (EventRef event : events) {
-                ps.setShort(1, tableId);
-                ps.setLong(2, event.rowId());
+        EventRef event = events.getFirst();
+        try (PreparedStatement ps = connection.prepareStatement(rolledBack == 0 ? deleteSql(prefix) : upsertSql(prefix))) {
+            ps.setShort(1, tableId);
+            ps.setLong(2, event.rowId());
+            if (rolledBack != 0) {
                 ps.setLong(3, event.eventTime());
                 ps.setShort(4, (short) rolledBack);
-                ps.addBatch();
-                if (++pending == DEFAULT_BATCH_SIZE) {
-                    upserted += sumUpdateCounts(ps.executeBatch());
-                    pending = 0;
-                }
             }
-            if (pending > 0) {
-                upserted += sumUpdateCounts(ps.executeBatch());
-            }
+            int affected = ps.executeUpdate();
+            return rolledBack == 0 ? affected : 1;
         }
-        return upserted;
     }
 
     /**
@@ -218,12 +205,14 @@ public final class PostgresRollbackState {
             };
             String p = PostgresSchema.validatePrefix(prefix);
             boolean hasTimeBounds = minTime > 0L && maxTime >= minTime;
+            // Keep the ID-only upsert unconditional: callers use a zero count to retry a
+            // bounded miss without time bounds. A no-op conflict is NOT a missing event.
             // ID-only producers cannot supply the exact event time. The reverse restore join uses the
             // original event time, NOT the rollback clock. Never synthesize it from wall time.
             String sql = "INSERT INTO " + p + "rollback_state(table_id,event_rowid,event_time,rolled_back) SELECT ?,rowid,time,? FROM "
                     + p + source + " WHERE "
                     + (hasTimeBounds ? "time BETWEEN ? AND ? AND " : "")
-                    + "rowid=ANY(?::bigint[]) ON CONFLICT(table_id,event_rowid) DO UPDATE SET event_time=EXCLUDED.event_time,rolled_back=EXCLUDED.rolled_back";
+                    + "rowid=ANY(?::bigint[]) " + UPSERT_CONFLICT;
             List<Long> nonNullIds = new ArrayList<>(rowIds.size());
             for (Long id : rowIds) {
                 if (id != null) {
@@ -379,18 +368,5 @@ public final class PostgresRollbackState {
 
     public static String effectiveRolledBackExpression(String stateAlias) {
         return "COALESCE(" + stateAlias + ".rolled_back, 0)";
-    }
-
-    private static int sumUpdateCounts(int[] counts) {
-        int total = 0;
-        for (int c : counts) {
-            if (c > 0) {
-                total += c;
-            }
-            else if (c == PreparedStatement.SUCCESS_NO_INFO) {
-                total += 1;
-            }
-        }
-        return total;
     }
 }

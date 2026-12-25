@@ -41,6 +41,7 @@ import java.util.function.IntConsumer;
 import java.util.function.IntSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.logging.Logger;
 
 import org.bukkit.Bukkit;
 import org.bukkit.World;
@@ -96,6 +97,10 @@ import net.coreprotect.utility.VersionUtils;
 
 import top.minesunshineone.hyperprotect.config.ConnectionPoolSettings;
 import top.minesunshineone.hyperprotect.config.MemoryDiagnostics;
+import top.minesunshineone.hyperprotect.database.capability.DatabaseCapabilities;
+import top.minesunshineone.hyperprotect.database.capability.DatabaseCatalogProbe;
+import top.minesunshineone.hyperprotect.database.capability.DatabaseVendor;
+import top.minesunshineone.hyperprotect.database.capability.MysqlDialectProfile;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresSchema;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresTuningGenerator;
 import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
@@ -204,6 +209,12 @@ public class ConfigHandler {
     public static HikariDataSource hikariDataSource = null;
     public static HikariDataSource readOnlyHikariDataSource = null;
     public static volatile PostgresSchema.InitializationResult postgresInitResult = null;
+    public static volatile DatabaseCapabilities databaseCapabilities = null;
+
+    public static DatabaseCapabilities getDatabaseCapabilities() {
+        DatabaseCapabilities current = databaseCapabilities;
+        return current != null ? current : DatabaseCapabilities.forFallback(databaseType);
+    }
     public static final boolean isSpigot = VersionUtils.isSpigot();
     public static final boolean isPaper = VersionUtils.isPaper();
     public static final boolean isFolia = VersionUtils.isFolia();
@@ -1581,7 +1592,9 @@ public class ConfigHandler {
         Config global = Config.getGlobal();
         if (global != null) {
             if (snapshot.databaseType() != null) {
-                global.DATABASE_TYPE = snapshot.databaseType().getConfigKey();
+                global.DATABASE_TYPE = (snapshot.databaseType().isMySQL() && snapshot.mariaDbConfigured())
+                        ? "mariadb"
+                        : snapshot.databaseType().getConfigKey();
                 global.MYSQL = snapshot.databaseType().isMySQL();
             }
             global.MYSQL_HOST = snapshot.mysqlHost();
@@ -1698,6 +1711,10 @@ public class ConfigHandler {
         return ConnectionPoolSettings.createMysqlReadOnlyHikariConfig();
     }
 
+    public static HikariConfig createMysqlReadOnlyHikariConfig(DatabaseVendor vendor) {
+        return ConnectionPoolSettings.createMysqlReadOnlyHikariConfig(vendor);
+    }
+
     public static String postgresJdbcUrl() {
         return ConnectionPoolSettings.postgresJdbcUrl();
     }
@@ -1753,9 +1770,25 @@ public class ConfigHandler {
     private static boolean initializeDatabase(boolean startup, boolean createIndexes) throws SQLException {
         QueryGuard.alignWithReadPoolSize(readPoolMaximumSize());
         postgresInitResult = null;
+        databaseCapabilities = null;
         if (ConfigHandler.databaseType.isMySQL()) {
-            ConfigHandler.hikariDataSource = new HikariDataSource(createMysqlHikariConfig());
-            ConfigHandler.readOnlyHikariDataSource = mysqlReadPoolSize() == 0 ? null : new HikariDataSource(createMysqlReadOnlyHikariConfig());
+            HikariConfig mysqlWriteConfig = createMysqlHikariConfig();
+            ConfigHandler.hikariDataSource = new HikariDataSource(mysqlWriteConfig);
+            DatabaseVendor detectedVendor = null;
+            try (Connection probeConnection = ConfigHandler.hikariDataSource.getConnection()) {
+                DatabaseCapabilities probed = DatabaseCatalogProbe.probe(probeConnection, ConfigHandler.databaseType);
+                ConfigHandler.databaseCapabilities = probed;
+                detectedVendor = probed.vendor();
+                logMysqlStartupAdvisories(probed, mysqlWriteConfig.getDriverClassName());
+            }
+            catch (SQLException | RuntimeException ignored) {
+                // Best-effort probe; fall back to configured vendor/capabilities.
+            }
+            ConfigHandler.readOnlyHikariDataSource = mysqlReadPoolSize() == 0
+                    ? null
+                    : new HikariDataSource(detectedVendor != null && detectedVendor.isMySqlFamily()
+                            ? createMysqlReadOnlyHikariConfig(detectedVendor)
+                            : createMysqlReadOnlyHikariConfig());
             return initializeSchema(startup, createIndexes);
         }
         // DriverManager may have been initialized by the server before this plugin's shaded
@@ -1783,6 +1816,27 @@ public class ConfigHandler {
         }
         ConfigHandler.hikariDataSource = writePool;
         return true;
+    }
+
+    private static void logMysqlStartupAdvisories(DatabaseCapabilities capabilities, String driverClassName) {
+        try {
+            Config global = Config.getGlobal();
+            boolean sslEnabled = global != null && global.ENABLE_SSL;
+            boolean allowPublicKeyRetrieval = global != null && global.MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL;
+            List<String> advisories = MysqlDialectProfile.buildAdvisoryWarnings(
+                    capabilities, sslEnabled, allowPublicKeyRetrieval, driverClassName);
+            if (!advisories.isEmpty()) {
+                Logger logger = Logger.getLogger("HyperProtect");
+                for (String warning : advisories) {
+                    if (warning != null && !warning.isBlank()) {
+                        logger.warning(warning);
+                    }
+                }
+            }
+        }
+        catch (RuntimeException ignored) {
+            // Startup advisories are purely diagnostic and must never fail initialization.
+        }
     }
 
     private static boolean initializeSchema(boolean startup) throws SQLException {
@@ -1848,6 +1902,9 @@ public class ConfigHandler {
         }
         else {
             Database.createDatabaseTables(ConfigHandler.prefix, false, null, ConfigHandler.databaseType, false, false);
+        }
+        if (ConfigHandler.databaseCapabilities == null && ConfigHandler.postgresInitResult != null) {
+            ConfigHandler.databaseCapabilities = ConfigHandler.postgresInitResult.capabilities();
         }
 
         if (needsPostSchemaClaim && !Database.isMigrationLeaseActive()) {
@@ -3264,6 +3321,7 @@ public class ConfigHandler {
     public static final class ReloadSnapshot {
 
         private final DatabaseType databaseType;
+        private final boolean mariaDbConfigured;
         private final String mysqlHost;
         private final int mysqlPort;
         private final String mysqlDatabase;
@@ -3289,7 +3347,7 @@ public class ConfigHandler {
                 String postgresHost, int postgresPort, String postgresDatabase, String postgresSchema,
                 String postgresUsername, String postgresPassword, String postgresSslMode,
                 int maximumPoolSize, String tablePrefix, boolean databaseLockEnabled) {
-            this(databaseType, mysqlHost, mysqlPort, mysqlDatabase, mysqlUsername, mysqlPassword,
+            this(databaseType, false, mysqlHost, mysqlPort, mysqlDatabase, mysqlUsername, mysqlPassword,
                     mysqlUseSsl, mysqlAllowPublicKeyRetrieval, postgresHost, postgresPort, postgresDatabase,
                     postgresSchema, postgresUsername, postgresPassword, postgresSslMode,
                     ConfigHandler.postgresAsyncCommit, maximumPoolSize, tablePrefix, databaseLockEnabled);
@@ -3301,7 +3359,20 @@ public class ConfigHandler {
                 String postgresHost, int postgresPort, String postgresDatabase, String postgresSchema,
                 String postgresUsername, String postgresPassword, String postgresSslMode,
                 boolean postgresAsyncCommit, int maximumPoolSize, String tablePrefix, boolean databaseLockEnabled) {
+            this(databaseType, false, mysqlHost, mysqlPort, mysqlDatabase, mysqlUsername, mysqlPassword,
+                    mysqlUseSsl, mysqlAllowPublicKeyRetrieval, postgresHost, postgresPort, postgresDatabase,
+                    postgresSchema, postgresUsername, postgresPassword, postgresSslMode,
+                    postgresAsyncCommit, maximumPoolSize, tablePrefix, databaseLockEnabled);
+        }
+
+        public ReloadSnapshot(DatabaseType databaseType, boolean mariaDbConfigured,
+                String mysqlHost, int mysqlPort, String mysqlDatabase, String mysqlUsername, String mysqlPassword,
+                boolean mysqlUseSsl, boolean mysqlAllowPublicKeyRetrieval,
+                String postgresHost, int postgresPort, String postgresDatabase, String postgresSchema,
+                String postgresUsername, String postgresPassword, String postgresSslMode,
+                boolean postgresAsyncCommit, int maximumPoolSize, String tablePrefix, boolean databaseLockEnabled) {
             this.databaseType = databaseType;
+            this.mariaDbConfigured = mariaDbConfigured;
             this.mysqlHost = mysqlHost;
             this.mysqlPort = mysqlPort;
             this.mysqlDatabase = mysqlDatabase;
@@ -3327,6 +3398,7 @@ public class ConfigHandler {
                 return false;
             }
             return databaseType == other.databaseType
+                    && mariaDbConfigured == other.mariaDbConfigured
                     && Objects.equals(mysqlHost, other.mysqlHost)
                     && mysqlPort == other.mysqlPort
                     && Objects.equals(mysqlDatabase, other.mysqlDatabase)
@@ -3349,6 +3421,10 @@ public class ConfigHandler {
 
         public DatabaseType databaseType() {
             return databaseType;
+        }
+
+        public boolean mariaDbConfigured() {
+            return mariaDbConfigured;
         }
 
         public String mysqlHost() {
@@ -3444,6 +3520,7 @@ public class ConfigHandler {
         Config global = Config.getGlobal();
         return new ReloadSnapshot(
                 ConfigHandler.databaseType,
+                ConnectionPoolSettings.isMariaDbConfigured(),
                 ConfigHandler.host,
                 ConfigHandler.port,
                 ConfigHandler.database,

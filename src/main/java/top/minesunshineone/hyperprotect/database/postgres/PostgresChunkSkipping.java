@@ -13,6 +13,9 @@ import java.util.Locale;
 import java.util.logging.Logger;
 import java.util.stream.Collectors;
 
+import top.minesunshineone.hyperprotect.database.capability.DatabaseCatalogProbe;
+import top.minesunshineone.hyperprotect.database.capability.TimescaleVersionProfile;
+
 /** Checks the registered columns, not the data ranges: even rowstore chunks need a full-range entry. */
 final class PostgresChunkSkipping {
     private static final Logger LOGGER = Logger.getLogger("HyperProtect");
@@ -108,7 +111,12 @@ final class PostgresChunkSkipping {
                 connection.rollback(savepoint);
                 connection.releaseSavepoint(savepoint);
             }
-            String manualHint = detectedGaps.isEmpty() ? "" : " Manual repair SQL: " + buildManualRepairSql(detectedGaps);
+            String manualHint = "";
+            if (!detectedGaps.isEmpty()) {
+                TimescaleVersionProfile repairProfile = TimescaleVersionProfile.forVersion(
+                        null, DatabaseCatalogProbe.probeExtensionSchema(connection, "timescaledb"));
+                manualHint = " Manual repair SQL: " + buildManualRepairSql(detectedGaps, repairProfile);
+            }
             LOGGER.warning("Could not verify or repair TimescaleDB chunk statistics: " + failure.getMessage() + manualHint);
             return false;
         }
@@ -118,16 +126,21 @@ final class PostgresChunkSkipping {
     }
 
     static String buildManualRepairSql(List<Gap> gaps) {
+        return buildManualRepairSql(gaps, TimescaleVersionProfile.legacyDefault());
+    }
+
+    static String buildManualRepairSql(List<Gap> gaps, TimescaleVersionProfile profile) {
         if (gaps == null || gaps.isEmpty()) {
             return "";
         }
+        TimescaleVersionProfile effectiveProfile = profile != null ? profile : TimescaleVersionProfile.legacyDefault();
         StringBuilder sql = new StringBuilder("BEGIN; SET LOCAL timescaledb.enable_chunk_skipping = on; ");
         sql.append(gaps.stream()
                 .map(gap -> {
                     String tableLit = escapeLiteral(gap.table());
                     String colLit = escapeLiteral(gap.column());
-                    return "SELECT disable_chunk_skipping('" + tableLit + "', '" + colLit + "', if_not_exists => TRUE); "
-                            + "SELECT enable_chunk_skipping('" + tableLit + "', '" + colLit + "', if_not_exists => TRUE);";
+                    return effectiveProfile.disableChunkSkippingSql(tableLit, colLit) + "; "
+                            + effectiveProfile.enableChunkSkippingSql(tableLit, colLit) + ";";
                 })
                 .collect(Collectors.joining(" ")));
         return sql.append(" COMMIT;").toString();
@@ -136,9 +149,10 @@ final class PostgresChunkSkipping {
     private static void rebuild(Connection connection, List<Gap> gaps) throws SQLException {
         // Repeating enable(..., if_not_exists => true) is a no-op. Re-register only affected
         // columns via the public API; existing chunks get conservative [-inf, +inf] ranges.
-        String extPrefix = resolveExtensionPrefix(connection);
-        String disableSql = "SELECT " + extPrefix + "disable_chunk_skipping(?::regclass, ?::name, if_not_exists => TRUE)";
-        String enableSql = "SELECT " + extPrefix + "enable_chunk_skipping(?::regclass, ?::name, if_not_exists => TRUE)";
+        TimescaleVersionProfile profile = TimescaleVersionProfile.forVersion(
+                null, DatabaseCatalogProbe.probeExtensionSchema(connection, "timescaledb"));
+        String disableSql = profile.disableChunkSkippingPreparedSql();
+        String enableSql = profile.enableChunkSkippingPreparedSql();
         try (PreparedStatement disable = connection.prepareStatement(disableSql);
                 PreparedStatement enable = connection.prepareStatement(enableSql)) {
             if (connection.getAutoCommit()) throw new SQLException("Chunk repair requires a transaction");
@@ -153,24 +167,6 @@ final class PostgresChunkSkipping {
                 }
             }
         }
-    }
-
-    private static String resolveExtensionPrefix(Connection connection) throws SQLException {
-        try (Statement statement = connection.createStatement()) {
-            if (statement == null) {
-                return "";
-            }
-            try (ResultSet rs = statement.executeQuery(
-                    "SELECT n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'timescaledb'")) {
-                if (rs != null && rs.next()) {
-                    String schema = rs.getString(1);
-                    if (schema != null && !schema.isBlank()) {
-                        return "\"" + schema.replace("\"", "\"\"") + "\".";
-                    }
-                }
-            }
-        }
-        return "";
     }
 
     private static String escapeLiteral(String value) {

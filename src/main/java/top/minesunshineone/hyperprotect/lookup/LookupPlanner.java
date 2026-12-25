@@ -44,7 +44,6 @@ import java.util.UUID;
 
 import org.bukkit.Location;
 import org.bukkit.Material;
-import org.bukkit.command.CommandSender;
 import org.bukkit.entity.EntityType;
 
 import net.coreprotect.bukkit.BukkitAdapter;
@@ -100,7 +99,7 @@ public final class LookupPlanner {
 
 
 
-    public static Plan buildLookupPlan(Connection connection, CommandSender user, List<String> checkUuids, List<String> checkUsers,
+    public static Plan buildLookupPlan(Connection connection, boolean messageCoordinates, List<String> checkUuids, List<String> checkUsers,
             List<Object> restrictList, Map<Object, Boolean> excludeList, List<String> excludeUserList, List<Integer> actionList,
             EntityActionFilter entityActionFilter, List<String> messageFilters, EntityLookupContext entityContext,
             Location location, Integer[] radius, long startTime, long endTime, Request options,
@@ -405,7 +404,7 @@ public final class LookupPlanner {
         if (chatLookup && commandLookup) {
             useUnion = true;
             String cols = count ? "1 as hit"
-                    : ("rowid as id,time," + userColumn + ",message" + (isPluginChannelPlayer(user) ? ",wid,x,y,z" : ""));
+                    : ("rowid as id,time," + userColumn + ",message" + (messageCoordinates ? ",wid,x,y,z" : ""));
             appendUnionArm(assembled, false, 0, cols, "chat", "", ctx, innerUnionLimit, false);
             appendUnionArm(assembled, true, 1, cols, "command", "", ctx, innerUnionLimit, false);
             if (!count) {
@@ -653,7 +652,7 @@ public final class LookupPlanner {
             singleRollbackTableId = hasRollbackStatusOutput ? rollbackStateTableId(queryTable) : -1;
             resolvedMetaColumn = deferMeta ? resolvedMetaColumnForTable(queryTable) : null;
             String rolledBackCol = rolledBackOutputColumn(pgRollbackState, allArmsDrivenByRollback);
-            String cols = selectColumnsForSingleTable(queryTable, user, userColumn, rolledBackCol, deferMeta, summary, lookup, count);
+            String cols = selectColumnsForSingleTable(queryTable, messageCoordinates, userColumn, rolledBackCol, deferMeta, summary, lookup, count);
 
             if (pgPerArmSummary) {
                 if ("block".equals(queryTable)) {

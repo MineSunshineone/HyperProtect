@@ -21,9 +21,13 @@ postgresql-password: ""
 postgresql-sslmode: prefer
 # Enable asynchronous commit on PostgreSQL write connections; a DB/OS crash may lose recently acknowledged writes (up to ~3 x wal_writer_delay). Set false to use the database default.
 postgres-async-commit: true
+# Native PG19+ #optimize: repack at most one bloated heap. Requires pgstattuple and spare disk. 0 = off, 32..4096 MiB.
+postgres-repack-max-mib: 0
 
 # TimescaleDB cold compression window (history is preserved): auto adapts to daily volume and DB memory, or set a fixed duration such as 12h, 3d.
 timescaledb-hot-window: auto
+# Opt in to sizing future 12h/24h block chunks with auto hot windows. 0 = off, 64..65536 MiB.
+timescaledb-block-target-mib: 0
 # Enable only during a maintenance window: compressed-index DDL may block database writes.
 timescaledb-index-maintenance: false
 # Opt in to merging one group of old compressed block chunks in the UTC window.

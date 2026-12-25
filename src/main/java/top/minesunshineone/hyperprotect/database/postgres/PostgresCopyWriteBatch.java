@@ -2,6 +2,7 @@ package top.minesunshineone.hyperprotect.database.postgres;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.sql.Array;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -15,6 +16,7 @@ import java.util.logging.Logger;
 
 import org.postgresql.copy.CopyManager;
 import org.postgresql.core.BaseConnection;
+import org.postgresql.util.ByteStreamWriter;
 
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.database.ConsumerEntitySpawnUpdates;
@@ -26,7 +28,7 @@ import net.coreprotect.database.TablePrefix;
 import net.coreprotect.utility.serialize.BinaryCodecSupport;
 
 /**
- * High-throughput PostgreSQL 17 / TimescaleDB {@link ConsumerWriteBatch} implementation.
+ * High-throughput PostgreSQL 17+ / TimescaleDB {@link ConsumerWriteBatch} implementation.
  *
  * <ul>
  *   <li>High-volume tables ({@code block}, {@code container}, {@code entity_container}, {@code item}) buffer typed
@@ -575,7 +577,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
         Long[] ids = dictionary.itemIds(rows.stream().map(BlockRow::meta).toArray(byte[][]::new));
         boolean legacySmallIntY = PostgresSchema.usesLegacySmallIntY(prefix, "block");
         if (rows.size() >= copyMinRows && canUseBinaryCopy()) {
-            byte[] payload = encodeBlocksBinaryCopy(rows, ids, legacySmallIntY);
+            PostgresBinaryCopyEncoder payload = encodeBlocksBinaryCopy(rows, ids, legacySmallIntY);
             executeCopyIn("COPY " + prefix + "block (rowid, time, \"user\", wid, x, y, z, type, data, meta_id, blockdata, action, rolled_back) FROM STDIN (FORMAT BINARY)", payload);
             return;
         }
@@ -586,7 +588,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
         Long[] ids = dictionary.itemIds(rows.stream().map(ContainerRow::metadata).toArray(byte[][]::new));
         boolean legacySmallIntY = PostgresSchema.usesLegacySmallIntY(prefix, "container");
         if (rows.size() >= copyMinRows && canUseBinaryCopy()) {
-            byte[] payload = encodeContainersBinaryCopy(rows, ids, legacySmallIntY);
+            PostgresBinaryCopyEncoder payload = encodeContainersBinaryCopy(rows, ids, legacySmallIntY);
             executeCopyIn("COPY " + prefix + "container (rowid, time, \"user\", wid, x, y, z, type, data, amount, meta_id, action, rolled_back) FROM STDIN (FORMAT BINARY)", payload);
             return;
         }
@@ -597,7 +599,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
         Long[] ids = dictionary.itemIds(rows.stream().map(EntityContainerRow::metadata).toArray(byte[][]::new));
         boolean legacySmallIntY = PostgresSchema.usesLegacySmallIntY(prefix, "entity_container");
         if (rows.size() >= copyMinRows && canUseBinaryCopy()) {
-            byte[] payload = encodeEntityContainersBinaryCopy(rows, ids, legacySmallIntY);
+            PostgresBinaryCopyEncoder payload = encodeEntityContainersBinaryCopy(rows, ids, legacySmallIntY);
             executeCopyIn("COPY " + prefix + "entity_container (rowid, time, \"user\", entity_spawn_rowid, wid, x, y, z, type, data, amount, meta_id, action, rolled_back) FROM STDIN (FORMAT BINARY)", payload);
             return;
         }
@@ -608,7 +610,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
         Long[] ids = dictionary.itemIds(rows.stream().map(ItemRow::data).toArray(byte[][]::new));
         boolean legacySmallIntY = PostgresSchema.usesLegacySmallIntY(prefix, "item");
         if (rows.size() >= copyMinRows && canUseBinaryCopy()) {
-            byte[] payload = encodeItemsBinaryCopy(rows, ids, legacySmallIntY);
+            PostgresBinaryCopyEncoder payload = encodeItemsBinaryCopy(rows, ids, legacySmallIntY);
             executeCopyIn("COPY " + prefix + "item (rowid, time, \"user\", wid, x, y, z, type, meta_id, amount, action, rolled_back) FROM STDIN (FORMAT BINARY)", payload);
             return;
         }
@@ -616,16 +618,26 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     }
 
     public static byte[] encodeBlocksBinaryCopy(List<BlockRow> rows) {
-        return encodeBlocksBinaryCopy(rows, null, false);
+        return encodeBlocksBinaryCopy(rows, null, false).finish();
     }
 
     public static byte[] encodeBlocksBinaryCopy(List<BlockRow> rows, boolean legacySmallIntY) {
-        return encodeBlocksBinaryCopy(rows, null, legacySmallIntY);
+        return encodeBlocksBinaryCopy(rows, null, legacySmallIntY).finish();
     }
 
-    private static byte[] encodeBlocksBinaryCopy(List<BlockRow> rows, Long[] ids, boolean legacySmallIntY) {
+    private static PostgresBinaryCopyEncoder encodeBlocksBinaryCopy(List<BlockRow> rows, Long[] ids, boolean legacySmallIntY) {
         int i = 0;
-        PostgresBinaryCopyEncoder enc = new PostgresBinaryCopyEncoder(rows.size() * 96);
+        // Header/trailer + fixed fields, plus actual variable data. A 96-byte estimate used to
+        // grow even for plain 100-byte block rows. Include metadata IDs only on the live path.
+        long bytes = 21L + rows.size() * (legacySmallIntY ? 98L : 100L);
+        for (BlockRow r : rows) {
+            if (r.blockData() != null) bytes += r.blockData().length;
+            if (ids == null && r.meta() != null) bytes += r.meta().length;
+        }
+        if (ids != null) {
+            for (Long id : ids) if (id != null) bytes += Long.BYTES;
+        }
+        PostgresBinaryCopyEncoder enc = new PostgresBinaryCopyEncoder(Math.toIntExact(bytes));
         for (BlockRow r : rows) {
             enc.startRow(13);
             enc.writeLong(r.rowId());
@@ -643,20 +655,20 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
             enc.writeSmallInt(r.action());
             enc.writeSmallInt(r.rolledBack());
         }
-        return enc.finish();
+        return enc;
     }
 
     public static byte[] encodeContainersBinaryCopy(List<ContainerRow> rows) {
-        return encodeContainersBinaryCopy(rows, null, false);
+        return encodeContainersBinaryCopy(rows, null, false).finish();
     }
 
     public static byte[] encodeContainersBinaryCopy(List<ContainerRow> rows, boolean legacySmallIntY) {
-        return encodeContainersBinaryCopy(rows, null, legacySmallIntY);
+        return encodeContainersBinaryCopy(rows, null, legacySmallIntY).finish();
     }
 
-    private static byte[] encodeContainersBinaryCopy(List<ContainerRow> rows, Long[] ids, boolean legacySmallIntY) {
+    private static PostgresBinaryCopyEncoder encodeContainersBinaryCopy(List<ContainerRow> rows, Long[] ids, boolean legacySmallIntY) {
         int i = 0;
-        PostgresBinaryCopyEncoder enc = new PostgresBinaryCopyEncoder(rows.size() * 96);
+        PostgresBinaryCopyEncoder enc = new PostgresBinaryCopyEncoder(21 + rows.size() * 112);
         for (ContainerRow r : rows) {
             enc.startRow(13);
             enc.writeLong(r.rowId());
@@ -674,20 +686,20 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
             enc.writeSmallInt(r.action());
             enc.writeSmallInt(r.rolledBack());
         }
-        return enc.finish();
+        return enc;
     }
 
     public static byte[] encodeEntityContainersBinaryCopy(List<EntityContainerRow> rows) {
-        return encodeEntityContainersBinaryCopy(rows, null, false);
+        return encodeEntityContainersBinaryCopy(rows, null, false).finish();
     }
 
     public static byte[] encodeEntityContainersBinaryCopy(List<EntityContainerRow> rows, boolean legacySmallIntY) {
-        return encodeEntityContainersBinaryCopy(rows, null, legacySmallIntY);
+        return encodeEntityContainersBinaryCopy(rows, null, legacySmallIntY).finish();
     }
 
-    private static byte[] encodeEntityContainersBinaryCopy(List<EntityContainerRow> rows, Long[] ids, boolean legacySmallIntY) {
+    private static PostgresBinaryCopyEncoder encodeEntityContainersBinaryCopy(List<EntityContainerRow> rows, Long[] ids, boolean legacySmallIntY) {
         int i = 0;
-        PostgresBinaryCopyEncoder enc = new PostgresBinaryCopyEncoder(rows.size() * 100);
+        PostgresBinaryCopyEncoder enc = new PostgresBinaryCopyEncoder(21 + rows.size() * 120);
         for (EntityContainerRow r : rows) {
             enc.startRow(14);
             enc.writeLong(r.rowId());
@@ -706,20 +718,20 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
             enc.writeSmallInt(r.action());
             enc.writeSmallInt(r.rolledBack());
         }
-        return enc.finish();
+        return enc;
     }
 
     public static byte[] encodeItemsBinaryCopy(List<ItemRow> rows) {
-        return encodeItemsBinaryCopy(rows, null, false);
+        return encodeItemsBinaryCopy(rows, null, false).finish();
     }
 
     public static byte[] encodeItemsBinaryCopy(List<ItemRow> rows, boolean legacySmallIntY) {
-        return encodeItemsBinaryCopy(rows, null, legacySmallIntY);
+        return encodeItemsBinaryCopy(rows, null, legacySmallIntY).finish();
     }
 
-    private static byte[] encodeItemsBinaryCopy(List<ItemRow> rows, Long[] ids, boolean legacySmallIntY) {
+    private static PostgresBinaryCopyEncoder encodeItemsBinaryCopy(List<ItemRow> rows, Long[] ids, boolean legacySmallIntY) {
         int i = 0;
-        PostgresBinaryCopyEncoder enc = new PostgresBinaryCopyEncoder(rows.size() * 96);
+        PostgresBinaryCopyEncoder enc = new PostgresBinaryCopyEncoder(21 + rows.size() * 104);
         for (ItemRow r : rows) {
             enc.startRow(12);
             enc.writeLong(r.rowId());
@@ -736,7 +748,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
             enc.writeSmallInt(r.action());
             enc.writeSmallInt(r.rolledBack());
         }
-        return enc.finish();
+        return enc;
     }
 
     private static void writeYBinary(PostgresBinaryCopyEncoder enc, int y, boolean legacySmallIntY) {
@@ -1005,11 +1017,19 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
         }
     }
 
-    private void executeCopyIn(String copySql, byte[] payload) throws SQLException {
+    private void executeCopyIn(String copySql, PostgresBinaryCopyEncoder encoder) throws SQLException {
         try {
             BaseConnection pgConn = connection.unwrap(BaseConnection.class);
             CopyManager copyManager = new CopyManager(pgConn);
-            copyManager.copyIn(copySql, new ByteArrayInputStream(payload));
+            ByteBuffer payload = encoder.payload();
+            // A single CopyData frame avoids pgJDBC's temporary stream buffer. Bound the
+            // server-side frame size for unusually large metadata and preserve streaming there.
+            if (payload.remaining() <= 1024 * 1024) {
+                copyManager.copyIn(copySql, ByteStreamWriter.of(payload));
+            }
+            else {
+                copyManager.copyIn(copySql, new ByteArrayInputStream(payload.array(), 0, payload.remaining()));
+            }
         }
         catch (IOException exception) {
             throw new SQLException("PostgreSQL COPY BINARY stream failed", exception);

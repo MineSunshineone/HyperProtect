@@ -4,13 +4,17 @@ import java.util.Locale;
 
 import net.coreprotect.database.DatabaseType;
 import top.minesunshineone.hyperprotect.config.MemoryPolicy;
+import top.minesunshineone.hyperprotect.database.capability.DatabaseCapabilities;
+import top.minesunshineone.hyperprotect.database.capability.DatabaseServerVersion;
+import top.minesunshineone.hyperprotect.database.capability.PostgresVersionProfile;
 
 /**
- * Proportional, self-adapting memory and concurrency configuration generator for PostgreSQL 17,
- * TimescaleDB 2.17–2.26+, and HyperProtect's JVM-side caches/queues.
+ * Proportional, self-adapting memory and concurrency configuration generator for PostgreSQL 17/18/19+,
+ * TimescaleDB 2.17–2.32+, and HyperProtect's JVM-side caches/queues.
  *
  * <p>All values are derived via percentage/ratio formulas with explicit {@code clamp(val, min, max)}
- * guardrails — never hardcoded to a single machine size.
+ * guardrails — never hardcoded to a single machine size. All cluster-level parameters (including
+ * PostgreSQL 18+ AIO GUCs) are advisory hints only and are never auto-executed via {@code ALTER SYSTEM}.
  */
 public final class PostgresTuningGenerator {
 
@@ -44,7 +48,34 @@ public final class PostgresTuningGenerator {
             int maxOpenChunksPerInsert,
             int maxParallelWorkersPerGather,
             long recommendedHotWindowSeconds,
-            String recommendedHotWindowLabel) {
+            String recommendedHotWindowLabel,
+            PostgresVersionProfile versionProfile) {
+
+        public TuningRecommendation {
+            versionProfile = versionProfile != null
+                    ? versionProfile
+                    : PostgresVersionProfile.forVersion(DatabaseServerVersion.UNKNOWN, true);
+        }
+
+        public TuningRecommendation(
+                long memoryBudgetBytes,
+                int dbCores,
+                DatabaseType backendMode,
+                long sharedBuffersBytes,
+                long effectiveCacheSizeBytes,
+                long workMemBytes,
+                long maintenanceWorkMemBytes,
+                int maxConnections,
+                int maxCachedChunksPerHypertable,
+                int maxOpenChunksPerInsert,
+                int maxParallelWorkersPerGather,
+                long recommendedHotWindowSeconds,
+                String recommendedHotWindowLabel) {
+            this(memoryBudgetBytes, dbCores, backendMode, sharedBuffersBytes, effectiveCacheSizeBytes,
+                    workMemBytes, maintenanceWorkMemBytes, maxConnections, maxCachedChunksPerHypertable,
+                    maxOpenChunksPerInsert, maxParallelWorkersPerGather, recommendedHotWindowSeconds,
+                    recommendedHotWindowLabel, PostgresVersionProfile.forVersion(DatabaseServerVersion.UNKNOWN, true));
+        }
 
         public int recommendedMaxLocksPerTransaction() {
             return backendMode.isTimescaleDB()
@@ -56,6 +87,22 @@ public final class PostgresTuningGenerator {
             return roundToMiB(clampLong(memoryBudgetBytes / 4L, MIN_MAX_WAL_SIZE, MAX_MAX_WAL_SIZE));
         }
 
+        public int recommendedAutovacuumWorkerSlots() {
+            return clampInt(Math.max(16, dbCores), 16, 32);
+        }
+
+        public int recommendedIoWorkers() {
+            return versionProfile.recommendedIoWorkers(dbCores);
+        }
+
+        private String modeDisplayLabel() {
+            String pgLabel = versionProfile.displayLabel();
+            if (backendMode.isTimescaleDB()) {
+                return pgLabel + " + TimescaleDB";
+            }
+            return versionProfile.serverVersion().isKnown() ? pgLabel : backendMode.getDisplayName();
+        }
+
         public String toConciseStartupHint() {
             return toConciseStartupHint(true);
         }
@@ -63,11 +110,18 @@ public final class PostgresTuningGenerator {
         String toConciseStartupHint(boolean chunkSkippingVerified) {
             StringBuilder hint = new StringBuilder(256);
             hint.append("Recommended postgresql.conf baseline (")
-                    .append(backendMode.getDisplayName()).append("): ")
+                    .append(modeDisplayLabel()).append("): ")
                     .append("shared_buffers=").append(formatPostgresSize(sharedBuffersBytes))
                     .append(", max_locks_per_transaction=").append(recommendedMaxLocksPerTransaction())
                     .append(", max_wal_size=").append(formatPostgresSize(recommendedMaxWalSizeBytes()))
                     .append(", autovacuum_vacuum_insert_scale_factor=0.02");
+            if (versionProfile.isPg18OrNewer()) {
+                hint.append(", io_method=worker");
+                int ioWorkers = recommendedIoWorkers();
+                if (ioWorkers > 0) {
+                    hint.append(", io_workers=").append(ioWorkers);
+                }
+            }
             if (backendMode.isTimescaleDB() && chunkSkippingVerified) {
                 hint.append(", timescaledb.enable_chunk_skipping=on");
             }
@@ -75,9 +129,9 @@ public final class PostgresTuningGenerator {
         }
 
         public String toPostgresqlConfSnippet() {
-            StringBuilder conf = new StringBuilder(1280);
+            StringBuilder conf = new StringBuilder(1600);
             conf.append("# HyperProtect Auto-Generated PostgreSQL Configuration\n");
-            conf.append("# Mode: ").append(backendMode.getDisplayName())
+            conf.append("# Mode: ").append(modeDisplayLabel())
                     .append(" | Budget: ").append(formatPostgresSize(memoryBudgetBytes))
                     .append(" | CPU Cores: ").append(dbCores).append('\n');
             conf.append("shared_buffers = ").append(formatPostgresSize(sharedBuffersBytes)).append('\n');
@@ -93,16 +147,41 @@ public final class PostgresTuningGenerator {
             conf.append("autovacuum_vacuum_insert_threshold = 10000\n");
             conf.append("# default_toast_compression = 'lz4'  # only for LZ4-enabled server builds\n");
             conf.append("wal_compression = on  # portable pglz; lz4 requires an LZ4-enabled server build\n");
-            conf.append("random_page_cost = 1.1\n");
-            conf.append("effective_io_concurrency = 200\n");
+            conf.append("# random_page_cost = 1.1  # only for measured low random I/O cost\n");
+            conf.append("# effective_io_concurrency = 200  # benchmark SSD latency and concurrency before increasing the server default\n");
             conf.append("checkpoint_completion_target = 0.9\n");
+            if (versionProfile.isPg18OrNewer()) {
+                conf.append("# PostgreSQL 18+ Asynchronous I/O & Vacuum tuning (advisory; restart required for postmaster GUCs)\n");
+                conf.append("io_method = 'worker'  # portable default; consider 'io_uring' on modern Linux built with --with-liburing\n");
+                if (versionProfile.supportsAutoScalingIoWorkers()) {
+                    conf.append("# PostgreSQL 19+ auto-scales between io_min_workers and io_max_workers; omit the old io_workers setting\n");
+                }
+                else {
+                    conf.append("io_workers = ").append(recommendedIoWorkers()).append('\n');
+                }
+                conf.append("io_max_combine_limit = '256kB'\n");
+                conf.append("maintenance_io_concurrency = 32  # PG 18+ default is 16\n");
+                conf.append("autovacuum_worker_slots = ").append(recommendedAutovacuumWorkerSlots()).append('\n');
+                conf.append("# vacuum_truncate = off  # PG 18+ avoids ACCESS EXCLUSIVE tail-truncation locks on busy tables\n");
+                conf.append("# Auth note: MD5 passwords are deprecated in PG 18+ (warned on login in PG 19); use scram-sha-256.\n");
+                conf.append("# Upgrade note: REINDEX affected pg_trgm indexes after collation changes or pg_upgrade to 19 with differing non-libc character classification.\n");
+            }
+            if (versionProfile.isPg19OrNewer()) {
+                conf.append("# PostgreSQL 19+ Maintenance & Autovacuum notes (advisory)\n");
+                conf.append("# autovacuum_max_parallel_workers = ")
+                        .append(versionProfile.recommendedAutovacuumParallelWorkers(dbCores))
+                        .append("  # PG 19+ parallel autovacuum on large tables/indexes\n");
+                conf.append("# Online bloat compaction (PG 19+): REPACK (CONCURRENTLY) <table>; is available for mutable heap tables.\n");
+                conf.append("# Partition note (PG 19+): native MERGE/SPLIT PARTITIONS was reverted before PG 19.0 GA; continue using standard range partitions or TimescaleDB merge_chunks.\n");
+            }
             conf.append("# HyperProtect write connections already use asynchronous commit by default.\n");
             conf.append("# Set postgres-async-commit: false in HyperProtect to inherit the server commit policy.\n");
             if (backendMode.isTimescaleDB()) {
-                conf.append("shared_preload_libraries = 'timescaledb'\n");
-                conf.append("timescaledb.enable_chunk_skipping = on\n");
+                conf.append("# shared_preload_libraries = 'timescaledb'  # append to existing libraries; do not replace them\n");
+                conf.append("# timescaledb.enable_chunk_skipping = on  # only after verifying all writers and existing chunk statistics\n");
                 conf.append("timescaledb.max_cached_chunks_per_hypertable = ").append(maxCachedChunksPerHypertable).append('\n');
                 conf.append("timescaledb.max_open_chunks_per_insert = ").append(maxOpenChunksPerInsert).append('\n');
+                conf.append("# timescaledb.max_background_workers = 16  # ensure >= 1 + num_dbs + concurrent jobs (restart required)\n");
             }
             conf.append("# Recommended uncompressed hot window: ").append(recommendedHotWindowLabel)
                     .append(" (compress_after => ").append(recommendedHotWindowSeconds).append("s)\n");
@@ -140,7 +219,13 @@ public final class PostgresTuningGenerator {
      * (in bytes) and CPU core count.
      */
     public static TuningRecommendation compute(long memoryBudgetBytes, int dbCores, DatabaseType backendMode) {
-        return compute(memoryBudgetBytes, dbCores, DEFAULT_WRITE_POOL_SIZE, DEFAULT_READ_POOL_SIZE, backendMode);
+        return compute(memoryBudgetBytes, dbCores, DEFAULT_WRITE_POOL_SIZE, DEFAULT_READ_POOL_SIZE, backendMode, null);
+    }
+
+    public static TuningRecommendation compute(long memoryBudgetBytes, int dbCores, DatabaseCapabilities capabilities) {
+        DatabaseType mode = capabilities != null ? capabilities.effectiveType() : DatabaseType.POSTGRESQL_TIMESCALEDB;
+        PostgresVersionProfile profile = capabilities != null ? capabilities.postgresProfile() : null;
+        return compute(memoryBudgetBytes, dbCores, DEFAULT_WRITE_POOL_SIZE, DEFAULT_READ_POOL_SIZE, mode, profile);
     }
 
     public static TuningRecommendation compute(
@@ -149,6 +234,27 @@ public final class PostgresTuningGenerator {
             int writePoolSize,
             int readPoolSize,
             DatabaseType backendMode) {
+        return compute(memoryBudgetBytes, dbCores, writePoolSize, readPoolSize, backendMode, null);
+    }
+
+    public static TuningRecommendation compute(
+            long memoryBudgetBytes,
+            int dbCores,
+            int writePoolSize,
+            int readPoolSize,
+            DatabaseCapabilities capabilities) {
+        DatabaseType mode = capabilities != null ? capabilities.effectiveType() : DatabaseType.POSTGRESQL_TIMESCALEDB;
+        PostgresVersionProfile profile = capabilities != null ? capabilities.postgresProfile() : null;
+        return compute(memoryBudgetBytes, dbCores, writePoolSize, readPoolSize, mode, profile);
+    }
+
+    public static TuningRecommendation compute(
+            long memoryBudgetBytes,
+            int dbCores,
+            int writePoolSize,
+            int readPoolSize,
+            DatabaseType backendMode,
+            PostgresVersionProfile versionProfile) {
         if (memoryBudgetBytes < 256L * MIB) {
             throw new IllegalArgumentException("memoryBudgetBytes must be at least 256MB");
         }
@@ -158,11 +264,15 @@ public final class PostgresTuningGenerator {
         DatabaseType resolvedMode = (backendMode != null && backendMode.isPostgreSQL())
                 ? backendMode
                 : DatabaseType.POSTGRESQL_TIMESCALEDB;
+        PostgresVersionProfile resolvedProfile = versionProfile != null
+                ? versionProfile
+                : PostgresVersionProfile.forVersion(DatabaseServerVersion.UNKNOWN, true);
 
         long sharedBuffers = roundToMiB((long) (memoryBudgetBytes * 0.32d));
         long effectiveCacheSize = roundToMiB((long) (memoryBudgetBytes * 0.78d));
         long workMem = roundToMiB(clampLong(memoryBudgetBytes / 512L, MIN_WORK_MEM, MAX_WORK_MEM));
-        long maintenanceWorkMem = roundToMiB(clampLong(memoryBudgetBytes / 16L, MIN_MAINTENANCE_WORK_MEM, MAX_MAINTENANCE_WORK_MEM));
+        long minMaintenanceWorkMem = Math.min(MIN_MAINTENANCE_WORK_MEM, Math.max(32L * MIB, memoryBudgetBytes / 4L));
+        long maintenanceWorkMem = roundToMiB(clampLong(memoryBudgetBytes / 16L, minMaintenanceWorkMem, MAX_MAINTENANCE_WORK_MEM));
 
         int maxConnections = safeWritePool + safeReadPool + DEFAULT_CONNECTION_RESERVE;
 
@@ -199,7 +309,8 @@ public final class PostgresTuningGenerator {
                 openChunks,
                 parallelWorkersPerGather,
                 hotWindowSeconds,
-                hotWindowLabel);
+                hotWindowLabel,
+                resolvedProfile);
     }
 
     /**

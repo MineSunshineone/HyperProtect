@@ -418,9 +418,12 @@ public final class DeduplicationStore {
 
         Long[] itemIds(byte[][] values) throws SQLException {
             Long[] ids = new Long[values.length];
+            int first = 0;
+            while (first < values.length && values[first] == null) first++;
+            if (first == values.length) return ids; // ordinary block changes carry no metadata
             Map<ByteArrayKey, byte[]> missing = new LinkedHashMap<>();
             ByteArrayKey[] hashes = new ByteArrayKey[values.length];
-            for (int i = 0; i < values.length; i++) {
+            for (int i = first; i < values.length; i++) {
                 if (values[i] == null) continue;
                 ByteArrayKey hash = hashes[i] = new ByteArrayKey(sha256(values[i]));
                 var key = new ScopedKey<>(namespace(), hash);

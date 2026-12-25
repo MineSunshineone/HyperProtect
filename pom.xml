@@ -97,6 +97,8 @@
                     <exclude>**/*.c</exclude>
                     <exclude>module-info.class</exclude>
                     <exclude>META-INF/versions/**/module-info.class</exclude>
+                    <exclude>META-INF/versions/**/OSGI-INF/**</exclude>
+                    <exclude>META-INF/versions/**/org/postgresql/**</exclude>
                     <exclude>META-INF/maven/**/pom.properties</exclude>
                   </excludes>
                 </filter>
@@ -307,7 +309,7 @@
     <dependency>
       <groupId>org.postgresql</groupId>
       <artifactId>postgresql</artifactId>
-      <version>42.7.7</version>
+      <version>42.7.15</version>
       <exclusions>
         <exclusion>
           <groupId>org.checkerframework</groupId>

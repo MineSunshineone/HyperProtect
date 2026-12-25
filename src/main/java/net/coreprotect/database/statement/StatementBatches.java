@@ -8,10 +8,10 @@ import java.sql.SQLException;
 import java.sql.Types;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 
+import net.coreprotect.database.DatabaseSqlDialect;
 import net.coreprotect.database.DatabaseType;
 
 public final class StatementBatches {
@@ -24,14 +24,11 @@ public final class StatementBatches {
 
     /**
      * Builds a batch lookup predicate: PostgreSQL uses a single stable {@code = ANY(?::<pgType>[])}
-     * array bind (avoiding PreparedStatement cache churn per batch length); MySQL uses {@code IN(?,?,...)}.
+     * array bind (avoiding PreparedStatement cache churn per batch length); MySQL / MariaDB uses
+     * {@code IN (?,?,...)}.
      */
     public static String buildBatchInSql(String queryPrefix, int count, String pgArrayCast, DatabaseType type) {
-        if (type != null && type.isPostgreSQL()) {
-            return queryPrefix + " = ANY(?::" + pgArrayCast + "[])";
-        }
-        String placeholders = String.join(",", Collections.nCopies(count, "?"));
-        return queryPrefix + " IN(" + placeholders + ")";
+        return DatabaseSqlDialect.appendListPredicate(queryPrefix, count, pgArrayCast, type);
     }
 
     static void selectInInts(Connection connection, String query, Collection<Integer> values, DatabaseType type, RowReader read) throws SQLException {

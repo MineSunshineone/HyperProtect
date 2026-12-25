@@ -35,6 +35,7 @@ import com.zaxxer.hikari.HikariDataSource;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.database.Database;
 import net.coreprotect.database.TablePrefix;
+import top.minesunshineone.hyperprotect.database.capability.DatabaseVendor;
 import net.coreprotect.utility.serialize.BinaryCodecSupport;
 
 /**
@@ -173,7 +174,7 @@ public final class MysqlToPostgresMigrator {
 
     private static void runMigration(Options options, Consumer<String> logger, boolean relativeWindow) {
         try {
-            HikariConfig mysqlCfg = ConfigHandler.createMysqlReadOnlyHikariConfig();
+            HikariConfig mysqlCfg = ConfigHandler.createMysqlReadOnlyHikariConfig(DatabaseVendor.UNKNOWN);
             mysqlCfg.setPoolName("HyperProtect-Migrate-MySQL");
             mysqlCfg.setMaximumPoolSize(2);
             mysqlCfg.setMinimumIdle(1);
@@ -1432,8 +1433,7 @@ public final class MysqlToPostgresMigrator {
         String sql = "INSERT INTO " + dst + "rollback_state (table_id, event_rowid, event_time, rolled_back) "
                 + "SELECT ?, u.event_rowid, u.event_time, u.rolled_back "
                 + "FROM UNNEST(?::bigint[], ?::bigint[], ?::smallint[]) AS u(event_rowid, event_time, rolled_back) "
-                + "ON CONFLICT (table_id, event_rowid) DO UPDATE "
-                + "SET event_time = EXCLUDED.event_time, rolled_back = EXCLUDED.rolled_back";
+                + PostgresRollbackState.timedConflictSql(dst);
         try (PreparedStatement ps = pg.prepareStatement(sql)) {
             ps.setShort(1, tableId);
             Array idArr = pg.createArrayOf("bigint", rowIds.toArray(Long[]::new));

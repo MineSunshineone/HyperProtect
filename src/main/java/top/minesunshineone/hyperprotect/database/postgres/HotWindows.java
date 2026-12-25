@@ -7,6 +7,8 @@ import java.sql.Statement;
 import java.util.Locale;
 import java.util.StringJoiner;
 
+import top.minesunshineone.hyperprotect.database.capability.TimescaleVersionProfile;
+
 /** Age of a closed chunk before compression, not a chunk interval or deletion policy. */
 record HotWindows(long large, long small) {
     static final String SHORT_SCHEDULE_INTERVAL = "1 hour";
@@ -70,12 +72,17 @@ record HotWindows(long large, long small) {
     }
 
     String reconcileSql(String prefix) {
-        return reconcileSql(prefix, "");
+        return reconcileSql(prefix, TimescaleVersionProfile.legacyDefault());
     }
 
     String reconcileSql(String prefix, String extPrefix) {
+        return reconcileSql(prefix, TimescaleVersionProfile.legacyDefault(extPrefix));
+    }
+
+    String reconcileSql(String prefix, TimescaleVersionProfile profile) {
         String p = PostgresSchema.validatePrefix(prefix).toLowerCase(Locale.ROOT);
-        String ext = extPrefix == null ? "" : extPrefix;
+        TimescaleVersionProfile effectiveProfile = profile != null ? profile : TimescaleVersionProfile.legacyDefault();
+        String alterJobFn = effectiveProfile.alterJobFunctionName();
         StringJoiner targets = new StringJoiner(",");
         for (String table : PostgresSchema.ALL_EVENT_TABLES) {
             long seconds = PostgresSchema.LARGE_EVENT_TABLES.contains(table) ? large : small;
@@ -92,16 +99,20 @@ record HotWindows(long large, long small) {
                     LEFT JOIN timescaledb_information.job_stats js ON js.job_id=j.job_id
                     JOIN (VALUES %s) w(name,seconds,desired) ON j.hypertable_name=w.name
                     LEFT JOIN %scompression_schedule m ON m.table_name=j.hypertable_name AND m.job_id=j.job_id
-                    WHERE j.hypertable_schema=current_schema() AND j.proc_name='policy_compression'
+                    WHERE j.hypertable_schema=current_schema() AND j.proc_name IN %s
                 ), changed AS MATERIALIZED (
-                    SELECT job_id, managed, desired, %salter_job(job_id,
+                    SELECT job_id, managed, desired, %s(job_id,
                         schedule_interval => CASE WHEN managed AND schedule_interval <> desired THEN desired END,
-                        config => CASE WHEN config ? 'compress_after' AND config->>'compress_after' IS DISTINCT FROM seconds::text
-                            THEN jsonb_set(config, '{compress_after}', to_jsonb(seconds)) END,
+                        config => CASE
+                            WHEN config ? 'compress_after' AND config->>'compress_after' IS DISTINCT FROM seconds::text
+                                THEN jsonb_set(config, '{compress_after}', to_jsonb(seconds))
+                            WHEN config ? 'after' AND config->>'after' IS DISTINCT FROM seconds::text
+                                THEN jsonb_set(config, '{after}', to_jsonb(seconds)) END,
                         next_start => CASE WHEN scheduled AND managed AND schedule_interval > desired
                             AND next_start > CURRENT_TIMESTAMP + desired THEN CURRENT_TIMESTAMP + desired END) AS result
                     FROM policies
                     WHERE (config ? 'compress_after' AND config->>'compress_after' IS DISTINCT FROM seconds::text)
+                       OR (config ? 'after' AND config->>'after' IS DISTINCT FROM seconds::text)
                        OR (managed AND schedule_interval <> desired)
                 ), remember AS (
                     UPDATE %scompression_schedule m SET last_interval=c.desired FROM changed c
@@ -110,6 +121,6 @@ record HotWindows(long large, long small) {
                     DELETE FROM %scompression_schedule m USING policies p
                     WHERE m.table_name=p.hypertable_name AND NOT p.managed
                 ) SELECT job_id FROM changed
-                """.formatted(targets, p, ext, p, p);
+                """.formatted(targets, p, TimescaleVersionProfile.COMPRESSION_POLICY_JOB_PROCS_SQL, alterJobFn, p, p);
     }
 }

@@ -21,7 +21,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
-import org.bukkit.command.CommandSender;
 
 import net.coreprotect.model.action.EntityActionFilter;
 import net.coreprotect.model.action.LookupActions;
@@ -390,7 +389,7 @@ final class LookupArms {
         return queryOrder.replace("rowid", "q.id").replace(" id", " q.id");
     }
 
-    static String selectColumnsForSingleTable(String queryTable, CommandSender user, String userColumn, String rolledBackCol,
+    static String selectColumnsForSingleTable(String queryTable, boolean messageCoordinates, String userColumn, String rolledBackCol,
             boolean deferMeta, boolean summary, boolean lookup, boolean count) {
         if (count) {
             return "1 as hit";
@@ -402,7 +401,7 @@ final class LookupArms {
                         : ("rowid as id,time," + userColumn + ",wid,x,y,z,action,type,data," + rolledBackCol + ",amount," + (deferMeta ? "meta_id,metadata as raw_metadata" : "metadata") + ",0 as entity_spawn_rowid");
             case "chat":
             case "command":
-                return "rowid as id,time," + userColumn + ",message" + (isPluginChannelPlayer(user) ? ",wid,x,y,z" : "");
+                return "rowid as id,time," + userColumn + ",message" + (messageCoordinates ? ",wid,x,y,z" : "");
             case "session":
                 return "rowid as id,time," + userColumn + ",wid,x,y,z,action";
             case "username_log":

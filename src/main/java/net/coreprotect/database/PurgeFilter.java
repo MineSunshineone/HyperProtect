@@ -144,8 +144,7 @@ public final class PurgeFilter {
             return unreferencedSpawnBaseCondition(spawn + ".")
                     + " AND " + unreferencedSpawnNotExists(safePrefix, spawn);
         }
-        return timeCondition("") + (worldId > 0 ? " AND wid = " + worldId : "")
-                + " AND removed=1 AND block_rowid IS NULL AND kill_rowid IS NULL"
+        return unreferencedSpawnBaseCondition("")
                 + " AND NOT EXISTS (SELECT 1 FROM " + safePrefix + "entity_container WHERE entity_spawn_rowid=" + spawn + ".rowid)"
                 + " AND NOT EXISTS (SELECT 1 FROM " + safePrefix + "entity_interaction WHERE entity_spawn_rowid=" + spawn + ".rowid)";
     }
@@ -179,24 +178,8 @@ public final class PurgeFilter {
             condition.append(" AND ").append(qualifier).append("wid = ").append(worldId);
         }
         if (radius != null) {
-            if (databaseType != null && databaseType.isPostgreSQL()) {
-                int minGridX = Math.min(radius[1], radius[2]) >> 7;
-                int maxGridX = Math.max(radius[1], radius[2]) >> 7;
-                int minGridZ = Math.min(radius[5], radius[6]) >> 7;
-                int maxGridZ = Math.max(radius[5], radius[6]) >> 7;
-                if (minGridX == maxGridX) {
-                    condition.append(" AND ").append(qualifier).append("grid_x = ").append(minGridX);
-                }
-                else {
-                    condition.append(" AND ").append(qualifier).append("grid_x BETWEEN ").append(minGridX).append(" AND ").append(maxGridX);
-                }
-                if (minGridZ == maxGridZ) {
-                    condition.append(" AND ").append(qualifier).append("grid_z = ").append(minGridZ);
-                }
-                else {
-                    condition.append(" AND ").append(qualifier).append("grid_z BETWEEN ").append(minGridZ).append(" AND ").append(maxGridZ);
-                }
-            }
+            condition.append(DatabaseSqlDialect.spatialGridBoundsPredicate(
+                    qualifier, radius[1], radius[2], radius[5], radius[6], databaseType));
             condition.append(" AND ").append(qualifier).append("x >= ").append(radius[1]).append(" AND ").append(qualifier).append("x <= ").append(radius[2]);
             if (radius[3] != null) {
                 condition.append(" AND ").append(qualifier).append("y >= ").append(radius[3]).append(" AND ").append(qualifier).append("y <= ").append(radius[4]);
@@ -237,8 +220,8 @@ public final class PurgeFilter {
      */
     public String deleteEntitiesOfPurgedKills(DatabaseType databaseType, String prefix) {
         String safePrefix = safePrefix(prefix);
-        if (databaseType != null && databaseType.isMySQL()) {
-            // The join form avoids a dependent subquery on MySQL 5.7 and MariaDB.
+        if (DatabaseSqlDialect.supportsMultiTableJoinDelete(databaseType)) {
+            // The join form avoids a dependent subquery on MySQL and MariaDB.
             return "DELETE e FROM " + safePrefix + "entity AS e INNER JOIN " + safePrefix + "block AS b ON b.data = e.rowid WHERE "
                     + killReference("b.") + " AND " + blockCondition("b.", safePrefix, databaseType);
         }

@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Map;
 
 import net.coreprotect.config.ConfigHandler;
+import net.coreprotect.database.DatabaseSqlDialect;
 import net.coreprotect.database.DatabaseType;
 
 public class DatabaseUtils {
@@ -39,10 +40,7 @@ public class DatabaseUtils {
     }
 
     public static String caseInsensitiveEquals(String column, DatabaseType dialect) {
-        if (dialect != null && dialect.isPostgreSQL()) {
-            return "LOWER(" + column + ") = LOWER(?)";
-        }
-        return column + " = ?";
+        return DatabaseSqlDialect.caseInsensitiveEquals(dialect, column);
     }
 
 }

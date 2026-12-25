@@ -22,6 +22,7 @@ import net.coreprotect.consumer.Consumer;
 import net.coreprotect.consumer.process.Process;
 import net.coreprotect.database.DatabaseType;
 import top.minesunshineone.hyperprotect.config.MemoryDiagnostics;
+import top.minesunshineone.hyperprotect.database.capability.DatabaseCapabilities;
 import top.minesunshineone.hyperprotect.ingest.AuditIngestQueue;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresSchema;
 import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
@@ -81,7 +82,79 @@ public class StatusCommand {
             int cpuCores,
             long usedHeapBytes,
             long maxHeapBytes,
-            PostgresSchema.InitializationResult postgresInit) {
+            PostgresSchema.InitializationResult postgresInit,
+            DatabaseCapabilities databaseCapabilities) {
+
+        public StatusSnapshot(
+                String commandLabel,
+                String editionName,
+                String version,
+                String initialDbVersion,
+                DatabaseType databaseType,
+                String tablePrefix,
+                boolean databaseOpen,
+                boolean persistenceHalted,
+                boolean databaseReachable,
+                boolean consumerRunning,
+                long pendingQueueCount,
+                int inMemoryQueueSize,
+                int maxInMemoryCapacity,
+                long spilledQueueSize,
+                long droppedMachineCount,
+                PoolMetrics writePool,
+                PoolMetrics readPool,
+                boolean craftEngineAvailable,
+                int ceItemCount,
+                int ceBlockCount,
+                int ceFurnitureCount,
+                int ceTotalIds,
+                boolean worldEditInstalled,
+                boolean worldEditEnabled,
+                boolean farmControlEnabled,
+                FarmControlConfig.Mode farmControlMode,
+                int farmHotspotCount,
+                long farmEventCount,
+                long autoPurgeRows,
+                int cpuCores,
+                long usedHeapBytes,
+                long maxHeapBytes,
+                PostgresSchema.InitializationResult postgresInit) {
+            this(
+                    commandLabel,
+                    editionName,
+                    version,
+                    initialDbVersion,
+                    databaseType,
+                    tablePrefix,
+                    databaseOpen,
+                    persistenceHalted,
+                    databaseReachable,
+                    consumerRunning,
+                    pendingQueueCount,
+                    inMemoryQueueSize,
+                    maxInMemoryCapacity,
+                    spilledQueueSize,
+                    droppedMachineCount,
+                    writePool,
+                    readPool,
+                    craftEngineAvailable,
+                    ceItemCount,
+                    ceBlockCount,
+                    ceFurnitureCount,
+                    ceTotalIds,
+                    worldEditInstalled,
+                    worldEditEnabled,
+                    farmControlEnabled,
+                    farmControlMode,
+                    farmHotspotCount,
+                    farmEventCount,
+                    autoPurgeRows,
+                    cpuCores,
+                    usedHeapBytes,
+                    maxHeapBytes,
+                    postgresInit,
+                    null);
+        }
     }
 
     protected static void runCommand(CommandSender player, boolean permission, String[] args) {
@@ -251,7 +324,8 @@ public class StatusCommand {
                 runtime.availableProcessors(),
                 runtime.totalMemory() - runtime.freeMemory(),
                 runtime.maxMemory(),
-                ConfigHandler.postgresInitResult);
+                ConfigHandler.postgresInitResult,
+                ConfigHandler.getDatabaseCapabilities());
     }
 
     static List<String> renderStatusLines(StatusSnapshot s) {
@@ -363,22 +437,40 @@ public class StatusCommand {
         return label + "  ";
     }
 
+    private static DatabaseCapabilities resolveCapabilities(StatusSnapshot s) {
+        PostgresSchema.InitializationResult pgInit = s.postgresInit();
+        if (pgInit != null && pgInit.capabilities() != null) {
+            DatabaseCapabilities pgCaps = pgInit.capabilities();
+            if (pgCaps.serverVersion().isKnown() || s.databaseCapabilities() == null) {
+                return pgCaps;
+            }
+        }
+        if (s.databaseCapabilities() != null) {
+            return s.databaseCapabilities();
+        }
+        return DatabaseCapabilities.forFallback(s.databaseType());
+    }
+
     private static String formatDatabaseDisplay(StatusSnapshot s) {
         String base;
         PostgresSchema.InitializationResult pgInit = s.postgresInit();
+        DatabaseCapabilities caps = resolveCapabilities(s);
         if (s.databaseType() != null) {
             base = switch (s.databaseType()) {
                 case POSTGRESQL_TIMESCALEDB -> {
-                    String tsVer = (pgInit != null && pgInit.timescaleVersion() != null)
-                            ? " " + pgInit.timescaleVersion()
-                            : "";
+                    String engineLabel = caps.isPostgreSQL() ? caps.engineDisplayName() : "PostgreSQL";
+                    PostgresSchema.TimescaleVersion tsVersion = (pgInit != null && pgInit.timescaleVersion() != null)
+                            ? pgInit.timescaleVersion()
+                            : caps.timescaleVersion();
+                    String tsVer = tsVersion != null ? " " + tsVersion : "";
                     String trgmTag = pgInit == null ? ""
                             : " " + Color.DARK_GREY + "[" + Color.GREY + "pg_trgm "
                                     + (pgInit.trgmExtensionAvailable() ? Color.GREEN + "✓" : Color.YELLOW + "✗")
                                     + Color.DARK_GREY + "]";
-                    yield "PostgreSQL 17 + TimescaleDB" + tsVer + trgmTag;
+                    yield engineLabel + " + TimescaleDB" + tsVer + trgmTag;
                 }
                 case POSTGRESQL -> {
+                    String engineLabel = caps.isPostgreSQL() ? caps.engineDisplayName() : "PostgreSQL";
                     String nativeTag = (pgInit != null && pgInit.fellBackFromTimescale() ? Color.YELLOW : Color.GREY)
                             + " (" + Phrase.build(Phrase.STATUS_DB_NATIVE_TAG) + ")";
                     String extTag;
@@ -396,9 +488,9 @@ public class StatusCommand {
                                 + (pgInit.trgmExtensionAvailable() ? Color.GREEN + "✓" : Color.GREY + "✗")
                                 + Color.DARK_GREY + "]";
                     }
-                    yield "PostgreSQL 17" + nativeTag + extTag;
+                    yield engineLabel + nativeTag + extTag;
                 }
-                case MYSQL -> "MySQL";
+                case MYSQL -> caps.vendor().isMySqlFamily() ? caps.engineDisplayName() : "MySQL";
             };
         }
         else {

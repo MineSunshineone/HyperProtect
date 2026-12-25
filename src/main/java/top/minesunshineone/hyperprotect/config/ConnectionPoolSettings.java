@@ -4,6 +4,8 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Locale;
 import java.util.Properties;
 
 import com.zaxxer.hikari.HikariConfig;
@@ -12,29 +14,42 @@ import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.database.DatabaseType;
 
-import top.minesunshineone.hyperprotect.database.postgres.PostgresSchema;
+import top.minesunshineone.hyperprotect.database.capability.DatabaseCapabilities;
+import top.minesunshineone.hyperprotect.database.capability.DatabaseVendor;
+import top.minesunshineone.hyperprotect.database.capability.MysqlDialectProfile;
 
 /** JDBC URL validation, connection properties and Hikari policies for every pool role. */
 public final class ConnectionPoolSettings {
     private ConnectionPoolSettings() {}
 
     public static String mysqlJdbcUrl() {
-        return mysqlJdbcUrl(ConfigHandler.host, ConfigHandler.port, ConfigHandler.database);
+        String driverClass = resolveMysqlDriverClassName(isMariaDbConfigured());
+        boolean mariaDbDriver = MysqlDialectProfile.isMariaDb(driverClass, null, null);
+        return mysqlJdbcUrl(ConfigHandler.host, ConfigHandler.port, ConfigHandler.database, mariaDbDriver);
     }
 
     public static String mysqlJdbcUrl(String host, int port, String database) {
+        return mysqlJdbcUrl(host, port, database, false);
+    }
+
+    public static String mysqlJdbcUrl(String host, int port, String database, boolean mariaDbDriver) {
         if (port < 1 || port > 65535) {
             throw new IllegalArgumentException("MySQL port must be between 1 and 65535");
         }
         if (database == null || database.isBlank() || database.indexOf('\0') >= 0) {
             throw new IllegalArgumentException("MySQL database must be nonempty and cannot contain NUL characters");
         }
-        String formattedHost = formatMysqlHost(host);
+        String formattedHost = formatJdbcHost(host);
         String encodedDatabase = URLEncoder.encode(database, StandardCharsets.UTF_8).replace("+", "%20");
-        return "jdbc:mysql://" + formattedHost + ":" + port + "/" + encodedDatabase;
+        String scheme = mariaDbDriver ? "jdbc:mariadb://" : "jdbc:mysql://";
+        return scheme + formattedHost + ":" + port + "/" + encodedDatabase;
     }
 
-    private static String formatMysqlHost(String host) {
+    static String formatMysqlHost(String host) {
+        return formatJdbcHost(host);
+    }
+
+    static String formatJdbcHost(String host) {
         if (host == null || host.isBlank()) {
             throw new IllegalArgumentException("MySQL host must be a hostname or IP address");
         }
@@ -85,22 +100,58 @@ public final class ConnectionPoolSettings {
         return host;
     }
 
-    public static Properties mysqlConnectionProperties() {
+    public static boolean isMariaDbConfigured() {
         Config global = Config.getGlobal();
-        Properties properties = new Properties();
-        properties.setProperty("characterEncoding", "UTF-8");
-        properties.setProperty("connectionCollation", "utf8mb4_unicode_ci");
-        properties.setProperty("allowLoadLocalInfile", "false");
-        properties.setProperty("allowUrlInLocalInfile", "false");
-        properties.setProperty("autoDeserialize", "false");
-        properties.setProperty("connectTimeout", "10000");
-        properties.setProperty("allowPublicKeyRetrieval",
-                Boolean.toString(global != null && global.MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL));
-        if (global != null && global.ENABLE_SSL) {
-            properties.setProperty("useSSL", "true");
+        return global != null && global.DATABASE_TYPE != null
+                && global.DATABASE_TYPE.toLowerCase(Locale.ROOT).contains("mariadb");
+    }
+
+    public static boolean isMariaDbDriverSelected() {
+        String driverClass = resolveMysqlDriverClassName(isMariaDbConfigured());
+        return MysqlDialectProfile.isMariaDb(driverClass, null, null);
+    }
+
+    public static DatabaseVendor resolveMysqlVendor(DatabaseVendor explicitVendor, String driverClassName, String jdbcUrl) {
+        if (explicitVendor != null) {
+            return explicitVendor;
         }
-        else {
-            properties.setProperty("sslMode", "PREFERRED");
+        DatabaseCapabilities capabilities = ConfigHandler.databaseCapabilities;
+        if (capabilities != null && capabilities.vendor().isMySqlFamily()) {
+            return capabilities.vendor();
+        }
+        if (MysqlDialectProfile.isMariaDb(driverClassName, jdbcUrl, null)) {
+            return DatabaseVendor.MARIADB;
+        }
+        return isMariaDbConfigured() ? DatabaseVendor.MARIADB : DatabaseVendor.MYSQL;
+    }
+
+    public static String buildMysqlReadOnlySessionVariables(DatabaseVendor vendor) {
+        return MysqlDialectProfile.readOnlySessionVariables(
+                vendor, ConfigHandler.databaseCapabilities,
+                ConfigHandler.READ_STATEMENT_TIMEOUT_MS,
+                ConfigHandler.READ_LOCK_TIMEOUT_MS / 1000);
+    }
+
+    public static Properties mysqlConnectionProperties() {
+        return mysqlConnectionProperties(isMariaDbDriverSelected());
+    }
+
+    public static Properties mysqlConnectionProperties(boolean isMariaDbDriver) {
+        Config global = Config.getGlobal();
+        boolean enableSsl = global != null && global.ENABLE_SSL;
+        boolean allowPublicKeyRetrieval = global != null && global.MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL;
+        Properties properties = new Properties();
+        properties.setProperty("connectionCollation", MysqlDialectProfile.DEFAULT_COLLATION);
+        properties.setProperty("connectTimeout", "10000");
+        if (!isMariaDbDriver) {
+            properties.setProperty("characterEncoding", "UTF-8");
+            properties.setProperty("allowLoadLocalInfile", "false");
+            properties.setProperty("allowUrlInLocalInfile", "false");
+            properties.setProperty("autoDeserialize", "false");
+        }
+        MysqlDialectProfile.applyTlsProperties(properties, enableSsl, allowPublicKeyRetrieval, isMariaDbDriver);
+        if (isMariaDbDriver) {
+            MysqlDialectProfile.applyMariaDbDriverCompatibilityProperties(properties);
         }
         return properties;
     }
@@ -133,19 +184,25 @@ public final class ConnectionPoolSettings {
     }
 
     public static HikariConfig createMysqlHikariConfig() {
+        return createMysqlHikariConfig(null);
+    }
+
+    public static HikariConfig createMysqlHikariConfig(DatabaseVendor vendor) {
         HikariConfig config = new HikariConfig();
-        configureMysqlDriver(config);
+        boolean preferMariaDb = isMariaDbConfigured();
+        String driverClass = configureMysqlDriver(config, preferMariaDb);
+        boolean mariaDbDriver = MysqlDialectProfile.isMariaDb(driverClass, null, null);
 
         config.setPoolName("HyperProtect-MySQL-Write");
-        config.setJdbcUrl(mysqlJdbcUrl());
+        config.setJdbcUrl(mysqlJdbcUrl(ConfigHandler.host, ConfigHandler.port, ConfigHandler.database, mariaDbDriver));
         config.setUsername(ConfigHandler.username);
         config.setPassword(ConfigHandler.getMysqlPassword());
         config.setMaximumPoolSize(Math.max(1, mysqlHikariMaximumPoolSize() - mysqlReadPoolSize()));
         config.setConnectionTimeout(10_000L);
         config.setMaxLifetime(ConfigHandler.HIKARI_MAX_LIFETIME_MS);
         config.setKeepaliveTime(ConfigHandler.HIKARI_KEEPALIVE_MS);
-        config.setDataSourceProperties(mysqlConnectionProperties());
-        applyMysqlPerformanceProperties(config);
+        config.setDataSourceProperties(mysqlConnectionProperties(mariaDbDriver));
+        applyMysqlPerformanceProperties(config, mariaDbDriver);
         return config;
     }
 
@@ -154,11 +211,19 @@ public final class ConnectionPoolSettings {
     }
 
     public static HikariConfig createMysqlReadOnlyHikariConfig() {
+        return createMysqlReadOnlyHikariConfig(null);
+    }
+
+    public static HikariConfig createMysqlReadOnlyHikariConfig(DatabaseVendor vendor) {
         HikariConfig config = new HikariConfig();
-        configureMysqlDriver(config);
+        boolean preferMariaDb = isMariaDbConfigured();
+        String driverClass = configureMysqlDriver(config, preferMariaDb);
+        boolean mariaDbDriver = MysqlDialectProfile.isMariaDb(driverClass, null, null);
+        String jdbcUrl = mysqlJdbcUrl(ConfigHandler.host, ConfigHandler.port, ConfigHandler.database, mariaDbDriver);
+        DatabaseVendor effectiveVendor = resolveMysqlVendor(vendor, driverClass, jdbcUrl);
 
         config.setPoolName("HyperProtect-MySQL-Read");
-        config.setJdbcUrl(mysqlJdbcUrl());
+        config.setJdbcUrl(jdbcUrl);
         config.setUsername(ConfigHandler.username);
         config.setPassword(ConfigHandler.getMysqlPassword());
         config.setReadOnly(true);
@@ -166,33 +231,52 @@ public final class ConnectionPoolSettings {
         config.setConnectionTimeout(10_000L);
         config.setMaxLifetime(ConfigHandler.HIKARI_MAX_LIFETIME_MS);
         config.setKeepaliveTime(ConfigHandler.HIKARI_KEEPALIVE_MS);
-        Properties props = mysqlConnectionProperties();
+        Properties props = mysqlConnectionProperties(mariaDbDriver);
         props.setProperty("socketTimeout", Integer.toString(ConfigHandler.READ_STATEMENT_TIMEOUT_MS));
-        props.setProperty("sessionVariables", "max_execution_time=" + ConfigHandler.READ_STATEMENT_TIMEOUT_MS + ",lock_wait_timeout=" + (ConfigHandler.READ_LOCK_TIMEOUT_MS / 1000));
+        String variables = buildMysqlReadOnlySessionVariables(effectiveVendor);
+        if (!variables.isEmpty()) props.setProperty("sessionVariables", variables);
         config.setDataSourceProperties(props);
-        applyMysqlPerformanceProperties(config);
+        applyMysqlPerformanceProperties(config, mariaDbDriver);
         return config;
     }
 
-    private static void configureMysqlDriver(HikariConfig config) {
-        try {
-            Class.forName("com.mysql.cj.jdbc.Driver");
-            config.setDriverClassName("com.mysql.cj.jdbc.Driver");
+    static String resolveMysqlDriverClassName(boolean preferMariaDb) {
+        List<String> candidates = MysqlDialectProfile.preferredDriverClassNames(preferMariaDb);
+        for (String candidate : candidates) {
+            if (isDriverAvailable(candidate)) {
+                return candidate;
+            }
         }
-        catch (Exception e) {
-            config.setDriverClassName("com.mysql.jdbc.Driver");
+        return candidates.get(candidates.size() - 1);
+    }
+
+    private static boolean isDriverAvailable(String className) {
+        try {
+            Class.forName(className, true, ConnectionPoolSettings.class.getClassLoader());
+            return true;
+        }
+        catch (ClassNotFoundException | LinkageError ignored) {
+            return false;
         }
     }
 
-    private static void applyMysqlPerformanceProperties(HikariConfig config) {
-        config.addDataSourceProperty("cachePrepStmts", "true");
-        config.addDataSourceProperty("prepStmtCacheSize", "250");
-        config.addDataSourceProperty("prepStmtCacheSqlLimit", "2048");
+    private static String configureMysqlDriver(HikariConfig config, boolean preferMariaDb) {
+        String driverClass = resolveMysqlDriverClassName(preferMariaDb);
+        config.setDriverClassName(driverClass);
+        return driverClass;
+    }
+
+    static void applyMysqlPerformanceProperties(HikariConfig config, boolean isMariaDbDriver) {
         config.addDataSourceProperty("useServerPrepStmts", "true");
-        config.addDataSourceProperty("useLocalSessionState", "true");
+        config.addDataSourceProperty("prepStmtCacheSize", "250");
         config.addDataSourceProperty("rewriteBatchedStatements", "true");
-        config.addDataSourceProperty("cacheServerConfiguration", "true");
-        config.addDataSourceProperty("maintainTimeStats", "false");
+        if (!isMariaDbDriver) {
+            config.addDataSourceProperty("cachePrepStmts", "true");
+            config.addDataSourceProperty("prepStmtCacheSqlLimit", "2048");
+            config.addDataSourceProperty("useLocalSessionState", "true");
+            config.addDataSourceProperty("cacheServerConfiguration", "true");
+            config.addDataSourceProperty("maintainTimeStats", "false");
+        }
     }
 
     public static String postgresJdbcUrl() {
@@ -206,7 +290,7 @@ public final class ConnectionPoolSettings {
         if (database == null || database.isBlank() || database.indexOf('\0') >= 0) {
             throw new IllegalArgumentException("PostgreSQL database must be nonempty and cannot contain NUL characters");
         }
-        String formattedHost = formatMysqlHost(host);
+        String formattedHost = formatJdbcHost(host);
         String encodedDatabase = URLEncoder.encode(database, StandardCharsets.UTF_8).replace("+", "%20");
         return "jdbc:postgresql://" + formattedHost + ":" + port + "/" + encodedDatabase;
     }
@@ -241,7 +325,7 @@ public final class ConnectionPoolSettings {
     private static String chunkSkippingOption(DatabaseType mode) {
         var init = ConfigHandler.postgresInitResult;
         if (mode != DatabaseType.POSTGRESQL_TIMESCALEDB || init == null || !init.effectiveMode().isTimescaleDB()
-                || init.timescaleVersion() == null || !init.timescaleVersion().isAtLeast(PostgresSchema.CHUNK_SKIPPING_MIN_VERSION)) {
+                || !init.capabilities().supportsChunkSkipping()) {
             return "";
         }
         return " -c timescaledb.enable_chunk_skipping=" + (init.chunkSkippingEnabled() ? "on" : "off");

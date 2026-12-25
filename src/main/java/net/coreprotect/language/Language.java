@@ -425,8 +425,8 @@ public class Language {
         defaults.put(Phrase.STATUS_MEMORY_SPILL, "S");
         defaults.put(Phrase.STATUS_NOT_INITIALIZED, "Not initialized");
         defaults.put(Phrase.STATUS_NOT_RUNNING, "Not running");
-        defaults.put(Phrase.STATUS_PG_FALLBACK_MISSING_TS_WARNING, "Configured 'timescaledb', but the 'timescaledb' extension is not installed or lacks privileges; fell back to native PG17 partitioning! Install TimescaleDB (see README) and migrate to hypertables.");
-        defaults.put(Phrase.STATUS_PG_FALLBACK_WARNING, "Configured 'timescaledb', but existing native PG17 partitioned tables were found (including prior fallback before installing extensions); staying in native PG17 mode! Follow README migration scripts to upgrade.");
+        defaults.put(Phrase.STATUS_PG_FALLBACK_MISSING_TS_WARNING, "Configured 'timescaledb', but the 'timescaledb' extension is not installed or lacks privileges; fell back to native PostgreSQL partitioning! Install TimescaleDB (see README) and migrate to hypertables.");
+        defaults.put(Phrase.STATUS_PG_FALLBACK_WARNING, "Configured 'timescaledb', but existing native PostgreSQL partitioned tables were found (including prior fallback before installing extensions); staying in native PostgreSQL mode! Follow README migration scripts to upgrade.");
         defaults.put(Phrase.STATUS_PG_TRGM_MISSING_HINT, "Extension 'pg_trgm' is not enabled (chat/command substring GIN indexes skipped). Run as DB admin: CREATE EXTENSION IF NOT EXISTS pg_trgm;");
         defaults.put(Phrase.STATUS_POOL_READ, "R");
         defaults.put(Phrase.STATUS_POOL_WRITE, "W");

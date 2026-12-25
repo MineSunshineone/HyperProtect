@@ -1370,7 +1370,7 @@ public class LookupRaw extends Queue {
                             String resultMessage = results.getString("message");
 
                             Object[] dataArray = new Object[] { resultId, resultTime, resultUserId, resultMessage };
-                            if (isPluginChannelPlayer(user)) {
+                            if (plan.messageCoordinates) {
                                 int resultWorldId = results.getInt("wid");
                                 int resultX = results.getInt("x");
                                 int resultY = results.getInt("y");
@@ -1588,12 +1588,16 @@ public class LookupRaw extends Queue {
                 options.entitySpawnCache == null ? null : options.entitySpawnCache.cache,
                 bounds == null ? null : new LookupPlanner.Bounds(bounds.empty(), bounds.hasTightenedBounds(),
                         bounds.minTimeInclusive(), bounds.maxTimeInclusive()));
-        var plan = LookupPlanner.buildLookupPlan(connection, user, checkUuids, checkUsers, restrictList, excludeList,
+        // The channel can connect or disconnect while SQL is running. Decode the columns we selected.
+        boolean messageCoordinates = options.mode == QueryMode.ROWS
+                && (actionList.contains(LookupActions.CHAT) || actionList.contains(LookupActions.COMMAND))
+                && isPluginChannelPlayer(user);
+        var plan = LookupPlanner.buildLookupPlan(connection, messageCoordinates, checkUuids, checkUsers, restrictList, excludeList,
                 excludeUserList, actionList, entityActionFilter, messageFilters, entityContext, location, radius,
                 startTime, endTime, request, prefix, type);
         List<HydrationTableSpec> hydration = plan.tables() == null ? null : plan.tables().stream()
                 .map(t -> new HydrationTableSpec(t.tblValue(), t.baseTable(), t.cols(), t.gridIndexed())).toList();
-        return new LookupPlan(plan.sql(), hydration, plan.rollback(), plan.metadata());
+        return new LookupPlan(plan.sql(), hydration, plan.rollback(), plan.metadata(), messageCoordinates);
     }
 
     static boolean shouldTightenRolledBackTimeBounds(long startTime, long endTime, LookupCursor cursor) {
@@ -2051,9 +2055,11 @@ public class LookupRaw extends Queue {
         final List<HydrationTableSpec> twoStepHydrationTables;
         final boolean joinRollbackOuter;
         final String resolvedMetaColumn;
+        final boolean messageCoordinates;
 
         LookupPlan(BoundSql primarySql, List<HydrationTableSpec> twoStepHydrationTables,
-                boolean joinRollbackOuter, String resolvedMetaColumn) {
+                boolean joinRollbackOuter, String resolvedMetaColumn, boolean messageCoordinates) {
+            this.messageCoordinates = messageCoordinates;
             this.primarySql = primarySql;
             this.twoStepHydrationTables = twoStepHydrationTables;
             this.joinRollbackOuter = joinRollbackOuter;
@@ -2061,7 +2067,7 @@ public class LookupRaw extends Queue {
         }
 
         static LookupPlan singleStep(BoundSql sql) {
-            return new LookupPlan(sql, null, false, null);
+            return new LookupPlan(sql, null, false, null, false);
         }
 
         boolean isTwoStepHydration() {

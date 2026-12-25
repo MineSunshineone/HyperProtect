@@ -577,7 +577,10 @@ public class StandardLookupThread implements Runnable {
                         else {
                             Chat.sendMessage(player, Color.WHITE + "----- " + Color.DARK_AQUA + Phrase.build(Phrase.LOOKUP_HEADER, "HyperProtect" + Color.WHITE + " | " + Color.DARK_AQUA) + totalBadge + Color.WHITE + " -----");
                         }
+                        boolean singleLineResults = actions.contains(LookupActions.USERNAME);
                         if (actions.contains(LookupActions.CHAT) || actions.contains(LookupActions.COMMAND)) {
+                            singleLineResults = true;
+                            PluginChannelHandshakeListener handshake = PluginChannelHandshakeListener.getInstance();
                             for (String[] data : lookupList) {
                                 if (!senderConnection.isConnected()) {
                                     return;
@@ -588,11 +591,13 @@ public class StandardLookupThread implements Runnable {
                                 String timeago = ChatUtils.getTimeSince(time, unixtimestamp, true);
                                 String actorDisplay = LocalizedNames.formatActorComponent(dplayer, command.getName());
                                 Chat.sendComponent(player, timeago + " " + Color.WHITE + "- " + Color.DARK_AQUA + actorDisplay + Color.WHITE + ": ", message);
-                                if (PluginChannelHandshakeListener.getInstance().isPluginChannelPlayer(player)) {
+                                if (data.length >= 7 && handshake != null && handshake.verifyNetworkingPermission(player)) {
                                     int wid = Integer.parseInt(data[3]);
                                     int dataX = Integer.parseInt(data[4]);
                                     int dataY = Integer.parseInt(data[5]);
                                     int dataZ = Integer.parseInt(data[6]);
+                                    sendLookupCoordinates(computeLeftPadding(time, unixtimestamp), wid, dataX, dataY, dataZ, "", null);
+                                    singleLineResults = false;
                                     PluginChannelListener.getInstance().sendMessageData(player, time, dplayer, message, false, dataX, dataY, dataZ, wid);
                                 }
                             }
@@ -615,8 +620,7 @@ public class StandardLookupThread implements Runnable {
                                 String tag = (action != SessionActions.LOGOUT ? Color.GREEN + "+" : Color.RED + "-");
                                 String actorDisplay = LocalizedNames.formatActorComponent(dplayer, command.getName());
                                 Chat.sendComponent(player, timeago + " " + tag + " " + Color.DARK_AQUA + Phrase.build(Phrase.LOOKUP_LOGIN, Color.DARK_AQUA + actorDisplay + Color.WHITE, (action != SessionActions.LOGOUT ? Selector.FIRST : Selector.SECOND)));
-                                TeleportCommand.recordLookupCoordinate(player, wid, dataX, dataY, dataZ);
-                                Chat.sendComponent(player, Color.WHITE + leftPadding + Color.GREY + "^ " + ChatUtils.getCoordinates(command.getName(), wid, dataX, dataY, dataZ, true, true) + "");
+                                sendLookupCoordinates(leftPadding, wid, dataX, dataY, dataZ, "", null);
                                 PluginChannelListener.getInstance().sendInfoData(player, time, Phrase.LOOKUP_LOGIN, (action != SessionActions.LOGOUT ? Selector.FIRST : Selector.SECOND), dplayer, -1, dataX, dataY, dataZ, wid);
                             }
                         }
@@ -656,8 +660,7 @@ public class StandardLookupThread implements Runnable {
 
                                 String actorDisplay = LocalizedNames.formatActorComponent(dplayer, command.getName());
                                 Chat.sendComponent(player, timeago + " " + Color.WHITE + "- " + SignMessageLookup.actorAndSeparator(actorDisplay, Integer.parseInt(data[7])), parsedMessage);
-                                TeleportCommand.recordLookupCoordinate(player, wid, dataX, dataY, dataZ);
-                                Chat.sendComponent(player, Color.WHITE + leftPadding + Color.GREY + "^ " + ChatUtils.getCoordinates(command.getName(), wid, dataX, dataY, dataZ, true, true) + "");
+                                sendLookupCoordinates(leftPadding, wid, dataX, dataY, dataZ, "", null);
                                 PluginChannelListener.getInstance().sendMessageData(player, time, dplayer, message, true, dataX, dataY, dataZ, wid);
                             }
                         }
@@ -704,11 +707,11 @@ public class StandardLookupThread implements Runnable {
                                 selector = added ? Selector.FIRST : Selector.SECOND;
                                 tag = added ? Color.GREEN + "+" : Color.RED + "-";
 
-                                String coordinateInfo = entityLocation == null ? "" : entityLocation.getOriginTooltip();
                                 String actorDisplay = LocalizedNames.formatActorComponent(dplayer, command.getName());
                                 String targetIdentifier = (tooltipType != null && !tooltipType.isEmpty() && !"unknown".equals(tooltipType)) ? tooltipType : dname;
                                 String targetComponent = LocalizedNames.formatMaterialComponent(targetIdentifier, tooltip, true);
-                                Chat.sendComponent(player, timeago + " " + tag + " " + Phrase.build(Phrase.LOOKUP_CONTAINER, Color.DARK_AQUA + rbd + actorDisplay + Color.WHITE + rbd, "x" + amount, Color.DARK_AQUA + rbd + targetComponent + coordinateInfo + ChatUtils.filterComponent(player.hasPermission("coreprotect.give"), GiveCommand.createGiveTokenComponent(Color.GREY + "(↓)", command.getName(), itemToken)) + Color.WHITE, selector));
+                                Chat.sendComponent(player, timeago + " " + tag + " " + Phrase.build(Phrase.LOOKUP_CONTAINER, Color.DARK_AQUA + rbd + actorDisplay + Color.WHITE + rbd, "x" + amount, Color.DARK_AQUA + rbd + targetComponent + ChatUtils.filterComponent(player.hasPermission("coreprotect.give"), GiveCommand.createGiveTokenComponent(Color.GREY + "(↓)", command.getName(), itemToken)) + Color.WHITE, selector));
+                                sendLookupCoordinates(computeLeftPadding(time, unixtimestamp), wid, dataX, dataY, dataZ, "", entityLocation);
                                 PluginChannelListener.getInstance().sendData(player, time, Phrase.LOOKUP_CONTAINER, selector, dplayer, dname, amount, dataX, dataY, dataZ, wid, rbd, true, tag.contains("+"));
                             }
                         }
@@ -881,17 +884,14 @@ public class StandardLookupThread implements Runnable {
 
                                 boolean added = tag.contains("+");
                                 int packetAmount = amount >= 0 ? amount : (added ? 1 : -1);
+                                String actionLabel = actions.isEmpty() ? " (" + action + ")" : "";
+                                sendLookupCoordinates(leftPadding, wid, dataX, dataY, dataZ, actionLabel, entityLocation);
                                 PluginChannelListener.getInstance().sendData(player, time, phrase, selector, dplayer, dname, packetAmount, dataX, dataY, dataZ, wid, rbd, action.equals("a:container"), added);
-                                action = (actions.size() == 0 ? " (" + action + ")" : "");
-                                TeleportCommand.recordLookupCoordinate(player, wid, dataX, dataY, dataZ);
-                                String coordinates = ChatUtils.getCoordinates(command.getName(), wid, dataX, dataY, dataZ, true, true);
-                                String coordinateInfo = entityLocation == null ? "" : entityLocation.getOriginTooltip();
-                                Chat.sendComponent(player, Color.WHITE + leftPadding + Color.GREY + "^ " + coordinates + Color.GREY + Color.ITALIC + action + coordinateInfo);
                             }
                         }
                         if (rows > displayResults && senderConnection.isConnected()) {
                             int total_pages = (int) Math.ceil(rows / (displayResults + 0.0));
-                            if (actions.contains(LookupActions.CHAT) || actions.contains(LookupActions.COMMAND) || actions.contains(LookupActions.USERNAME) || LookupActions.isInventoryLookup(actions)) {
+                            if (singleLineResults) {
                                 Chat.sendMessage(player, "-----");
                             }
                             Chat.sendComponent(player, ChatUtils.getPageNavigation(command.getName(), page, total_pages, totalRowsLowerBound));
@@ -1543,6 +1543,13 @@ public class StandardLookupThread implements Runnable {
 
     static String stripMinecraftNamespace(String name) {
         return name.startsWith("minecraft:") ? name.substring("minecraft:".length()) : name;
+    }
+
+    private void sendLookupCoordinates(String leftPadding, int worldId, int x, int y, int z, String action, EntityDisplayLocation entityLocation) {
+        TeleportCommand.recordLookupCoordinate(player, worldId, x, y, z);
+        String coordinates = ChatUtils.getCoordinates(command.getName(), worldId, x, y, z, true, true);
+        String coordinateInfo = entityLocation == null ? "" : entityLocation.getOriginTooltip();
+        Chat.sendComponent(player, Color.WHITE + leftPadding + Color.GREY + "^ " + coordinates + Color.GREY + Color.ITALIC + action + coordinateInfo);
     }
 
     private static String computeLeftPadding(int time, int now) {

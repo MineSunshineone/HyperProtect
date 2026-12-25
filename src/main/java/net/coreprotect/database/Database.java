@@ -49,7 +49,10 @@ import net.coreprotect.utility.ItemUtils;
 import net.coreprotect.utility.OperationTiming;
 import net.coreprotect.utility.Throwables;
 
+import top.minesunshineone.hyperprotect.config.ConnectionPoolSettings;
 import top.minesunshineone.hyperprotect.database.PurgeLease;
+import top.minesunshineone.hyperprotect.database.capability.DatabaseCatalogProbe;
+import top.minesunshineone.hyperprotect.database.mysql.MysqlSchema;
 import top.minesunshineone.hyperprotect.database.postgres.DeduplicationStore;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresAdvisoryLock;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresColdChunkMerge;
@@ -132,12 +135,7 @@ public class Database extends Queue {
         TRANSACTION_ROLLBACK_ACKNOWLEDGED.set(false);
         boolean started = false;
         try {
-            if (databaseType.isMySQL()) {
-                statement.executeUpdate("START TRANSACTION");
-            }
-            else {
-                statement.executeUpdate("BEGIN");
-            }
+            statement.executeUpdate(DatabaseSqlDialect.beginTransactionSql(databaseType));
             started = true;
         }
         finally {
@@ -284,7 +282,7 @@ public class Database extends Queue {
     }
 
     static boolean hasReturningKeys(DatabaseType databaseType) {
-        return databaseType != null && databaseType.isPostgreSQL();
+        return DatabaseSqlDialect.supportsReturningRowId(databaseType);
     }
 
     static DatabaseType resolveDatabaseType(Connection connection) {
@@ -604,7 +602,8 @@ public class Database extends Queue {
     }
 
     private static Connection openDirectMySQLConnection(int socketTimeoutMs) throws SQLException {
-        Properties properties = ConfigHandler.mysqlConnectionProperties();
+        boolean mariaDbDriver = ConnectionPoolSettings.isMariaDbDriverSelected();
+        Properties properties = ConnectionPoolSettings.mysqlConnectionProperties(mariaDbDriver);
         if (ConfigHandler.username != null) {
             properties.setProperty("user", ConfigHandler.username);
         }
@@ -615,7 +614,9 @@ public class Database extends Queue {
         properties.setProperty("connectTimeout", "5000");
         properties.setProperty("socketTimeout", Integer.toString(socketTimeoutMs));
         properties.setProperty("sessionVariables", "innodb_lock_wait_timeout=4,lock_wait_timeout=4");
-        return DriverManager.getConnection(ConfigHandler.mysqlJdbcUrl(), properties);
+        String jdbcUrl = ConnectionPoolSettings.mysqlJdbcUrl(
+                ConfigHandler.host, ConfigHandler.port, ConfigHandler.database, mariaDbDriver);
+        return DriverManager.getConnection(jdbcUrl, properties);
     }
 
     public static Connection openRelationalLockConnection() throws SQLException {
@@ -807,6 +808,7 @@ public class Database extends Queue {
     public static void closeConnection() {
         releaseRelationalLock(true);
         ConfigHandler.postgresInitResult = null;
+        ConfigHandler.databaseCapabilities = null;
         if (ConfigHandler.readOnlyHikariDataSource != null) {
             try {
                 ConfigHandler.readOnlyHikariDataSource.close();
@@ -959,7 +961,8 @@ public class Database extends Queue {
             }
             else {
                 sql = "INSERT INTO " + table + " (id," + column + ") SELECT v.i,v.s FROM (SELECT ? AS i, ? AS s) v "
-                        + "WHERE NOT EXISTS (SELECT 1 FROM " + table + " WHERE id=v.i AND BINARY " + column + "=BINARY v.s)";
+                        + "WHERE NOT EXISTS (SELECT 1 FROM " + table + " WHERE id=v.i AND "
+                        + DatabaseSqlDialect.binaryEquals(dialect, column, "v.s") + ")";
             }
         }
         return prepareStatement(connection, sql, keys, dialect);
@@ -980,7 +983,8 @@ public class Database extends Queue {
         if (!keys) {
             return connection.prepareStatement(sql);
         }
-        return hasReturningKeys(dialect) ? connection.prepareStatement(sql + " RETURNING rowid")
+        return hasReturningKeys(dialect)
+                ? connection.prepareStatement(sql + DatabaseSqlDialect.returningRowIdSuffix(dialect))
                 : connection.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS);
     }
 
@@ -1154,11 +1158,16 @@ public class Database extends Queue {
     }
 
     public static void refreshAutoHotWindow() {
-        if (ConfigHandler.databaseType != DatabaseType.POSTGRESQL_TIMESCALEDB || Config.getGlobal().TIMESCALE_HOT_WINDOW_SECONDS != 0) return;
+        Config config = Config.getGlobal();
+        if (ConfigHandler.databaseType != DatabaseType.POSTGRESQL_TIMESCALEDB || config.TIMESCALE_HOT_WINDOW_SECONDS != 0) return;
+        var pool = ConfigHandler.hikariDataSource;
+        // Sample before borrowing, or a one-connection pool always looks saturated.
+        int targetMiB = config.TIMESCALE_BLOCK_TARGET_MIB;
+        if (targetMiB > 0 && (indexWorkerRunning || maintenanceUnderPressure(pool))) targetMiB = 0;
         try (Connection connection = getConnection(false)) {
             if (connection != null && ConfigHandler.databaseType == DatabaseType.POSTGRESQL_TIMESCALEDB
-                    && Config.getGlobal().TIMESCALE_HOT_WINDOW_SECONDS == 0) {
-                PostgresSchema.refreshAutoHotWindow(connection, ConfigHandler.prefix);
+                    && pool == ConfigHandler.hikariDataSource && config == Config.getGlobal() && config.TIMESCALE_HOT_WINDOW_SECONDS == 0) {
+                PostgresSchema.refreshAutoHotWindow(connection, ConfigHandler.prefix, targetMiB);
             }
         }
         catch (SQLException e) {
@@ -1285,6 +1294,7 @@ public class Database extends Queue {
             PostgresSchema.InitializationResult result = PostgresSchema.initialize(connection, prefix, databaseType, options, Config.getGlobal().TIMESCALE_HOT_WINDOW_SECONDS);
             if (forceConnection == null) {
                 ConfigHandler.postgresInitResult = result;
+                ConfigHandler.databaseCapabilities = result.capabilities();
             }
             if (result.effectiveMode() != databaseType && forceConnection == null) {
                 ConfigHandler.databaseType = result.effectiveMode();
@@ -1390,6 +1400,19 @@ public class Database extends Queue {
                 || (ConfigHandler.databaseType == DatabaseType.POSTGRESQL_TIMESCALEDB && global.TIMESCALE_INDEX_MAINTENANCE));
     }
 
+    // Never pause ingestion to make room for an optional maintenance pass. Check outside
+    // the lifecycle lock: reading Consumer counters may acquire the queue monitor.
+    static boolean maintenanceUnderPressure(com.zaxxer.hikari.HikariDataSource pool) {
+        if (pool == null || pool.isClosed() || Consumer.isPersistenceHalted()
+                || Consumer.getSpilledQueueSize() > 0 || Consumer.getPendingRollbackUpdateCount() > 0
+                || Consumer.getPendingQueueSize() >= PostgresCopyWriteBatch.DEFAULT_FLUSH_THRESHOLD
+                || ConfigHandler.purgeRunning || ConfigHandler.migrationRunning || AUTO_PURGE_RUNNING.get()
+                || COLD_MERGE_RUNNING.get()) return true;
+        var metrics = pool.getHikariPoolMXBean();
+        return metrics != null && (metrics.getThreadsAwaitingConnection() > 0
+                || metrics.getActiveConnections() >= pool.getMaximumPoolSize());
+    }
+
     private static void drainIndexMaintenanceRequests() {
         while (true) {
             IndexMaintenanceTarget target;
@@ -1421,6 +1444,10 @@ public class Database extends Queue {
     }
 
     private static Connection openIndexMaintenanceConnection(IndexMaintenanceTarget target) throws SQLException {
+        if ((!target.type().isMySQL() || target.mysqlDdl()) && maintenanceUnderPressure(target.pool())) {
+            LOGGER.warning("Index maintenance deferred due to database or consumer load; retry off-peak with /hp reload.");
+            return null;
+        }
         // Protect target validation + borrowing as a unit. Once registered, reload must drain this
         // connection before cutover. A queued request for a replaced pool must never open the new DB.
         Consumer.lockDatabaseAccess();
@@ -1451,6 +1478,9 @@ public class Database extends Queue {
             try (AutoCloseable boundLock = manageLock ? bindLockConnection(connection) : null;
                     RelationalDatabaseLock.LeaseScope leaseScope = manageLock ? beginInProcessLeaseWork() : null;
                     Statement statement = connection.createStatement()) {
+                if (forceConnection == null && ConfigHandler.databaseCapabilities == null) {
+                    ConfigHandler.databaseCapabilities = DatabaseCatalogProbe.probe(connection, DatabaseType.MYSQL);
+                }
                 createMySQLTableStructures(prefix, statement);
                 if (!purge && forceConnection == null) {
                     ensureDatabaseLockRow(prefix, statement);
@@ -1466,103 +1496,11 @@ public class Database extends Queue {
     }
 
     static void ensureMySQLSpawnBlockIndex(String prefix, Connection connection, boolean allowDdl) throws SQLException {
-        String table = prefix + "entity_spawn";
-        String ddlSql = "ALTER TABLE `" + table.replace("`", "``") + "` ADD INDEX entity_spawn_block_rowid_index(block_rowid,removed), ALGORITHM=INPLACE, LOCK=NONE";
-        String query = "SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name=? "
-                + "GROUP BY index_name HAVING MAX(CASE WHEN seq_in_index=1 AND column_name='block_rowid' THEN 1 ELSE 0 END)=1 "
-                + "AND MAX(CASE WHEN seq_in_index=2 AND column_name='removed' THEN 1 ELSE 0 END)=1";
-        try (PreparedStatement check = connection.prepareStatement(query)) {
-            check.setQueryTimeout(5);
-            check.setString(1, table);
-            try (ResultSet rs = check.executeQuery()) {
-                if (rs.next()) {
-                    return;
-                }
-            }
-            if (!allowDdl) {
-                LOGGER.warning("Missing MySQL entity lookup index. During maintenance, enable mysql-index-maintenance and /hp reload, or run: " + ddlSql);
-                return;
-            }
-            try (Statement ddl = connection.createStatement()) {
-                ddl.setQueryTimeout(60);
-                ddl.executeUpdate(ddlSql);
-            }
-            catch (SQLException failure) {
-                // Another server sharing this schema may have created the index concurrently.
-                try (ResultSet rs = check.executeQuery()) {
-                    if (!rs.next()) {
-                        throw failure;
-                    }
-                }
-            }
-        }
-        catch (SQLException e) {
-            LOGGER.warning("MySQL index maintenance incomplete; check privileges and retry during maintenance with /hp reload. Manual SQL if the index is missing: " + ddlSql);
-            throw e;
-        }
+        MysqlSchema.ensureSpawnBlockIndex(connection, prefix, allowDdl);
     }
 
     private static void createMySQLTableStructures(String prefix, Statement statement) throws SQLException {
-        String index;
-
-        index = ", INDEX(id)";
-        statement.executeUpdate("CREATE TABLE IF NOT EXISTS " + prefix + "art_map(rowid int NOT NULL AUTO_INCREMENT,PRIMARY KEY(rowid),id int,art TEXT" + index + ") ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4");
-
-        index = ", INDEX(wid,x,z,y,time), INDEX(user,time), INDEX(type,time), INDEX(time)";
-        statement.executeUpdate("CREATE TABLE IF NOT EXISTS " + prefix + "block(rowid bigint NOT NULL AUTO_INCREMENT,PRIMARY KEY(rowid), time int, user int, wid int, x int, y int, z int, type int, data int, meta mediumblob, blockdata blob, action tinyint, rolled_back tinyint" + index + ") ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4");
-
-        index = ", INDEX(time), INDEX(user,time), INDEX(wid,x,z,y,time), INDEX message_prefix_index(message(16))";
-        statement.executeUpdate("CREATE TABLE IF NOT EXISTS " + prefix + "chat(rowid int NOT NULL AUTO_INCREMENT,PRIMARY KEY(rowid),time int, user int, wid int, x int, y int, z int, message varchar(16000)" + index + ") ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4");
-
-        index = ", INDEX(time), INDEX(user,time), INDEX(wid,x,z,y,time), INDEX message_prefix_index(message(16))";
-        statement.executeUpdate("CREATE TABLE IF NOT EXISTS " + prefix + "command(rowid int NOT NULL AUTO_INCREMENT,PRIMARY KEY(rowid),time int, user int, wid int, x int, y int, z int, message varchar(16000)" + index + ") ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4");
-
-        index = ", INDEX(wid,x,z,y,time), INDEX(user,time), INDEX(type,time), INDEX(rolled_back,time,action)";
-        statement.executeUpdate("CREATE TABLE IF NOT EXISTS " + prefix + "container(rowid bigint NOT NULL AUTO_INCREMENT,PRIMARY KEY(rowid), time int, user int, wid int, x int, y int, z int, type int, data int, amount int, metadata mediumblob, action tinyint, rolled_back tinyint" + index + ") ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4");
-
-        index = ", INDEX(wid,x,z,y,time), INDEX(entity_spawn_rowid,time), INDEX(user,time), INDEX(type,time), INDEX(rolled_back,time,action)";
-        statement.executeUpdate("CREATE TABLE IF NOT EXISTS " + prefix + "entity_container(rowid int NOT NULL AUTO_INCREMENT,PRIMARY KEY(rowid), time int, user int, entity_spawn_rowid int NOT NULL, wid int, x int, y int, z int, type int, data int, amount int, metadata mediumblob, action tinyint, rolled_back tinyint" + index + ") ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4");
-
-        index = ", INDEX(wid,x,z,y,time), INDEX(entity_spawn_rowid,time), INDEX(user,time), INDEX(type,time), INDEX(action,time)";
-        statement.executeUpdate("CREATE TABLE IF NOT EXISTS " + prefix + "entity_interaction(rowid int NOT NULL AUTO_INCREMENT,PRIMARY KEY(rowid), time int, user int, entity_spawn_rowid int NOT NULL, wid int, x int, y int, z int, type int, action tinyint, metadata mediumblob, rolled_back tinyint" + index + ") ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4");
-
-        index = ", INDEX(wid,x,z,y,time), INDEX(user,time), INDEX(type,time), INDEX(rolled_back,time,action)";
-        statement.executeUpdate("CREATE TABLE IF NOT EXISTS " + prefix + "item(rowid bigint NOT NULL AUTO_INCREMENT,PRIMARY KEY(rowid), time int, user int, wid int, x int, y int, z int, type int, data mediumblob, amount int, action tinyint, rolled_back tinyint" + index + ") ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4");
-
-        statement.executeUpdate("CREATE TABLE IF NOT EXISTS " + prefix + "database_lock(rowid int NOT NULL AUTO_INCREMENT,PRIMARY KEY(rowid),status tinyint,time int) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4");
-
-        statement.executeUpdate("CREATE TABLE IF NOT EXISTS " + prefix + "entity(rowid int NOT NULL AUTO_INCREMENT,PRIMARY KEY(rowid), time int, data mediumblob) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4");
-
-        index = ", UNIQUE INDEX(uuid), UNIQUE INDEX entity_spawn_kill_rowid_index(kill_rowid), INDEX entity_spawn_block_rowid_index(block_rowid,removed), INDEX(time), INDEX(wid), INDEX(current_wid,x,z)";
-        statement.executeUpdate("CREATE TABLE IF NOT EXISTS " + prefix + "entity_spawn(rowid int NOT NULL AUTO_INCREMENT,PRIMARY KEY(rowid),time int,block_rowid bigint,kill_rowid int,uuid varchar(36),wid int,current_wid int,origin_x double,origin_y double,origin_z double,x double,y double,z double,yaw float,pitch float,data mediumblob NULL,removed tinyint" + index + ") ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4");
-
-        index = ", INDEX(id)";
-        statement.executeUpdate("CREATE TABLE IF NOT EXISTS " + prefix + "entity_map(rowid int NOT NULL AUTO_INCREMENT,PRIMARY KEY(rowid),id int,entity varchar(255)" + index + ") ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4");
-
-        index = ", INDEX(id)";
-        statement.executeUpdate("CREATE TABLE IF NOT EXISTS " + prefix + "material_map(rowid int NOT NULL AUTO_INCREMENT,PRIMARY KEY(rowid),id int,material varchar(255)" + index + ") ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4");
-
-        index = ", INDEX(id), UNIQUE INDEX(data_hash)";
-        statement.executeUpdate("CREATE TABLE IF NOT EXISTS " + prefix + "blockdata_map(rowid int NOT NULL AUTO_INCREMENT,PRIMARY KEY(rowid),id int,data_hash char(64),data longtext" + index + ") ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4");
-
-        index = ", INDEX(wid,x,z,time), INDEX(action,time), INDEX(user,time), INDEX(time)";
-        statement.executeUpdate("CREATE TABLE IF NOT EXISTS " + prefix + "session(rowid int NOT NULL AUTO_INCREMENT,PRIMARY KEY(rowid),time int, user int, wid int, x int, y int, z int, action tinyint" + index + ") ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4");
-
-        index = ", INDEX(wid,x,z,y,time), INDEX(user,time), INDEX(time)";
-        statement.executeUpdate("CREATE TABLE IF NOT EXISTS " + prefix + "sign(rowid int NOT NULL AUTO_INCREMENT,PRIMARY KEY(rowid),time int, user int, wid int, x int, y int, z int, action tinyint, color int, color_secondary int, data tinyint, waxed tinyint, face tinyint, line_1 TEXT, line_2 TEXT, line_3 TEXT, line_4 TEXT, line_5 TEXT, line_6 TEXT, line_7 TEXT, line_8 TEXT, rolled_back tinyint DEFAULT 0" + index + ") ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4");
-
-        statement.executeUpdate("CREATE TABLE IF NOT EXISTS " + prefix + "skull(rowid int NOT NULL AUTO_INCREMENT,PRIMARY KEY(rowid), time int, owner varchar(255), skin text) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4");
-
-        index = ", INDEX(user), INDEX(uuid)";
-        statement.executeUpdate("CREATE TABLE IF NOT EXISTS " + prefix + "user(rowid int NOT NULL AUTO_INCREMENT,PRIMARY KEY(rowid),time int,user varchar(100),uuid varchar(64)" + index + ") ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4");
-
-        index = ", INDEX(uuid,user)";
-        statement.executeUpdate("CREATE TABLE IF NOT EXISTS " + prefix + "username_log(rowid int NOT NULL AUTO_INCREMENT,PRIMARY KEY(rowid),time int,uuid varchar(64),user varchar(100)" + index + ") ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4");
-
-        statement.executeUpdate("CREATE TABLE IF NOT EXISTS " + prefix + "version(rowid int NOT NULL AUTO_INCREMENT,PRIMARY KEY(rowid),time int,version varchar(64)) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4");
-
-        index = ", INDEX(id)";
-        statement.executeUpdate("CREATE TABLE IF NOT EXISTS " + prefix + "world(rowid int NOT NULL AUTO_INCREMENT,PRIMARY KEY(rowid),id int,world varchar(255)" + index + ") ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4");
+        MysqlSchema.createTables(statement, prefix);
     }
 
     @FunctionalInterface

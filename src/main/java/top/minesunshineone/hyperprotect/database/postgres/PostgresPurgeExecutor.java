@@ -4,7 +4,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Savepoint;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
@@ -14,12 +13,16 @@ import java.util.logging.Logger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.database.Database;
 import net.coreprotect.database.DatabaseType;
 import net.coreprotect.database.PurgeFilter;
 import net.coreprotect.database.TablePrefix;
 import net.coreprotect.model.action.LookupActions;
+import top.minesunshineone.hyperprotect.database.capability.DatabaseCatalogProbe;
+import top.minesunshineone.hyperprotect.database.capability.JdbcSavepoints;
+import top.minesunshineone.hyperprotect.database.capability.TimescaleVersionProfile;
 
 /**
  * Online PostgreSQL 17 and TimescaleDB purge executor.
@@ -112,6 +115,9 @@ public final class PostgresPurgeExecutor {
         long droppedSlices = 0L;
         long deletedRows = 0L;
         long protectedSlices = 0L;
+        TimescaleVersionProfile tsProfile = databaseType.isTimescaleDB()
+                ? DatabaseCatalogProbe.requireTimescaleProfile(connection)
+                : null;
 
         for (String table : PostgresSchema.ALL_EVENT_TABLES) {
             checkCancelled(cancellationCheck);
@@ -125,7 +131,8 @@ public final class PostgresPurgeExecutor {
                     if (chunk.toExclusive() <= cutoff) {
                         long dropped = dropIfUnreferenced(connection, p, table,
                                 quoteIdentifier(chunk.chunkSchema()) + "." + quoteIdentifier(chunk.chunkName()),
-                                chunk.fromInclusive(), chunk.toExclusive(), () -> dropTimescaleChunk(connection, fullTable, chunk));
+                                chunk.fromInclusive(), chunk.toExclusive(),
+                                () -> dropTimescaleChunk(connection, fullTable, chunk, tsProfile));
                         if (dropped < 0) {
                             protectedSlices++;
                             targetedDeleteChunks.add(chunk);
@@ -153,7 +160,7 @@ public final class PostgresPurgeExecutor {
                             requiresActiveEntitySpawnCheck(table) ? p + "entity_spawn" : null);
                     deletedRows += chunkDeleted;
                     if (chunk.compressed() && chunkDeleted > 0L) {
-                        recompressTimescaleChunkQuietly(connection, chunk);
+                        recompressTimescaleChunkQuietly(connection, chunk, tsProfile);
                     }
                 }
             }
@@ -517,6 +524,21 @@ public final class PostgresPurgeExecutor {
                 }
             }
         }
+        // Only the explicit #optimize path requests this pass. A failed optional REPACK
+        // must not turn an already completed purge/VACUUM into a reported purge failure.
+        if (canVacuum && ConfigHandler.databaseType == DatabaseType.POSTGRESQL) {
+            int limit = Config.getGlobal().POSTGRES_REPACK_MAX_MIB;
+            if (limit > 0) {
+                checkCancelled(cancellationCheck);
+                try {
+                    PostgresRepack.tryOne(connection, p, limit, cancellationCheck);
+                }
+                catch (SQLException failed) {
+                    LOGGER.warning("Optional REPACK skipped after VACUUM: " + failed.getMessage());
+                }
+                if (renewLock != null) renewLock.run();
+            }
+        }
     }
 
     private static String buildEventTableDeleteCondition(PurgeFilter filter, String table, String p, DatabaseType databaseType) {
@@ -638,11 +660,22 @@ public final class PostgresPurgeExecutor {
     }
 
     static long dropTimescaleChunk(Connection connection, String fullTable, TimescaleChunk chunk) throws SQLException {
-        String extPrefix = PostgresSchema.timescaleExtensionPrefix(connection);
+        return dropTimescaleChunk(connection, fullTable, chunk,
+                TimescaleVersionProfile.legacyDefault(PostgresSchema.timescaleExtensionPrefix(connection)));
+    }
+
+    static long dropTimescaleChunk(
+            Connection connection,
+            String fullTable,
+            TimescaleChunk chunk,
+            TimescaleVersionProfile profile) throws SQLException {
+        TimescaleVersionProfile tsProfile = profile != null
+                ? profile
+                : TimescaleVersionProfile.legacyDefault(PostgresSchema.timescaleExtensionPrefix(connection));
         return runWithLockTimeoutRetry(connection, () -> {
             long dropped = 0L;
             if (chunk.fromInclusive() > Long.MIN_VALUE) {
-                try (PreparedStatement ps = connection.prepareStatement("SELECT " + extPrefix + "drop_chunks(?, older_than => ?, newer_than => ?)")) {
+                try (PreparedStatement ps = connection.prepareStatement(tsProfile.dropChunksWindowSql())) {
                     ps.setString(1, fullTable);
                     ps.setLong(2, chunk.toExclusive());
                     ps.setLong(3, chunk.fromInclusive() - 1L);
@@ -654,7 +687,7 @@ public final class PostgresPurgeExecutor {
                 }
             }
             else {
-                dropped = dropTimescaleChunks(connection, fullTable, chunk.toExclusive());
+                dropped = dropTimescaleChunks(connection, fullTable, chunk.toExclusive(), tsProfile);
             }
             return dropped;
         });
@@ -670,9 +703,20 @@ public final class PostgresPurgeExecutor {
 
     /**
      * Recompresses a TimescaleDB compressed chunk after targeted DML deletes so columnstore staging rows
-     * do not accumulate unbounded bloat. Version-safe across TimescaleDB 2.15–2.26+; never fails the purge.
+     * do not accumulate unbounded bloat. Version-safe across TimescaleDB 2.17–2.32+; never fails the purge.
      */
     static boolean recompressTimescaleChunkQuietly(Connection connection, TimescaleChunk chunk) {
+        if (connection == null || chunk == null) {
+            return false;
+        }
+        TimescaleVersionProfile profile = DatabaseCatalogProbe.probeTimescaleProfile(connection);
+        return recompressTimescaleChunkQuietly(connection, chunk, profile);
+    }
+
+    static boolean recompressTimescaleChunkQuietly(
+            Connection connection,
+            TimescaleChunk chunk,
+            TimescaleVersionProfile profile) {
         if (connection == null || chunk == null) {
             return false;
         }
@@ -682,12 +726,10 @@ public final class PostgresPurgeExecutor {
             return false;
         }
         String qualifiedChunk = chunk.chunkSchema() + "." + chunk.chunkName();
-        String extPrefix = PostgresSchema.timescaleExtensionPrefix(connection);
-        String[] candidates = {
-                "CALL " + extPrefix + "convert_to_columnstore(?::regclass, recompress => true)",
-                "CALL " + extPrefix + "recompress_chunk(?::regclass, true)"
-        };
-        for (String sql : candidates) {
+        TimescaleVersionProfile effectiveProfile = profile != null
+                ? profile
+                : TimescaleVersionProfile.legacyDefault(PostgresSchema.timescaleExtensionPrefix(connection));
+        for (String sql : effectiveProfile.recompressChunkCandidatesSql("?::regclass")) {
             try {
                 boolean ok = Boolean.TRUE.equals(runWithAutocommitLockTimeout(connection,
                         () -> tryExecuteOptionalChunkSql(connection, sql, qualifiedChunk)));
@@ -703,57 +745,33 @@ public final class PostgresPurgeExecutor {
     }
 
     private static boolean tryExecuteOptionalChunkSql(Connection connection, String sql, String qualifiedChunk) {
-        boolean useSavepoint = false;
-        Statement spStmt = null;
-        try {
-            if (!connection.getAutoCommit()) {
-                spStmt = connection.createStatement();
-                if (spStmt != null) {
-                    spStmt.execute("SAVEPOINT hp_recompress_chunk");
-                    useSavepoint = true;
-                }
-            }
+        return Boolean.TRUE.equals(JdbcSavepoints.queryOptional(connection, "hp_recompress_chunk", () -> {
             try (PreparedStatement ps = connection.prepareStatement(sql)) {
                 if (ps == null) {
-                    if (useSavepoint) {
-                        spStmt.execute("RELEASE SAVEPOINT hp_recompress_chunk");
-                    }
-                    return false;
+                    return Boolean.FALSE;
                 }
                 ps.setString(1, qualifiedChunk);
                 ps.execute();
+                return Boolean.TRUE;
             }
-            if (useSavepoint) {
-                spStmt.execute("RELEASE SAVEPOINT hp_recompress_chunk");
-            }
-            return true;
-        }
-        catch (SQLException e) {
-            if (useSavepoint && spStmt != null) {
-                try {
-                    spStmt.execute("ROLLBACK TO SAVEPOINT hp_recompress_chunk");
-                    spStmt.execute("RELEASE SAVEPOINT hp_recompress_chunk");
-                }
-                catch (SQLException ignored) {
-                }
-            }
-            return false;
-        }
-        finally {
-            if (spStmt != null) {
-                try {
-                    spStmt.close();
-                }
-                catch (SQLException ignored) {
-                }
-            }
-        }
+        }, Boolean.FALSE));
     }
 
     static long dropTimescaleChunks(Connection connection, String fullTable, long cutoffEpochSeconds) throws SQLException {
-        String extPrefix = PostgresSchema.timescaleExtensionPrefix(connection);
+        return dropTimescaleChunks(connection, fullTable, cutoffEpochSeconds,
+                TimescaleVersionProfile.legacyDefault(PostgresSchema.timescaleExtensionPrefix(connection)));
+    }
+
+    static long dropTimescaleChunks(
+            Connection connection,
+            String fullTable,
+            long cutoffEpochSeconds,
+            TimescaleVersionProfile profile) throws SQLException {
+        TimescaleVersionProfile tsProfile = profile != null
+                ? profile
+                : TimescaleVersionProfile.legacyDefault(PostgresSchema.timescaleExtensionPrefix(connection));
         long dropped = 0L;
-        try (PreparedStatement ps = connection.prepareStatement("SELECT " + extPrefix + "drop_chunks(?, older_than => ?)")) {
+        try (PreparedStatement ps = connection.prepareStatement(tsProfile.dropChunksOlderThanSql())) {
             ps.setString(1, fullTable);
             ps.setLong(2, cutoffEpochSeconds);
             try (ResultSet rs = ps.executeQuery()) {
@@ -863,46 +881,36 @@ public final class PostgresPurgeExecutor {
     // already selects the exact event keys, so just stabilize the tracking rows for one batch.
     private static <T> T withReferenceLock(Connection c, String trackingTable, String quotedSlice, SqlOperation<T> op) throws SQLException {
         boolean own = c.getAutoCommit();
-        if (!own && c.getTransactionIsolation() != Connection.TRANSACTION_READ_COMMITTED) {
-            throw new SQLException("Online reference checks require READ COMMITTED to see writers that committed while waiting for locks");
+        if (!own) {
+            if (c.getTransactionIsolation() != Connection.TRANSACTION_READ_COMMITTED) {
+                throw new SQLException("Online reference checks require READ COMMITTED to see writers that committed while waiting for locks");
+            }
+            return JdbcSavepoints.runInSavepoint(c, "hp_ref_lock", () -> {
+                acquireReferenceLocks(c, false, trackingTable, quotedSlice);
+                return op.run();
+            });
         }
-        int maxAttempts = own ? MAX_LOCK_RETRIES + 1 : 1;
+        int maxAttempts = MAX_LOCK_RETRIES + 1;
         SQLException lastLockError = null;
         for (int attempt = 0; attempt < maxAttempts; attempt++) {
-            Savepoint mark = null;
-            if (own) c.setAutoCommit(false);
-            else mark = c.setSavepoint();
+            c.setAutoCommit(false);
             boolean ended = false;
             try {
-                try (Statement lock = c.createStatement()) {
-                    if (own) {
-                        lock.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
-                    }
-                    lock.execute("SET LOCAL lock_timeout = '" + PURGE_LOCK_TIMEOUT + "'");
-                    lock.execute("LOCK TABLE " + trackingTable + " IN SHARE MODE");
-                    if (quotedSlice != null) {
-                        lock.execute("LOCK TABLE " + quotedSlice + " IN SHARE ROW EXCLUSIVE MODE");
-                    }
-                }
+                acquireReferenceLocks(c, true, trackingTable, quotedSlice);
                 T result = op.run();
-                if (own) c.commit();
-                else c.releaseSavepoint(mark);
+                c.commit();
                 ended = true;
                 return result;
             }
             catch (SQLException | RuntimeException | Error e) {
                 try {
-                    if (own) c.rollback();
-                    else {
-                        c.rollback(mark);
-                        c.releaseSavepoint(mark);
-                    }
+                    c.rollback();
                     ended = true;
                 }
                 catch (SQLException rollbackFailure) {
                     e.addSuppressed(rollbackFailure);
                 }
-                if (own && e instanceof SQLException sqlEx && isLockNotAvailable(sqlEx) && attempt < MAX_LOCK_RETRIES) {
+                if (e instanceof SQLException sqlEx && isLockNotAvailable(sqlEx) && attempt < MAX_LOCK_RETRIES) {
                     lastLockError = sqlEx;
                 }
                 else {
@@ -911,7 +919,7 @@ public final class PostgresPurgeExecutor {
             }
             finally {
                 // Never implicitly commit an unrolled-back transaction on failure.
-                if (own && ended) c.setAutoCommit(true);
+                if (ended) c.setAutoCommit(true);
             }
             try {
                 Thread.sleep(LOCK_RETRY_BACKOFF_MILLIS[Math.min(attempt, LOCK_RETRY_BACKOFF_MILLIS.length - 1)]);
@@ -926,6 +934,23 @@ public final class PostgresPurgeExecutor {
             }
         }
         throw lastLockError != null ? lastLockError : new SQLException("Lock retry exhausted", "55P03");
+    }
+
+    private static void acquireReferenceLocks(
+            Connection connection,
+            boolean setReadCommitted,
+            String trackingTable,
+            String quotedSlice) throws SQLException {
+        try (Statement lock = connection.createStatement()) {
+            if (setReadCommitted) {
+                lock.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+            }
+            lock.execute("SET LOCAL lock_timeout = '" + PURGE_LOCK_TIMEOUT + "'");
+            lock.execute("LOCK TABLE " + trackingTable + " IN SHARE MODE");
+            if (quotedSlice != null) {
+                lock.execute("LOCK TABLE " + quotedSlice + " IN SHARE ROW EXCLUSIVE MODE");
+            }
+        }
     }
 
     static ActiveEntitySpawnPresence probeActiveEntitySpawnPresence(Connection connection, String prefix) throws SQLException {

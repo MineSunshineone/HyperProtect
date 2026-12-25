@@ -126,10 +126,7 @@ public final class TablePrefix {
         if (identifier == null || !IDENTIFIER_PATTERN.matcher(identifier).matches()) {
             throw new IllegalArgumentException("Invalid SQL identifier");
         }
-        if (type.isPostgreSQL()) {
-            return "\"" + identifier + "\"";
-        }
-        return "`" + identifier + "`";
+        return DatabaseSqlDialect.quoteIdentifier(identifier, type);
     }
 
     public static String validateKnownTable(String baseTable) {

@@ -5,7 +5,6 @@ import static top.minesunshineone.hyperprotect.database.postgres.PostgresSchema.
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Savepoint;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -15,6 +14,12 @@ import java.util.Objects;
 import java.util.Set;
 
 import net.coreprotect.database.DatabaseType;
+import top.minesunshineone.hyperprotect.database.capability.DatabaseCatalogProbe;
+import top.minesunshineone.hyperprotect.database.capability.DatabaseServerVersion;
+import top.minesunshineone.hyperprotect.database.capability.DatabaseVendor;
+import top.minesunshineone.hyperprotect.database.capability.JdbcSavepoints;
+import top.minesunshineone.hyperprotect.database.capability.PostgresVersionProfile;
+import top.minesunshineone.hyperprotect.database.capability.TimescaleVersionProfile;
 
 /** Versioned upgrades and opt-in compressed index maintenance. */
 final class PostgresMigrations {
@@ -32,13 +37,18 @@ final class PostgresMigrations {
             return 0;
         }
         String safePrefix = validatePrefix(prefix);
-        TimescaleVersion timescaleVersion = detectTimescaleVersion(connection);
-        if (timescaleVersion == null || !timescaleVersion.isAtLeast(COMPRESSED_INDEX_MIN_VERSION)) {
+        TimescaleVersionProfile tsProfile = DatabaseCatalogProbe.readTimescaleProfile(connection);
+        TimescaleVersion timescaleVersion = tsProfile.version();
+        if (!tsProfile.supportsCompressedIndexDdl()) {
             LOGGER.info("Skipping automatic background compressed-hypertable index upgrades: detected TimescaleDB "
                     + (timescaleVersion == null ? "unknown version" : timescaleVersion)
                     + " (requires >= " + COMPRESSED_INDEX_MIN_VERSION + ").");
             return 0;
         }
+        DatabaseServerVersion serverVersion = DatabaseCatalogProbe.probeServerVersion(connection, DatabaseVendor.POSTGRESQL);
+        PostgresVersionProfile versionProfile = serverVersion.isKnown()
+                ? PostgresVersionProfile.forVersion(serverVersion, true)
+                : null;
         PostgresMaintenance.LockCapacityDiagnostic lockDiag = PostgresMaintenance.checkTimescaleLockCapacity(connection);
         if (lockDiag == null || lockDiag.insufficient()) {
             LOGGER.warning("Skipping automatic background compressed-hypertable index upgrades because "
@@ -67,12 +77,14 @@ final class PostgresMigrations {
                 IndexDefinitionLookup actual = queryIndexDefinition(connection, target.indexName());
                 if (actual.status() == CatalogLookupStatus.FOUND && timeRowId && legacy.contains(target)) {
                     if (rebuildIndexSafely(connection, statement, target.tableName(), target.indexName(), ddl,
-                            effectiveMode, timescaleVersion, compressedHypertables, true)) {
+                            effectiveMode, tsProfile, compressedHypertables, true)) {
                         executed++;
                         actual = queryIndexDefinition(connection, target.indexName());
                     }
                 }
-                else if (actual.status() == CatalogLookupStatus.NOT_FOUND && optionalDdl(connection, statement, ddl)) {
+                else if (actual.status() == CatalogLookupStatus.NOT_FOUND
+                        && PostgresMaintenance.canStartIndexDdl(connection, target.tableName(), false)
+                        && optionalDdl(connection, statement, ddl)) {
                     executed++;
                     if (timeRowId) actual = queryIndexDefinition(connection, target.indexName());
                 }
@@ -84,12 +96,13 @@ final class PostgresMigrations {
             }
             // The ledger is a receipt, not a substitute for checking the active target's catalog.
             String timeIndexMigration = "pg_compressed_time_rowid_v1";
-            if (allTimeIndexesAligned && !loadAppliedMigrations(connection, safePrefix).contains(timeIndexMigration)
+            Set<String> ledger = loadAppliedMigrations(connection, safePrefix);
+            if (allTimeIndexesAligned && ledger != null && !ledger.contains(timeIndexMigration)
                     && recordMigrationApplied(connection, statement, safePrefix, timeIndexMigration)) {
                 executed++;
             }
             executed += runSchemaUpgradeMigrations(connection, statement, safePrefix, effectiveMode, options,
-                    timescaleVersion, compressedHypertables, trgmOpClass, true);
+                    tsProfile, compressedHypertables, trgmOpClass, true, versionProfile);
         }
         if (executed > 0) {
             LOGGER.info("Completed " + executed + " automatic background PostgreSQL/TimescaleDB schema upgrade statement(s).");
@@ -120,13 +133,31 @@ final class PostgresMigrations {
             Set<String> compressedHypertables,
             String trgmOpClass,
             boolean allowCompressedOnlineDdl) throws SQLException {
+        TimescaleVersionProfile profile = effectiveMode.isTimescaleDB()
+                ? TimescaleVersionProfile.forExtensionPrefix(timescaleVersion, PostgresSchema.timescaleExtensionPrefix(connection))
+                : TimescaleVersionProfile.legacyDefault();
+        return runSchemaUpgradeMigrations(connection, statement, safePrefix, effectiveMode, options,
+                profile, compressedHypertables, trgmOpClass, allowCompressedOnlineDdl, null);
+    }
+
+    static int runSchemaUpgradeMigrations(
+            Connection connection,
+            Statement statement,
+            String safePrefix,
+            DatabaseType effectiveMode,
+            SchemaOptions options,
+            TimescaleVersionProfile tsProfile,
+            Set<String> compressedHypertables,
+            String trgmOpClass,
+            boolean allowCompressedOnlineDdl,
+            PostgresVersionProfile versionProfile) throws SQLException {
         Set<String> applied = loadAppliedMigrations(connection, safePrefix);
+        if (applied == null) return 0;
         int executed = 0;
 
         // 1. TimescaleDB 24h block chunk interval migration (online; applies to future chunks without rewriting old chunks)
         if (effectiveMode.isTimescaleDB() && !applied.contains(MIGRATION_BLOCK_CHUNK_24H)) {
-            String extPrefix = PostgresSchema.timescaleExtensionPrefix(connection);
-            String sql = "SELECT " + extPrefix + "set_chunk_time_interval('" + safePrefix + "block', " + options.largeChunkSeconds() + ")";
+            String sql = tsProfile.setChunkTimeIntervalSql(safePrefix + "block", options.largeChunkSeconds());
             if (optionalDdl(connection, statement, sql)) {
                 executed++;
                 if (recordMigrationApplied(connection, statement, safePrefix, MIGRATION_BLOCK_CHUNK_24H)) {
@@ -158,6 +189,9 @@ final class PostgresMigrations {
                     }
                     // NOT_FOUND: already absent on this compressed hypertable; nothing to drop.
                 }
+                else if (tableCompressed && !PostgresMaintenance.canStartIndexDdl(connection, lowerPrefix + table, true)) {
+                    allDropped = false;
+                }
                 else if (optionalDdl(connection, statement, dropSql)) {
                     executed++;
                 }
@@ -186,8 +220,9 @@ final class PostgresMigrations {
                     }
                 }
                 else if (existing.status() == CatalogLookupStatus.NOT_FOUND) {
-                    if (allowCompressedOnlineDdl && timescaleVersion != null && timescaleVersion.isAtLeast(COMPRESSED_INDEX_MIN_VERSION)) {
-                        if (optionalDdl(connection, statement, restoreDdl)) {
+                    if (allowCompressedOnlineDdl && tsProfile.supportsCompressedIndexDdl()) {
+                        if (PostgresMaintenance.canStartIndexDdl(connection, blockTableLower, false)
+                                && optionalDdl(connection, statement, restoreDdl)) {
                             executed++;
                             if (recordMigrationApplied(connection, statement, safePrefix, MIGRATION_RESTORE_BLOCK_ROWID_IDX)) {
                                 executed++;
@@ -233,7 +268,7 @@ final class PostgresMigrations {
                 else if (lookup.status() == CatalogLookupStatus.FOUND) {
                     if (!isGridCoveringIndexUpToDate(lookup.definition())) {
                         if (rebuildIndexSafely(connection, statement, fullTable, indexName, createDdl,
-                                effectiveMode, timescaleVersion, compressedHypertables, allowCompressedOnlineDdl)) {
+                                effectiveMode, tsProfile, compressedHypertables, allowCompressedOnlineDdl)) {
                             executed++;
                         }
                         else {
@@ -264,7 +299,7 @@ final class PostgresMigrations {
                 else if (lookup.status() == CatalogLookupStatus.FOUND) {
                     if (isLegacyLowerTrgmIndex(lookup.definition())) {
                         if (rebuildIndexSafely(connection, statement, fullTable, indexName, createDdl,
-                                effectiveMode, timescaleVersion, compressedHypertables, allowCompressedOnlineDdl)) {
+                                effectiveMode, tsProfile, compressedHypertables, allowCompressedOnlineDdl)) {
                             executed++;
                         }
                         else {
@@ -281,48 +316,47 @@ final class PostgresMigrations {
             }
         }
 
-        // 6. Append-only storage params, hot OLTP table storage params, and entity_spawn extended statistics
-        if (!applied.contains(MIGRATION_STORAGE_PARAMS_AND_STATS)) {
-            boolean coreParamsSucceeded = true;
-            List<String> paramStatements = buildStorageParamsAndStatsStatements(safePrefix);
-            int eventTableCount = ALL_EVENT_TABLES.size();
-            for (int i = 0; i < paramStatements.size(); i++) {
-                String ddl = paramStatements.get(i);
-                boolean isEventTableAlter = i < eventTableCount;
-                // Native PG17 partitioned parents reject storage parameters (SQLSTATE 42809);
-                // skip parent ALTER TABLE on PG17 and apply directly to existing child partitions below.
-                if (isEventTableAlter && effectiveMode == DatabaseType.POSTGRESQL) {
-                    continue;
-                }
-                if (optionalDdl(connection, statement, ddl)) {
-                    executed++;
-                }
-                else {
-                    coreParamsSucceeded = false;
-                }
-            }
-            if (effectiveMode == DatabaseType.POSTGRESQL) {
-                List<String> childPartitions = findExistingNativeChildPartitions(connection, safePrefix);
-                if (childPartitions == null) {
-                    coreParamsSucceeded = false;
-                }
-                else {
-                    for (String childPartition : childPartitions) {
-                        String childAlter = "ALTER TABLE " + childPartition + " SET (" + APPEND_ONLY_STORAGE_PARAMS + ")";
-                        if (optionalDdl(connection, statement, childAlter)) {
-                            executed++;
-                        }
-                        else {
-                            coreParamsSucceeded = false;
-                        }
-                    }
-                }
-            }
-            if (coreParamsSucceeded && recordMigrationApplied(connection, statement, safePrefix, MIGRATION_STORAGE_PARAMS_AND_STATS)) {
-                executed++;
+        return executed + upgradeStorage(connection, statement, safePrefix, effectiveMode, versionProfile, applied);
+    }
+
+    /** Fresh installs include the vacuum options in v1. PG17 upgrades apply only the v2 delta.
+     *  Discover leaf tables once and never mark either step complete after partial failure. */
+    private static int upgradeStorage(Connection connection, Statement statement, String prefix, DatabaseType mode,
+            PostgresVersionProfile profile, Set<String> applied) throws SQLException {
+        boolean baseline = !applied.contains(MIGRATION_STORAGE_PARAMS_AND_STATS);
+        boolean vacuum = profile != null && profile.vacuumTruncateSupported()
+                && !applied.contains(MIGRATION_PG18_VACUUM_STORAGE_PARAMS);
+        if (!baseline && !vacuum) return 0;
+
+        List<String> ddl = new ArrayList<>();
+        if (baseline) {
+            ddl.addAll(PostgresDdl.buildStorageParamsAndStatsStatements(prefix, mode, profile));
+        }
+        else {
+            for (String table : List.of("rollback_state", "entity_spawn")) {
+                ddl.add("ALTER TABLE " + prefix + table + " SET (" + PostgresVersionProfile.MUTABLE_VACUUM_PARAMS + ")");
             }
         }
-
+        // Partitioned parents have no heap reloptions. Hypertables receive the baseline above.
+        if (mode == DatabaseType.POSTGRESQL || !baseline) {
+            List<String> targets = mode == DatabaseType.POSTGRESQL
+                    ? findExistingNativeChildPartitions(connection, prefix)
+                    : ALL_EVENT_TABLES.stream().map(table -> prefix + table).toList();
+            if (targets == null) return 0;
+            String params = !baseline ? PostgresVersionProfile.APPEND_VACUUM_PARAMS
+                    : profile == null ? APPEND_ONLY_STORAGE_PARAMS : profile.appendOnlyStorageParams(true);
+            for (String table : targets) ddl.add("ALTER TABLE " + table + " SET (" + params + ")");
+        }
+        int executed = 0;
+        for (String sql : ddl) {
+            if (optionalDdl(connection, statement, sql)) executed++;
+        }
+        if (executed != ddl.size()) return executed;
+        if (baseline) {
+            if (!recordMigrationApplied(connection, statement, prefix, MIGRATION_STORAGE_PARAMS_AND_STATS)) return executed;
+            executed++;
+        }
+        if (vacuum && recordMigrationApplied(connection, statement, prefix, MIGRATION_PG18_VACUUM_STORAGE_PARAMS)) executed++;
         return executed;
     }
 
@@ -377,12 +411,13 @@ final class PostgresMigrations {
             String indexName,
             String createDdl,
             DatabaseType effectiveMode,
-            TimescaleVersion timescaleVersion,
+            TimescaleVersionProfile tsProfile,
             Set<String> compressedHypertables,
             boolean allowCompressedOnlineDdl) throws SQLException {
         // Atomic DO block: if CREATE INDEX fails (e.g. lock exhaustion), PostgreSQL rolls back the DROP INDEX
         // too so the old index stays 100% intact. Never run heavy index rebuilds on compressed hypertables
         // synchronously during startup; defer to the async background upgrade worker instead.
+        TimescaleVersion timescaleVersion = tsProfile.version();
         String delimiter = "$upgrade$";
         while (createDdl.contains(delimiter)) delimiter = "$x" + delimiter.substring(1);
         String atomicRebuild = "DO " + delimiter + " BEGIN DROP INDEX IF EXISTS " + indexName + "; " + createDdl + "; END " + delimiter;
@@ -394,35 +429,30 @@ final class PostgresMigrations {
                     + "and data integrity are unaffected). Manual fallback SQL: " + atomicRebuild + ";");
             return false;
         }
-        Savepoint savepoint = connection.getAutoCommit() ? null : connection.setSavepoint();
+        if (allowCompressedOnlineDdl && effectiveMode.isTimescaleDB()
+                && !PostgresMaintenance.canStartIndexDdl(connection, fullTable, true)) return false;
         try {
-            statement.execute(atomicRebuild);
-            if (savepoint != null) {
-                connection.releaseSavepoint(savepoint);
-            }
+            JdbcSavepoints.runInSavepoint(connection, "hp_rebuild_idx", () -> {
+                statement.execute(atomicRebuild);
+                return Boolean.TRUE;
+            });
             LOGGER.info("Automatically upgraded index " + indexName + " on " + fullTable + ".");
             return true;
         }
         catch (SQLException failure) {
-            if (savepoint != null) {
-                try {
-                    connection.rollback(savepoint);
-                    connection.releaseSavepoint(savepoint);
-                }
-                catch (SQLException ignored) {
-                }
-            }
             boolean compressed = effectiveMode.isTimescaleDB()
                     && (compressedHypertables.contains(fullTable.toLowerCase(Locale.ROOT))
                         || isCompressedChunkIndexError(failure));
             if (compressed) {
                 String versionNote = timescaleVersion != null ? " (TimescaleDB " + timescaleVersion + ")" : "";
+                String decompressHint = buildManualDecompressAllChunksSql(fullTable, tsProfile);
+                String recompressHint = buildManualRecompressAllChunksSql(fullTable, tsProfile);
                 LOGGER.warning("Skipped online rebuild of index " + indexName + " on compressed hypertable "
                         + fullTable + versionNote + "; existing index preserved and migration remains pending: "
                         + failure.getMessage() + ". Upgrade to TimescaleDB >= 2.18 or run in a maintenance window: "
-                        + "SELECT decompress_chunk(c, if_compressed => true) FROM show_chunks('" + fullTable + "') c; "
+                        + decompressHint + "; "
                         + atomicRebuild + "; "
-                        + "SELECT compress_chunk(c, if_not_compressed => true) FROM show_chunks('" + fullTable + "') c;");
+                        + recompressHint + ";");
             }
             else {
                 LOGGER.warning("Failed to rebuild index " + indexName + " on " + fullTable
@@ -430,6 +460,26 @@ final class PostgresMigrations {
             }
             return false;
         }
+    }
+
+    static String buildManualDecompressAllChunksSql(String fullTable, TimescaleVersionProfile tsProfile) {
+        TimescaleVersionProfile effectiveProfile = tsProfile != null ? tsProfile : TimescaleVersionProfile.legacyDefault();
+        String ext = effectiveProfile.extensionPrefix();
+        if (effectiveProfile.supportsColumnstoreSyntax()) {
+            return "DO $decompress$ DECLARE c regclass; BEGIN FOR c IN SELECT " + ext + "show_chunks('" + fullTable
+                    + "') LOOP " + effectiveProfile.convertChunkToRowstoreSql("c") + "; END LOOP; END $decompress$";
+        }
+        return effectiveProfile.convertChunkToRowstoreSql("c") + " FROM " + ext + "show_chunks('" + fullTable + "') c";
+    }
+
+    static String buildManualRecompressAllChunksSql(String fullTable, TimescaleVersionProfile tsProfile) {
+        TimescaleVersionProfile effectiveProfile = tsProfile != null ? tsProfile : TimescaleVersionProfile.legacyDefault();
+        String ext = effectiveProfile.extensionPrefix();
+        if (effectiveProfile.supportsColumnstoreSyntax()) {
+            return "DO $recompress$ DECLARE c regclass; BEGIN FOR c IN SELECT " + ext + "show_chunks('" + fullTable
+                    + "') LOOP " + effectiveProfile.convertChunkToColumnstoreSql("c") + "; END LOOP; END $recompress$";
+        }
+        return effectiveProfile.convertChunkToColumnstoreSql("c") + " FROM " + ext + "show_chunks('" + fullTable + "') c";
     }
 
     private static boolean isCompressedChunkIndexError(SQLException e) {
@@ -443,11 +493,7 @@ final class PostgresMigrations {
 
     private static Set<String> loadAppliedMigrations(Connection connection, String safePrefix) {
         String sql = "SELECT name FROM " + safePrefix + "schema_migrations";
-        Savepoint savepoint = null;
-        try {
-            if (!connection.getAutoCommit()) {
-                savepoint = connection.setSavepoint();
-            }
+        return JdbcSavepoints.queryOptional(connection, "hp_mig_load", () -> {
             Set<String> applied = new HashSet<>();
             try (Statement statement = connection.createStatement();
                  ResultSet rs = statement.executeQuery(sql)) {
@@ -458,22 +504,12 @@ final class PostgresMigrations {
                     }
                 }
             }
-            if (savepoint != null) {
-                connection.releaseSavepoint(savepoint);
+            catch (SQLException failure) {
+                LOGGER.warning("Cannot read migration ledger; deferring upgrades: " + failure.getMessage());
+                throw failure;
             }
             return applied;
-        }
-        catch (SQLException ignored) {
-            if (savepoint != null) {
-                try {
-                    connection.rollback(savepoint);
-                    connection.releaseSavepoint(savepoint);
-                }
-                catch (SQLException ignored2) {
-                }
-            }
-            return Set.of();
-        }
+        }, null);
     }
 
     private static boolean recordMigrationApplied(
@@ -511,36 +547,18 @@ final class PostgresMigrations {
         String sql = "SELECT pg_get_indexdef(idx.oid) FROM pg_class idx "
                 + "JOIN pg_namespace n ON n.oid = idx.relnamespace "
                 + "WHERE n.nspname = current_schema() AND idx.relkind IN ('i', 'I') AND idx.relname = '" + safeName + "' LIMIT 1";
-        Savepoint savepoint = null;
-        try {
-            if (!connection.getAutoCommit()) {
-                savepoint = connection.setSavepoint();
-            }
-            String def = null;
+        return JdbcSavepoints.queryOptional(connection, "hp_mig_idxdef", () -> {
             try (Statement statement = connection.createStatement();
                  ResultSet rs = statement.executeQuery(sql)) {
-                if (rs != null && rs.next()) {
-                    def = rs.getString(1);
-                }
+                String def = (rs != null && rs.next()) ? rs.getString(1) : null;
+                return def != null ? IndexDefinitionLookup.found(def) : IndexDefinitionLookup.notFound();
             }
-            if (savepoint != null) {
-                connection.releaseSavepoint(savepoint);
+            catch (SQLException failure) {
+                LOGGER.warning("Failed to inspect index " + safeName + "; migration will retry on next startup: "
+                        + failure.getMessage());
+                throw failure;
             }
-            return def != null ? IndexDefinitionLookup.found(def) : IndexDefinitionLookup.notFound();
-        }
-        catch (SQLException failure) {
-            if (savepoint != null) {
-                try {
-                    connection.rollback(savepoint);
-                    connection.releaseSavepoint(savepoint);
-                }
-                catch (SQLException ignored2) {
-                }
-            }
-            LOGGER.warning("Failed to inspect index " + safeName + "; migration will retry on next startup: "
-                    + failure.getMessage());
-            return IndexDefinitionLookup.error();
-        }
+        }, IndexDefinitionLookup.error());
     }
 
     /**
@@ -561,12 +579,9 @@ final class PostgresMigrations {
                 + "JOIN pg_class c ON c.oid = i.inhrelid "
                 + "JOIN pg_class parent ON parent.oid = i.inhparent "
                 + "JOIN pg_namespace n ON n.oid = parent.relnamespace "
-                + "WHERE n.nspname = current_schema() AND c.relkind = 'r' AND parent.relname IN (" + inList + ")";
-        Savepoint savepoint = null;
-        try {
-            if (!connection.getAutoCommit()) {
-                savepoint = connection.setSavepoint();
-            }
+                + "WHERE n.nspname = current_schema() AND c.relnamespace = parent.relnamespace "
+                + "AND c.relkind = 'r' AND parent.relname IN (" + inList + ")";
+        return JdbcSavepoints.queryOptional(connection, "hp_mig_children", () -> {
             List<String> children = new ArrayList<>();
             try (Statement statement = connection.createStatement();
                  ResultSet rs = statement.executeQuery(sql)) {
@@ -583,23 +598,12 @@ final class PostgresMigrations {
                     }
                 }
             }
-            if (savepoint != null) {
-                connection.releaseSavepoint(savepoint);
+            catch (SQLException failure) {
+                LOGGER.warning("Failed to list native child partitions; storage parameter migration will retry on next startup: "
+                        + failure.getMessage());
+                throw failure;
             }
             return children;
-        }
-        catch (SQLException failure) {
-            if (savepoint != null) {
-                try {
-                    connection.rollback(savepoint);
-                    connection.releaseSavepoint(savepoint);
-                }
-                catch (SQLException ignored2) {
-                }
-            }
-            LOGGER.warning("Failed to list native child partitions; storage parameter migration will retry on next startup: "
-                    + failure.getMessage());
-            return null;
-        }
+        }, null);
     }
 }

@@ -69,6 +69,8 @@ public class Config {
     public String MYSQL_USERNAME;
     public String MYSQL_PASSWORD;
     public int TIMESCALE_HOT_WINDOW_SECONDS;
+    public int TIMESCALE_BLOCK_TARGET_MIB;
+    public int POSTGRES_REPACK_MAX_MIB;
     public boolean MYSQL_INDEX_MAINTENANCE;
     public boolean TIMESCALE_INDEX_MAINTENANCE;
     public ColdChunkMergePolicy TIMESCALE_COLD_MERGE; // null when disabled
@@ -155,6 +157,8 @@ public class Config {
         DEFAULT_VALUES.put("mysql-username", "root");
         DEFAULT_VALUES.put("mysql-password", "");
         DEFAULT_VALUES.put("timescaledb-hot-window", "auto");
+        DEFAULT_VALUES.put("timescaledb-block-target-mib", "0");
+        DEFAULT_VALUES.put("postgres-repack-max-mib", "0");
         DEFAULT_VALUES.put("mysql-index-maintenance", "false");
         DEFAULT_VALUES.put("timescaledb-index-maintenance", "false");
         DEFAULT_VALUES.put("timescaledb-cold-merge", "false");
@@ -227,6 +231,8 @@ public class Config {
         HEADERS.put("timescaledb-cold-merge-span-days", new String[] { "# Target width of one full UTC/epoch-aligned group (2..28 days)." });
         HEADERS.put("timescaledb-cold-merge-hour-utc", new String[] { "# Maintenance hour in UTC (0..23)." });
         HEADERS.put("timescaledb-cold-merge-max-mib", new String[] { "# Skip groups exceeding this recorded compressed input size (MiB); not a disk-space limit." });
+        HEADERS.put("timescaledb-block-target-mib", new String[] { "# Opt in to sizing future 12h/24h block chunks with auto hot windows. 0 = off, 64..65536 MiB." });
+        HEADERS.put("postgres-repack-max-mib", new String[] { "# Native PG19+ #optimize: repack at most one bloated heap. Requires pgstattuple and spare disk. 0 = off, 32..4096 MiB." });
         HEADERS.put("timescaledb-hot-window", new String[] { "# TimescaleDB compression window (history is preserved): auto or a fixed duration such as 12h, 3d" });
         HEADERS.put("table-prefix", new String[] { "# Database table prefix" });
         HEADERS.put("mysql-host", new String[] { "# MySQL / MariaDB connection (reads HYPERPROTECT_MYSQL_PASSWORD env var when password is empty)" });
@@ -316,6 +322,8 @@ public class Config {
                 java.util.logging.Logger.getLogger("HyperProtect").warning("Invalid timescaledb-cold-merge settings; merge disabled: " + invalid.getMessage());
             }
         }
+        this.TIMESCALE_BLOCK_TARGET_MIB = optionalMaintenanceSize("timescaledb-block-target-mib", 64, 65536);
+        this.POSTGRES_REPACK_MAX_MIB = optionalMaintenanceSize("postgres-repack-max-mib", 32, 4096);
         this.TIMESCALE_HOT_WINDOW_SECONDS = WindowSetting.parse("timescaledb-hot-window", this.getString("timescaledb-hot-window", "auto"), 3600, 365 * 86400);
         this.POSTGRES_HOST = this.getString("postgresql-host");
         int postgresPort = this.getInt("postgresql-port", 5432);
@@ -708,6 +716,13 @@ public class Config {
             }
         }
         return dfl;
+    }
+
+    private int optionalMaintenanceSize(String key, int min, int max) {
+        int value = getInt(key, -1);
+        if (value == 0 || (value >= min && value <= max)) return value;
+        java.util.logging.Logger.getLogger("HyperProtect").warning("Invalid " + key + "; use 0 (disabled) or " + min + ".." + max + " MiB. Disabled.");
+        return 0;
     }
 
     private int getInt(final String key) {
