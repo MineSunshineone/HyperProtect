@@ -187,6 +187,7 @@ public final class FarmControlConfig {
 
     // Mob-farm fine-grained switches (logging.mob-farms.*)
     private final boolean entityKillsEnvironmental;
+    private final boolean vehicleDestroyEnvironmental;
     private final boolean mobFarmKills;
     private final boolean mobFarmSpawns;
     private final boolean mobFarmDropsPickup;
@@ -272,6 +273,7 @@ public final class FarmControlConfig {
         this.boatLilyPad = b.boatLilyPad;
 
         this.entityKillsEnvironmental = b.entityKillsEnvironmental;
+        this.vehicleDestroyEnvironmental = b.vehicleDestroyEnvironmental;
         this.mobFarmKills = b.mobFarmKills;
         this.mobFarmSpawns = b.mobFarmSpawns;
         this.mobFarmDropsPickup = b.mobFarmDropsPickup;
@@ -374,6 +376,9 @@ public final class FarmControlConfig {
             b.explosionPlayerAttribution = logging.getBoolean("explosion-player-attribution", b.explosionPlayerAttribution);
             b.liquidTrackingMaxAgeSeconds = logging.getInt("liquid-tracking-max-age-seconds", b.liquidTrackingMaxAgeSeconds);
             b.fireTrackingMaxAgeSeconds = logging.getInt("fire-tracking-max-age-seconds", b.fireTrackingMaxAgeSeconds);
+            if (logging.contains("vehicle-destroy-environmental")) {
+                b.vehicleDestroyEnvironmental = logging.getBoolean("vehicle-destroy-environmental", b.vehicleDestroyEnvironmental);
+            }
 
             ConfigurationSection entityChange = logging.getConfigurationSection("entity-change");
             if (entityChange != null) {
@@ -391,6 +396,9 @@ public final class FarmControlConfig {
             ConfigurationSection mobFarms = logging.getConfigurationSection("mob-farms");
             if (mobFarms != null) {
                 b.entityKillsEnvironmental = mobFarms.getBoolean("entity-kills-environmental", b.entityKillsEnvironmental);
+                if (mobFarms.contains("vehicle-destroy-environmental")) {
+                    b.vehicleDestroyEnvironmental = mobFarms.getBoolean("vehicle-destroy-environmental", b.vehicleDestroyEnvironmental);
+                }
                 b.mobFarmKills = mobFarms.getBoolean("mob-farm-kills", b.mobFarmKills);
                 b.mobFarmSpawns = mobFarms.getBoolean("mob-farm-spawns", b.mobFarmSpawns);
                 b.mobFarmDropsPickup = mobFarms.getBoolean("mob-farm-drops-pickup", b.mobFarmDropsPickup);
@@ -1074,6 +1082,10 @@ public final class FarmControlConfig {
         return entityKillsEnvironmental;
     }
 
+    public boolean isVehicleDestroyEnvironmental() {
+        return vehicleDestroyEnvironmental;
+    }
+
     public boolean isMobFarmKills() {
         return mobFarmKills;
     }
@@ -1245,6 +1257,7 @@ public final class FarmControlConfig {
         b.ravagerZombieSilverfish = this.ravagerZombieSilverfish;
         b.boatLilyPad = this.boatLilyPad;
         b.entityKillsEnvironmental = this.entityKillsEnvironmental;
+        b.vehicleDestroyEnvironmental = this.vehicleDestroyEnvironmental;
         b.mobFarmKills = this.mobFarmKills;
         b.mobFarmSpawns = this.mobFarmSpawns;
         b.mobFarmDropsPickup = this.mobFarmDropsPickup;
@@ -1321,6 +1334,7 @@ public final class FarmControlConfig {
         private boolean boatLilyPad = true;
 
         private boolean entityKillsEnvironmental = true;
+        private boolean vehicleDestroyEnvironmental = false;
         private boolean mobFarmKills = true;
         private boolean mobFarmSpawns = false;
         private boolean mobFarmDropsPickup = true;
@@ -1554,6 +1568,11 @@ public final class FarmControlConfig {
 
         public Builder entityKillsEnvironmental(boolean value) {
             this.entityKillsEnvironmental = value;
+            return this;
+        }
+
+        public Builder vehicleDestroyEnvironmental(boolean value) {
+            this.vehicleDestroyEnvironmental = value;
             return this;
         }
 

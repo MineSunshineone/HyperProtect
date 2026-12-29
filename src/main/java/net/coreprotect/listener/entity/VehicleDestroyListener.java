@@ -1,22 +1,25 @@
 package net.coreprotect.listener.entity;
 
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
-import org.bukkit.Material;
-import org.bukkit.Location;
-import org.bukkit.block.Block;
+import org.bukkit.NamespacedKey;
+import org.bukkit.damage.DamageSource;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Vehicle;
 import org.bukkit.entity.minecart.ExplosiveMinecart;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
-import org.bukkit.event.entity.EntityDamageByBlockEvent;
 import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.vehicle.VehicleDestroyEvent;
+import org.bukkit.inventory.Inventory;
+import org.bukkit.inventory.InventoryHolder;
+import org.bukkit.inventory.ItemStack;
 
 import net.coreprotect.CoreProtect;
 import net.coreprotect.config.Config;
@@ -28,10 +31,18 @@ import net.coreprotect.thread.Scheduler;
 import net.coreprotect.utility.EntitySpawnTracking;
 import net.coreprotect.utility.EntityUtils;
 import net.coreprotect.utility.BlockUtils;
+import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
 
 public final class VehicleDestroyListener implements Listener {
 
     private static final Map<UUID, PendingTntRemoval> pendingTntRemovals = new ConcurrentHashMap<>();
+    private static final Set<String> ENVIRONMENTAL_VEHICLE_HAZARD_ACTORS = Set.of(
+            "#fire", "#fire_tick", "#soul_fire", "#campfire", "#soul_campfire",
+            "#lava", "#cactus", "#contact", "#magma_block", "#hot_floor",
+            "#sweet_berry_bush", "#suffocation", "#cramming",
+            "#drowning", "#fall", "#void", "#freeze", "#dryout", "#melting",
+            "#starvation", "#wither_rose", "#wither_effect", "#stalagmite",
+            "#falling_stalactite", "#falling_block", "#fly_into_wall");
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onVehicleDestroy(VehicleDestroyEvent event) {
@@ -53,7 +64,8 @@ public final class VehicleDestroyListener implements Listener {
         InventoryChangeListener.flushEntityContainer(vehicle);
 
         if (EntitySpawnTracking.isPlacedEntity(vehicle) && Config.getConfig(vehicle.getWorld()).ENTITY_KILLS) {
-            if (user != null && !user.isEmpty()) {
+            if (user != null && !user.isEmpty()
+                    && !shouldSuppressEnvironmentalVehicleDestroy(vehicle, user, FarmControlConfig.active())) {
                 Queue.queueEntityKill(user, vehicle.getLocation(), EntitySpawnTracking.serializeKillData(vehicle), vehicle.getType());
             }
         }
@@ -62,6 +74,69 @@ public final class VehicleDestroyListener implements Listener {
             EntityInteractionListener.flushPendingInteractions(vehicle);
             Queue.queueEntitySpawnRemoved(vehicle);
             EntitySpawnTracking.clearTracking(vehicle.getUniqueId());
+        }
+    }
+
+    static boolean shouldSuppressEnvironmentalVehicleDestroy(Vehicle vehicle, String user, FarmControlConfig farmConfig) {
+        if (vehicle == null || farmConfig == null || farmConfig.isVehicleDestroyEnvironmental()) {
+            return false;
+        }
+        if (!isEnvironmentalVehicleHazardActor(user)) {
+            return false;
+        }
+        return !hasCustomName(vehicle) && !hasPassengers(vehicle) && !hasInventoryItems(vehicle);
+    }
+
+    static boolean isEnvironmentalVehicleHazardActor(String user) {
+        if (user == null || !user.startsWith("#")) {
+            return false;
+        }
+        return ENVIRONMENTAL_VEHICLE_HAZARD_ACTORS.contains(user.toLowerCase(Locale.ROOT));
+    }
+
+    private static boolean hasCustomName(Vehicle vehicle) {
+        try {
+            String customName = vehicle.getCustomName();
+            return customName != null && !customName.isEmpty();
+        }
+        catch (RuntimeException | LinkageError ignored) {
+            return true;
+        }
+    }
+
+    private static boolean hasPassengers(Vehicle vehicle) {
+        try {
+            List<Entity> passengers = vehicle.getPassengers();
+            return passengers != null && !passengers.isEmpty();
+        }
+        catch (RuntimeException | LinkageError ignored) {
+            return true;
+        }
+    }
+
+    private static boolean hasInventoryItems(Vehicle vehicle) {
+        if (!(vehicle instanceof InventoryHolder holder)) {
+            return false;
+        }
+        try {
+            Inventory inventory = holder.getInventory();
+            if (inventory == null) {
+                return true;
+            }
+            ItemStack[] contents = inventory.getContents();
+            if (contents == null) {
+                return true;
+            }
+            for (ItemStack item : contents) {
+                if (item != null && item.getAmount() > 0 && !BlockUtils.isAir(item.getType())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        catch (RuntimeException | LinkageError ignored) {
+            // Fail closed (keep audit log) if inventory state cannot be inspected safely
+            return true;
         }
     }
 
@@ -143,80 +218,67 @@ public final class VehicleDestroyListener implements Listener {
         }
     }
 
-    private static String getUser(VehicleDestroyEvent event) {
+    static String getUser(VehicleDestroyEvent event) {
         Entity attacker = event.getAttacker();
-        EntityDamageEvent damage = event.getVehicle().getLastDamageCause();
-        String user = EntityUtils.getBreakUser(attacker == null ? EntityUtils.getDamager(damage) : attacker, null);
+        if (attacker != null) {
+            return EntityUtils.getBreakUser(attacker, "#environment");
+        }
+        // The vehicle's last damage can refer to a previous hit. Prefer the source of this
+        // destruction and never infer a suppressible cause just from a nearby hazard.
+        DamageSource source;
+        try {
+            source = event.getDamageSource();
+        }
+        catch (NoSuchMethodError | UnsupportedOperationException legacy) {
+            return legacyDamageUser(event.getVehicle().getLastDamageCause());
+        }
+        if (source == null) {
+            return "#environment";
+        }
+        Entity direct = source.getDirectEntity();
+        if (direct == null && FarmControlConfig.active().isIndirectPlayerAttribution()) {
+            direct = source.getCausingEntity();
+        }
+        if (direct != null) {
+            return EntityUtils.getBreakUser(direct, "#environment");
+        }
+        var type = source.getDamageType();
+        return type != null ? damageActor(type.getKey()) : "#environment";
+    }
+
+    static String damageActor(NamespacedKey type) {
+        if (type == null || !NamespacedKey.MINECRAFT.equals(type.getNamespace())) {
+            return "#environment";
+        }
+        return switch (type.getKey()) {
+            case "explosion", "player_explosion", "bad_respawn_point" -> "#explosion";
+            case "in_fire", "on_fire" -> "#fire";
+            case "in_wall" -> "#suffocation";
+            case "drown" -> "#drowning";
+            case "out_of_world" -> "#void";
+            case "dry_out" -> "#dryout";
+            case "starve" -> "#starvation";
+            case "wither" -> "#wither_effect";
+            case "hot_floor" -> "#magma_block";
+            case "cactus", "lava", "campfire", "sweet_berry_bush", "cramming", "fall", "freeze",
+                    "stalagmite", "falling_stalactite", "falling_block", "fly_into_wall", "magic" -> "#" + type.getKey();
+            default -> "#environment";
+        };
+    }
+
+    private static String legacyDamageUser(EntityDamageEvent damage) {
+        if (damage == null) {
+            return "#environment";
+        }
+        String user = EntityUtils.getBreakUser(EntityUtils.getDamager(damage), null);
         if (user != null) {
             return user;
         }
-        if (damage instanceof EntityDamageByBlockEvent) {
-            Block damagerBlock = ((EntityDamageByBlockEvent) damage).getDamager();
-            if (damagerBlock != null && !BlockUtils.isAir(damagerBlock.getType())) {
-                return "#" + damagerBlock.getType().name().toLowerCase(Locale.ROOT);
-            }
-        }
-        if (damage != null) {
-            switch (damage.getCause()) {
-                case FIRE:
-                case FIRE_TICK:
-                    return "#fire";
-                case LAVA:
-                    return "#lava";
-                case BLOCK_EXPLOSION:
-                case ENTITY_EXPLOSION:
-                    return "#explosion";
-                case MAGIC:
-                    return "#magic";
-                case WITHER:
-                    return "#wither_effect";
-                case CONTACT:
-                    return "#cactus";
-                default:
-                    return "#" + damage.getCause().name().toLowerCase(Locale.ROOT);
-            }
-        }
-        // Paper's VehicleEntity#hurtServer can fire VehicleDestroyEvent without setting lastDamageCause
-        // (e.g. cactus, lava, fire, or block explosion). Infer nearby hazard block or fall back to "#environment".
-        String inferred = inferHazardActor(event.getVehicle().getLocation());
-        return inferred != null ? inferred : "#environment";
-    }
-
-    private static String inferHazardActor(Location center) {
-        org.bukkit.World world = center == null ? null : center.getWorld();
-        if (world == null) {
-            return null;
-        }
-        int cx = center.getBlockX();
-        int cy = center.getBlockY();
-        int cz = center.getBlockZ();
-        int minY = world.getMinHeight();
-        int maxY = world.getMaxHeight();
-        int[][] offsets = { { 0, 0, 0 }, { 1, 0, 0 }, { -1, 0, 0 }, { 0, 0, 1 }, { 0, 0, -1 }, { 0, -1, 0 } };
-        for (int[] off : offsets) {
-            int nx = cx + off[0];
-            int ny = cy + off[1];
-            int nz = cz + off[2];
-            if (ny < minY || ny >= maxY || !net.coreprotect.utility.WorldUtils.ownsBlock(world, nx, nz)) {
-                continue;
-            }
-            Material mat = world.getBlockAt(nx, ny, nz).getType();
-            if (mat == Material.CACTUS) {
-                return "#cactus";
-            }
-            if (mat == Material.LAVA) {
-                return "#lava";
-            }
-            if (mat == Material.FIRE || mat == Material.SOUL_FIRE || mat == Material.CAMPFIRE || mat == Material.SOUL_CAMPFIRE) {
-                return "#fire";
-            }
-            if (mat == Material.SWEET_BERRY_BUSH) {
-                return "#sweet_berry_bush";
-            }
-            if (mat == Material.MAGMA_BLOCK) {
-                return "#magma_block";
-            }
-        }
-        return null;
+        // A legacy last-hit hint is not sufficient evidence to discard a destruction.
+        return switch (damage.getCause()) {
+            case BLOCK_EXPLOSION, ENTITY_EXPLOSION -> "#explosion";
+            case MAGIC -> "#magic";
+            default -> "#environment";
+        };
     }
 }

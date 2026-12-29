@@ -24,7 +24,7 @@ postgres-async-commit: true
 # Native PG19+ #optimize: repack at most one bloated heap. Requires pgstattuple and spare disk. 0 = off, 32..4096 MiB.
 postgres-repack-max-mib: 0
 
-# TimescaleDB cold compression window (history is preserved): auto adapts to daily volume and DB memory, or set a fixed duration such as 12h, 3d.
+# TimescaleDB cold compression window (history is preserved): auto adapts to daily volume and DB memory (24h–7d, minimum 24h), or set a fixed duration such as 24h, 3d.
 timescaledb-hot-window: auto
 # Opt in to sizing future 12h/24h block chunks with auto hot windows. 0 = off, 64..65536 MiB.
 timescaledb-block-target-mib: 0
@@ -124,8 +124,8 @@ sculk-spread: false
 portals: true
 # Log water flow
 water-flow: false
-# Log lava flow
-lava-flow: true
+# Log lava flow (disabled by default to avoid Nether/cobble-generator flow spam; player buckets and dispensers remain logged)
+lava-flow: false
 # Attribute flowing liquid to the player who placed the source
 liquid-tracking: true
 # Log player container item transactions
@@ -241,6 +241,8 @@ logging:
   mob-farms:
     # Environmental mob kills (fall/cramming/lava/campfire/magma/trident killer, etc.)
     entity-kills-environmental: false
+    # Environmental destruction of empty unnamed passengerless boats, rafts, and minecarts (fire/cactus/lava/portal farms)
+    vehicle-destroy-environmental: false
     # Dense mob-farm kills
     mob-farm-kills: true
     # Unnamed mob spawns from mob farms

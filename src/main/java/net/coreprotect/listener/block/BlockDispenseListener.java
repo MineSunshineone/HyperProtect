@@ -10,13 +10,18 @@ import org.bukkit.block.Block;
 import org.bukkit.block.BlockState;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.block.data.Lightable;
+import org.bukkit.block.data.Rail;
 import org.bukkit.block.data.Waterlogged;
 import org.bukkit.block.data.type.Dispenser;
+import org.bukkit.entity.Boat;
+import org.bukkit.entity.Minecart;
+import org.bukkit.entity.Vehicle;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.BlockDispenseArmorEvent;
 import org.bukkit.event.block.BlockDispenseEvent;
+import org.bukkit.event.vehicle.VehicleCreateEvent;
 import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.inventory.ItemStack;
 
@@ -26,6 +31,7 @@ import net.coreprotect.config.Config;
 import net.coreprotect.consumer.Queue;
 import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
 import top.minesunshineone.hyperprotect.farm.FarmControlEngine;
+import net.coreprotect.listener.entity.EntityPlaceListener;
 import net.coreprotect.listener.player.InventoryChangeListener;
 import net.coreprotect.model.BlockGroup;
 import net.coreprotect.paper.PaperAdapter;
@@ -40,9 +46,11 @@ public final class BlockDispenseListener extends Queue implements Listener {
 
     private static final int DISPENSER_LIQUID_DUPLICATE_THRESHOLD = 256;
     private static final int DISPENSER_LIQUID_DUPLICATE_WINDOW_SECONDS = 1200;
+    private final ThreadLocal<VehicleDispense> pendingVehicles = new ThreadLocal<>();
 
     @EventHandler(priority = EventPriority.MONITOR)
     protected void onBlockDispense(BlockDispenseEvent event) {
+        pendingVehicles.remove();
         Block block = event.getBlock();
         World world = block.getWorld();
         Config config = Config.getConfig(world);
@@ -89,6 +97,12 @@ public final class BlockDispenseListener extends Queue implements Listener {
                 // (or manufacture a pre-event snapshot later on a different region).
                 if (!WorldUtils.ownsBlock(world, target.getBlockX(), target.getBlockZ())
                         || target.getBlockY() < world.getMinHeight() || target.getBlockY() >= world.getMaxHeight()) return;
+                if (isVehicleItem(material)) {
+                    if (config.DISPENSERS && config.ENTITY_SPAWNS && !isDropper && isVehiclePosition(target, velocityLocation)) {
+                        pendingVehicles.set(new VehicleDispense(material, velocityLocation, world.getGameTime()));
+                    }
+                    return;
+                }
                 Block newBlock = target.getBlock();
                 BlockData newBlockData = newBlock.getBlockData();
                 if (material.equals(Material.WATER_BUCKET)) {
@@ -136,7 +150,8 @@ public final class BlockDispenseListener extends Queue implements Listener {
                     }
                 }
                 else if (dispenseRelative && !type.equals(Material.AIR)) {
-                    if (!config.BUCKETS || !config.BLOCK_PLACE || !farmConfig.isDispenserLiquid() || !allowsLiquid(config, type)) {
+                    // Bucket actions are explicit source changes, not natural water/lava flow.
+                    if (!config.BUCKETS || !config.BLOCK_PLACE || !farmConfig.isDispenserLiquid()) {
                         return;
                     }
                     // Always record #dispenser liquid source synchronously to override any stale player attribution
@@ -157,7 +172,7 @@ public final class BlockDispenseListener extends Queue implements Listener {
                     queueBlockPlaceValidate(user, blockState, newBlock, blockState, type, 1, 1, null, 0);
                 }
                 else if (dispenseRelative && draining && oldLiquid != Material.AIR) {
-                    if (!config.BUCKETS || !config.BLOCK_BREAK || !farmConfig.isDispenserLiquid() || !allowsLiquid(config, oldLiquid)) {
+                    if (!config.BUCKETS || !config.BLOCK_BREAK || !farmConfig.isDispenserLiquid()) {
                         return;
                     }
                     CacheHandler.recordBlockSource(world, newBlock.getX(), newBlock.getY(), newBlock.getZ(), user, Material.AIR);
@@ -181,6 +196,80 @@ public final class BlockDispenseListener extends Queue implements Listener {
                     queueBlockPlacementValidate(user, config, newBlock, previousState, previousDataString);
                 }
             }
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    protected void onVehicleCreate(VehicleCreateEvent event) {
+        VehicleDispense dispense = pendingVehicles.get();
+        if (dispense == null) {
+            return;
+        }
+        Vehicle vehicle = event.getVehicle();
+        World world = vehicle.getWorld();
+        if (world != dispense.position.getWorld()) {
+            return;
+        }
+        if (world.getGameTime() != dispense.tick) {
+            pendingVehicles.remove();
+            return;
+        }
+        if (dispense.matchesItem(vehicle) && dispense.matchesPosition(vehicle)) {
+            pendingVehicles.remove();
+            if (!event.isCancelled()
+                    && (vehicle instanceof InventoryHolder || FarmControlConfig.active().isVehicleDestroyEnvironmental())) {
+                EntityPlaceListener.logPlacement(vehicle, null);
+            }
+        }
+    }
+
+    private static boolean isVehicleItem(Material item) {
+        String name = item.name();
+        return name.endsWith("MINECART") || name.endsWith("_BOAT") || name.endsWith("_RAFT");
+    }
+
+    private static boolean isVehiclePosition(Location target, Location position) {
+        return position.getBlockX() == target.getBlockX() && position.getBlockZ() == target.getBlockZ()
+                && Math.abs(position.getBlockY() - target.getBlockY()) <= 1;
+    }
+
+    private static final class VehicleDispense {
+        private final Material item;
+        private final Location position;
+        private final long tick;
+
+        private VehicleDispense(Material item, Location position, long tick) {
+            this.item = item;
+            this.position = position;
+            this.tick = tick;
+        }
+
+        private boolean matchesPosition(Vehicle vehicle) {
+            Location actual = vehicle.getLocation();
+            if (position.distanceSquared(actual) <= 1.0E-8) {
+                return true;
+            }
+            // New minecart physics snaps the cart to its rail before VehicleCreateEvent.
+            // Never widen the match to another track, a boat, or an unrelated nearby spawn.
+            if (!(vehicle instanceof Minecart) || actual.getBlockX() != position.getBlockX()
+                    || actual.getBlockZ() != position.getBlockZ()) {
+                return false;
+            }
+            double dx = actual.getX() - position.getX();
+            double dz = actual.getZ() - position.getZ();
+            return dx * dx + dz * dz <= 0.25 && Math.abs(actual.getY() - position.getY()) <= 0.5
+                    && position.getBlock().getBlockData() instanceof Rail;
+        }
+
+        private boolean matchesItem(Vehicle vehicle) {
+            if (item.getKey().equals(vehicle.getType().getKey())) {
+                return true;
+            }
+            if (vehicle instanceof Boat) {
+                String variant = BukkitAdapter.ADAPTER.getBoatVariant((Boat) vehicle);
+                return item.name().equals(BukkitAdapter.boatTypeName("CHEST_BOAT".equals(vehicle.getType().name()), variant));
+            }
+            return false;
         }
     }
 
@@ -266,10 +355,6 @@ public final class BlockDispenseListener extends Queue implements Listener {
 
         String signature = targetBlock.getWorld().getUID().toString() + "." + targetBlock.getX() + "." + targetBlock.getY() + "." + targetBlock.getZ() + ".#dispense-liquid." + left + "<>" + right;
         return CacheHandler.shouldSuppressRepeat(CacheHandler.flowDuplicateCache, signature, DISPENSER_LIQUID_DUPLICATE_THRESHOLD, DISPENSER_LIQUID_DUPLICATE_WINDOW_SECONDS);
-    }
-
-    private static boolean allowsLiquid(Config config, Material type) {
-        return (type != Material.WATER || config.WATER_FLOW) && (type != Material.LAVA || config.LAVA_FLOW);
     }
 
     private static Material targetLiquid(Material type, BlockData data) {

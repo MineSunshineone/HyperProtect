@@ -210,7 +210,7 @@ public class Config {
         DEFAULT_VALUES.put("sculk-spread", "false");
         DEFAULT_VALUES.put("portals", "true");
         DEFAULT_VALUES.put("water-flow", "false");
-        DEFAULT_VALUES.put("lava-flow", "true");
+        DEFAULT_VALUES.put("lava-flow", "false");
         DEFAULT_VALUES.put("liquid-tracking", "true");
         DEFAULT_VALUES.put("item-transactions", "true");
         DEFAULT_VALUES.put("item-drops", "true");
@@ -1012,6 +1012,7 @@ public class Config {
                     .append("    boat-lily-pad: false").append(LINE_SEPARATOR)
                     .append("  mob-farms:").append(LINE_SEPARATOR)
                     .append("    entity-kills-environmental: false").append(LINE_SEPARATOR)
+                    .append("    vehicle-destroy-environmental: false").append(LINE_SEPARATOR)
                     .append("    mob-farm-kills: true").append(LINE_SEPARATOR)
                     .append("    mob-farm-spawns: false").append(LINE_SEPARATOR)
                     .append("    mob-farm-drops-pickup: false").append(LINE_SEPARATOR)
