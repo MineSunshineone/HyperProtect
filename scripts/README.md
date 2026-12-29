@@ -6,7 +6,7 @@ This guide is for HyperProtect deployments currently running on **native Postgre
 
 > **Version & Docker Requirements:**
 > - **PostgreSQL 17**: TimescaleDB `>= 2.17.1` (`>= 2.26.0` for composite Bloom sparse indexes and cold chunk merge).
-> - **PostgreSQL 18**: requires **TimescaleDB `>= 2.23.0`**; **TimescaleDB `>= 2.32.3`** is strongly recommended for PG 18 `COPY`, background-worker owner-privilege, chunk-lock, and vectorized filter fixes.
+> - **PostgreSQL 18 (18.7+ recommended)**: requires **TimescaleDB `>= 2.23.0`**; **TimescaleDB `>= 2.32.3`** is strongly recommended for PG 18 `COPY`, background-worker owner-privilege, chunk-lock, and vectorized filter fixes.
 > - **Upgrade order**: before PG 18.7 / 17.12, update TimescaleDB (at least 2.32.1 on the 2.32 branch; see [backports](../docs/config.md)) or scheduled compression can fail. Do not run this migration on PG 19 with TimescaleDB 2.32.3.
 > - **Official PG 18 Docker images**: `timescale/timescaledb:2.32.3-pg18` or `timescale/timescaledb-ha:pg18`.
 > - Existing migration filenames (`scripts/migrate-pg17-to-timescaledb-step{1,2,3}.sql`) and default backup schema (`hp_pg17_backup`) are kept unchanged for backward compatibility and are fully compatible with PostgreSQL 17 and 18.

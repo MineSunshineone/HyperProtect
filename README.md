@@ -27,7 +27,7 @@
 
 ---
 
-**HyperProtect** is a high-performance, drop-in fork of [CoreProtect](https://github.com/PlayPro/CoreProtect) built for modern **Paper / Purpur / Folia 1.21–26.4.1** servers, powered by **PostgreSQL 17/18 + TimescaleDB (Hypercore)**, **native PostgreSQL 17/18+ partitioning**, **MySQL 8.0/8.4/9.x/26.10 & MariaDB 11+**, and zero-NMS **CraftEngine** integration.
+**HyperProtect** is a high-performance, drop-in fork of [CoreProtect](https://github.com/PlayPro/CoreProtect) built for modern **Paper / Purpur / Folia 1.21–26.4.1** servers, powered by **PostgreSQL 18.7+ / 17 + TimescaleDB (Hypercore)** (**PostgreSQL 18.7 + TimescaleDB 2.32.3+** recommended), **native PostgreSQL 18.7+ / 17 partitioning**, **MySQL 8.0/8.4/9.x/26.10 & MariaDB 11+**, and zero-NMS **CraftEngine** integration.
 
 > **100% CoreProtect Feature Parity**: Retains all CoreProtect commands (`/co`, `/hp`), permissions (`coreprotect.*` & `hyperprotect.*`), `CoreProtectAPI`, and logging/rollback features (high-noise loggers are off by default in `config.yml` and can be re-enabled anytime; legacy SQLite is replaced by PostgreSQL / TimescaleDB / MySQL).
 >
@@ -40,7 +40,7 @@
 - **High-Throughput, Low-Footprint Pipeline**: Bounded MPSC queue with asynchronous disk spill, proportional heap-aware memory budgets (`memory.profile: auto`), binary `COPY` / `UNNEST` batching, LZ4 binary codecs, and SHA-256 metadata/skull deduplication.
 - **Paper & Folia 1.21–26.4.1 Native**: Region-safe async lookups, keyset pagination with direct page jumps, cooperative 6 ms Folia region-scheduled rollbacks, and full 1.21–26.4.1 block/entity coverage.
 - **Zero-NMS CraftEngine & WorldEdit**: Soft-depend integration for **CraftEngine `26.5–26.12+`** custom blocks, furniture, items, and localized names, plus **WorldEdit `7.3+` / FAWE `2.11+`** logging.
-- **Smart Defaults & `x9999` Coalescing**: Optional `x9999` bulk machine-container merging while keeping valuable/NBT/custom items exact, plus classic `#tnt`/`#creeper`/`#bed` explosion attribution.
+- **Smart Defaults & `x9999` Coalescing**: Production-safe defaults disable high-noise natural lava/water flow and environmental boat/minecart farm spam out of the box (while keeping player buckets, explosions, named/occupied vehicles, and non-empty container vehicles logged), plus optional `x9999` bulk machine-container merging.
 - **Online CoreProtect Migration**: Built-in `/hp migrate` streams legacy CoreProtect MySQL databases directly into PostgreSQL/TimescaleDB with checkpoint resume and optional noise filtering.
 - **Localization and Update Checks**: Built-in `en` / `zh-cn` / `zh-tw` localization, Adventure native translatable components, clickable pagination, and Modrinth update notifications.
 
@@ -51,7 +51,7 @@ Traditional CoreProtect deployments on MySQL/SQLite suffer from massive single-t
 ### Why It's Fast
 
 - **Bounded Ingestion and Batch Writes**: New events and retained retries share the main queue capacity. Eligible overflow is staged for asynchronous disk writes; live objects use a separate bounded reserve. PostgreSQL batches use binary `COPY` / `UNNEST` and Hi-Lo ID allocation.
-- **Time Partitioning + 128×128 Spatial Grid Indexing**: Tables are chunked by `time` (12h / 3d / 7d) and indexed on `(wid, grid_x, grid_z, time DESC, rowid DESC)` and `(wid, x, z, y, time DESC, rowid DESC)`. `/co i`, `/co l`, and `/co near` prune chunks by time, push `grid_x`/`grid_z` (`=` / `ANY`), probe hot chunks first on Page 1, and use scalar `time <= ?` keyset cursors on Page 2+ so queries avoid scanning cold history.
+- **Time Partitioning + 128×128 Spatial Grid Indexing**: Tables are chunked by `time` (24h / 3d / 7d) and indexed on `(wid, grid_x, grid_z, time DESC, rowid DESC)` and `(wid, x, z, y, time DESC, rowid DESC)`. `/co i`, `/co l`, and `/co near` prune chunks by time, push `grid_x`/`grid_z` (`=` / `ANY`), probe hot chunks first on Page 1, and use scalar `time <= ?` keyset cursors on Page 2+ so queries avoid scanning cold history.
 - **Deferred Joins & Base-Table Reads**: Lookup and inspector queries read base hypertables directly and defer `hp_item_meta_map` / `hp_rollback_state` joins to only the final page rows; `#rolledback` and container/sign restores reverse-drive directly from the tiny `hp_rollback_state` table.
 - **Online Retention**: On PostgreSQL 17/18+ and TimescaleDB, `/hp purge t:30d` and scheduled retention allow audit writes to continue. Eligible expired partitions or chunks can be dropped as a unit. Partial ranges and active entity references need additional checks. See [configuration](docs/config.md) for scoped purges, lock waits and `#optimize`.
 
@@ -66,7 +66,7 @@ Traditional CoreProtect deployments on MySQL/SQLite suffer from massive single-t
 
 | Aspect | MySQL 8.0/8.4/9.x/26.10 & MariaDB 11+ | Native PostgreSQL 17/18+ | PostgreSQL 17/18 + TimescaleDB |
 | :--- | :--- | :--- | :--- |
-| **Table Layout** | Monolithic single table | Declarative time partitions (12h / 3d / 7d) | Automatic time hypertables (12h / 3d / 7d) |
+| **Table Layout** | Monolithic single table | Declarative time partitions (24h / 3d / 7d) | Automatic time hypertables (24h / 3d / 7d) |
 | **Cold Storage Compression** | Row-based InnoDB only | Row-based + LZ4 payload codecs | **Hypercore columnar compression** + Bloom/MinMax sparse indexes |
 | **Spatial & Time Pruning** | `(wid, x, z, time)` B-tree | 128×128 `grid_x`/`grid_z` + partition pruning | 128×128 `segmentby` + Chunk Skipping (skips compressed chunks) |
 | **Write Pipeline** | Batched `INSERT` | **Binary `COPY`** / `UNNEST` + Hi-Lo IDs | **Binary `COPY`** / `UNNEST` + Hi-Lo IDs |
@@ -92,9 +92,9 @@ Traditional CoreProtect deployments on MySQL/SQLite suffer from massive single-t
 
 - **Server**: Paper, Purpur, or Folia **1.21 – 26.4.1**
 - **Java**: **Java 21+** runtime (Java 25+ for Minecraft 26.x servers)
-- **Database**: **PostgreSQL 17/18 + TimescaleDB (`2.17–2.32+`; `>= 2.18` canonical columnstore, `>= 2.23` for PG 18, `>= 2.32.3` recommended) + `pg_trgm`** (**strongly recommended, default**), **PostgreSQL 17/18+** (native 19; 20 unverified), or **MySQL 8.0/8.4 LTS/9.7 LTS/26.10 / MariaDB 11.4/11.8 LTS**
+- **Database**: **PostgreSQL 18.7+ (recommended; 17.12+ supported) + TimescaleDB (`2.32.3+` recommended; `2.17–2.32+` supported, `>= 2.23` required on PG 18) + `pg_trgm`** (**strongly recommended, default**), **PostgreSQL 18.7+ / 17** (native 19; 20 unverified), or **MySQL 8.0/8.4 LTS/9.7 LTS/26.10 / MariaDB 11.4/11.8 LTS**
 
-> **Strongly Recommended**: Install both the **`timescaledb`** and **`pg_trgm`** PostgreSQL extensions for maximum storage compression (Hypercore columnstore) and query/text-search performance. Because TimescaleDB is a native PostgreSQL server extension, install it on your PostgreSQL host first and restart PostgreSQL:
+> **Strongly Recommended**: For new deployments and upgrades, we recommend **PostgreSQL 18.7+ with TimescaleDB `2.32.3+` and `pg_trgm`** to combine Hypercore columnar compression with PostgreSQL 18 native asynchronous I/O (`io_method = 'io_uring'` on Linux or `'worker'`) for fast chunk scans and `VACUUM`. Because TimescaleDB is a native PostgreSQL server extension, install it on your PostgreSQL host first and restart PostgreSQL:
 > - [Timescale Docs | Install TimescaleDB on Windows](https://docs.timescaledb.cn/self-hosted/latest/install/installation-windows/)
 > - [Timescale Docs | Install TimescaleDB on Linux](https://docs.timescaledb.cn/self-hosted/latest/install/installation-linux/)
 

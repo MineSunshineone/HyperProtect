@@ -6,7 +6,7 @@ HyperProtect reads its global settings from `plugins/HyperProtect/config.yml`.
 
 ## Database Storage
 
-HyperProtect supports `timescaledb` (the bundled default for new installations, supporting TimescaleDB `2.17–2.32+`; `>= 2.23` required for PostgreSQL 18, `>= 2.32.3` recommended), `postgresql` (PostgreSQL `17 / 18 / 19`; `20` unverified), and `mysql` (MySQL `8.0 / 8.4 / 9.x / 26.10` and MariaDB `11+`). In `timescaledb` mode, HyperProtect automatically attempts to enable `timescaledb` and `pg_trgm` on startup; if `timescaledb` is unavailable or native partitioned tables already exist (including from an earlier fallback before installing the extension), it gracefully falls back to native PostgreSQL declarative partitioning and displays localized reminders on startup and in `/hp status`. There is no embedded database. See the repository README and bundled `config.yml` for connection options and native PostgreSQL-to-TimescaleDB migration scripts.
+HyperProtect supports `timescaledb` (the bundled default for new installations; **PostgreSQL 18.7+ with TimescaleDB `2.32.3+`** is recommended, supporting PostgreSQL 17/18 and TimescaleDB `2.17–2.32+`, `>= 2.23` required on PostgreSQL 18), `postgresql` (PostgreSQL `18.7+ / 17 / 19`; `20` unverified), and `mysql` (MySQL `8.0 / 8.4 / 9.x / 26.10` and MariaDB `11+`). In `timescaledb` mode, HyperProtect automatically attempts to enable `timescaledb` and `pg_trgm` on startup; if `timescaledb` is unavailable or native partitioned tables already exist (including from an earlier fallback before installing the extension), it gracefully falls back to native PostgreSQL declarative partitioning and displays localized reminders on startup and in `/hp status`. There is no embedded database. See the repository README and bundled `config.yml` for connection options and native PostgreSQL-to-TimescaleDB migration scripts.
 
 Start with an empty database/schema. HyperProtect creates its current tables using the configured prefix (`hp_` by default) and 32-bit audit type IDs. Changing the backend, database, schema or prefix selects a different dataset; it does not migrate history.
 
@@ -81,8 +81,8 @@ timescaledb-cold-merge: false
 timescaledb-cold-merge-after-days: 30
 # The merged chunk must cover exactly this many days (2–28).
 timescaledb-cold-merge-span-days: 7
-# Maintenance hour in UTC (0–23). For 04:00 in Beijing, use 20.
-timescaledb-cold-merge-hour-utc: 4
+# Maintenance hour in UTC (0–23). Default 20 = 04:00 in Beijing (UTC+8).
+timescaledb-cold-merge-hour-utc: 20
 # Maximum recorded compressed size of the whole input group, in MiB.
 # This is not a limit on WAL or temporary disk usage.
 timescaledb-cold-merge-max-mib: 4096
@@ -99,12 +99,14 @@ Leave these settings on `auto` unless you need a fixed interval. The compression
 
 | Setting | How `auto` works | Fixed override |
 | --- | --- | --- |
-| `timescaledb-hot-window` | For large event tables, the plugin estimates the last 24 hours of writes from hot chunks. It chooses the longest window of 7, 3 or 1 day whose estimated data fits in half of PostgreSQL's `shared_buffers`; otherwise it uses 12 hours. Without data it starts at 12 hours. Small event tables use 7 days. | `3d` makes chunks on all event tables eligible for compression 3 days after they end. Range: 1 hour to 365 days. |
+| `timescaledb-hot-window` | For large event tables, the plugin estimates the last 24 hours of writes from hot chunks. It chooses the longest window of 7, 3 or 1 day whose estimated data fits in half of PostgreSQL's `shared_buffers`; otherwise it uses 24 hours (never shorter than 24 hours in `auto` mode). Without data it starts at 24 hours. Small event tables use 7 days. | `24h` or `3d` makes chunks on all event tables eligible for compression that long after they end. Range: 1 hour to 365 days. |
 | `farm-control.container-coalescing.window-seconds` | Applies only to ordinary machine-container event batches. The window starts at 30 seconds. Every 10 seconds, the plugin uses the machine event rate to choose 10, 30 or 60 seconds. With many active batches or high JVM heap usage, it favors 5–10 seconds instead. | `30`, `30s` or `2m`. Range: 1 second to 1 day. |
 
-**Compression is not deletion.** Closed chunks are compressed by a background job once they age past the hot window: every `1 hour` for windows ≤ 24h, every `6 hours` for ≤ 3d, and daily for longer windows. Only policies created by the plugin whose interval hasn't been edited manually are rescheduled; pre-upgrade policies keep their existing interval and only update the compression age. Settings apply on startup, and `auto` re-checks roughly every 6 hours without scanning rows or decompressing cold chunks. Restart or run `/hp reload` after changes. Native PostgreSQL and MySQL ignore this setting.
+**Compression is not deletion.** Closed chunks are compressed by a background job once they age past the hot window: every `2 hours` for windows of `12h`–`24h` (including the `24h` default floor, so `00:00 UTC` chunks compress during early-morning off-peak hours), every `6 hours` for windows `> 24h`–`3d`, every `12 hours` for windows `> 3d` (including `7d` small tables), and every `1 hour` only for explicit windows `< 12h`. Only policies created by the plugin whose interval hasn't been edited manually are rescheduled; pre-upgrade policies keep their existing interval and only update the compression age. Settings apply on startup, and `auto` re-checks roughly every 6 hours without scanning rows or decompressing cold chunks. Restart or run `/hp reload` after changes. Native PostgreSQL and MySQL ignore this setting.
 
 **Coalescing does not delay every write.** Player events do not enter machine batches. A machine batch can flush early when it reaches its count limit or is inspected. In `COALESCE` mode, high-frequency bulk item events can be grouped for up to `rules.machine-container.sample-interval-seconds` (default: 300 seconds); in automatic mode this is also capped at 10 times the current ordinary window. `/hp farmtop` shows the current ordinary window. Existing numeric settings remain fixed windows. An invalid duration logs a warning and falls back to `auto`.
+
+**High-noise flow and farm vehicle defaults.** `water-flow`, `lava-flow`, and `logging.mob-farms.vehicle-destroy-environmental` default to `false` so natural Nether lava/cobble-generator flows, boat-portal farms, and cactus/fire/lava minecart unloaders do not bloat storage or exhaust 32-bit `entity` sequence IDs. Player bucket/dispenser placements, explosions (`#tnt`, `#creeper`), player vehicle breaks, custom-named or occupied vehicles, and container vehicles carrying items remain logged.
 
 ## Debug Timing
 

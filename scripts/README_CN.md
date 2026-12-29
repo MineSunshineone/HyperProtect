@@ -6,7 +6,7 @@
 
 > **版本与 Docker 镜像要求：**
 > - **PostgreSQL 17**：需要 TimescaleDB `>= 2.17.1`（`>= 2.26.0` 支持复合 Bloom 稀疏索引与冷块合并）。
-> - **PostgreSQL 18**：最低要求 **TimescaleDB `>= 2.23.0`**，强烈推荐使用 **`>= 2.32.3`**（包含 PG 18 的 `COPY`、后台工作线程属主权限、分块锁与向量化过滤修复）。
+> - **PostgreSQL 18（推荐 18.7+）**：最低要求 **TimescaleDB `>= 2.23.0`**，强烈推荐使用 **`>= 2.32.3`**（包含 PG 18 的 `COPY`、后台工作线程属主权限、分块锁与向量化过滤修复）。
 > - **升级顺序**：PG 18.7 / 17.12 前先升级 TimescaleDB（2.32 分支至少 2.32.1；其他分支看[修复版本](../docs/config_CN.md)），否则后台压缩可能全部失败。2.32.3 不支持 PG 19，不要在 PG 19 上执行本迁移。
 > - **官方 PG 18 Docker 镜像**：`timescale/timescaledb:2.32.3-pg18` 或 `timescale/timescaledb-ha:pg18`。
 > - 现有脚本文件名（`scripts/migrate-pg17-to-timescaledb-step{1,2,3}.sql`）与默认备份 schema（`hp_pg17_backup`）为保持向后兼容未改名，已完整兼容 PostgreSQL 17 与 18。

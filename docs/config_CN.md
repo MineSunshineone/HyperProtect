@@ -6,7 +6,7 @@
 
 ## 数据库存储
 
-HyperProtect 支持 `timescaledb`（新安装的默认值，支持 TimescaleDB `2.17–2.32+`；PostgreSQL 18 需 `>= 2.23`，推荐 `>= 2.32.3`）、`postgresql`（PostgreSQL `17 / 18 / 19`，`20` 待验证）和 `mysql`（MySQL `8.0 / 8.4 / 9.x / 26.10` 与 MariaDB `11+`），不提供嵌入式数据库。在 `timescaledb` 模式下，插件启动时会尝试启用 `timescaledb` 和 `pg_trgm`。如果 TimescaleDB 不可用，或目标库已经存在原生分区表（例如之前因扩展不可用而回退建表），插件会使用原生 PostgreSQL 声明式分区，并在启动日志和 `/hp status` 中提示。连接参数见[默认配置](../src/main/resources/config.yml)，从原生 PostgreSQL 迁移到 TimescaleDB 请参阅[迁移指南](../scripts/README_CN.md)。
+HyperProtect 支持 `timescaledb`（新安装的默认值，**新装推荐 PostgreSQL 18.7+ 搭配 TimescaleDB `2.32.3+`**；兼容 PostgreSQL 17/18 与 TimescaleDB `2.17–2.32+`，PostgreSQL 18 最低需 `>= 2.23`）、`postgresql`（PostgreSQL `18.7+ / 17 / 19`，`20` 待验证）和 `mysql`（MySQL `8.0 / 8.4 / 9.x / 26.10` 与 MariaDB `11+`），不提供嵌入式数据库。在 `timescaledb` 模式下，插件启动时会尝试启用 `timescaledb` 和 `pg_trgm`。如果 TimescaleDB 不可用，或目标库已经存在原生分区表（例如之前因扩展不可用而回退建表），插件会使用原生 PostgreSQL 声明式分区，并在启动日志和 `/hp status` 中提示。连接参数见[默认配置](../src/main/resources/config.yml)，从原生 PostgreSQL 迁移到 TimescaleDB 请参阅[迁移指南](../scripts/README_CN.md)。
 
 新安装请使用空数据库或空 schema。插件使用配置的表前缀（默认 `hp_`）建表，审计类型 ID 为 32 位。更换数据库引擎、数据库、schema 或表前缀会切换到另一份数据，不会迁移已有历史。
 
@@ -81,8 +81,8 @@ timescaledb-cold-merge: false
 timescaledb-cold-merge-after-days: 30
 # 每个目标块覆盖 7 天；可选 2～28 天
 timescaledb-cold-merge-span-days: 7
-# UTC 小时 0～23；北京时间凌晨 04:00 请填 20
-timescaledb-cold-merge-hour-utc: 4
+# UTC 小时 0～23；默认 20 对应北京时间凌晨 04:00
+timescaledb-cold-merge-hour-utc: 20
 # 整组已记录压缩体积上限，不是对 WAL 或临时空间的配额
 timescaledb-cold-merge-max-mib: 4096
 ```
@@ -96,12 +96,14 @@ timescaledb-cold-merge-max-mib: 4096
 
 | 配置项 | `auto` 做什么 | 手动示例 |
 | --- | --- | --- |
-| `timescaledb-hot-window` | 大表按最近 24 小时热块的估算写入体积与 PostgreSQL `shared_buffers` 的一半比较，选择能放下的 7 天、3 天、1 天，否则 12 小时。无数据时从 12 小时起，小表保持 7 天。 | `3d`：所有事件表的块结束 3 天后可压缩；可填 1 小时～365 天。 |
+| `timescaledb-hot-window` | 大表按最近 24 小时热块的估算写入体积与 PostgreSQL `shared_buffers` 的一半比较，选择能放下的 7 天、3 天，否则 1 天（`auto` 模式保底 24 小时，使 `00:00 UTC` 封口的分块落在早间低峰期压缩）。无数据时从 24 小时起，小表保持 7 天。 | `24h` 或 `3d`：所有事件表的块结束满该时长后可压缩；可填 1 小时～365 天。 |
 | `farm-control.container-coalescing.window-seconds` | 仅对机器容器的普通合并桶生效。初始 30 秒，每 10 秒按机器事件速率选 10、30 或 60 秒；活跃桶多或 JVM 堆使用率高时优先缩到 5～10 秒。 | `30`、`30s` 或 `2m`，可填 1 秒～1 天。 |
 
-**转冷不是删除。** 块结束后超过热窗口才会被后台任务压缩：热窗口 ≤ 24h 时每 `1 小时` 检查一次，≤ 3 天时每 `6 小时` 一次，更长则每天一次。只有插件新建且未被手动改过周期的任务会自动跟着调频；升级前已有的任务保持原周期，只同步新的压缩期限。配置在启动时生效，`auto` 模式下约每 6 小时复核一次，不会逐条扫表，也不会解压冷块。修改后重启或 `/hp reload` 生效。原生 PostgreSQL 和 MySQL 不使用此项。
+**转冷不是删除。** 块结束后超过热窗口才会被后台任务压缩：热窗口为 `12h`～`24h`（含默认的 `24 小时` 热窗口）时每 `2 小时` 检查一次，`> 24h`～`3 天` 时每 `6 小时` 检查一次，超过 `3 天`（如 `7 天` 小表）时每 `12 小时` 检查一次，显式设为 `< 12h` 时每 `1 小时` 检查一次。只有插件新建且未被手动改过周期的任务会自动跟着调频；升级前已有的任务保持原周期，只同步新的压缩期限。配置在启动时生效，`auto` 模式下约每 6 小时复核一次，不会逐条扫表，也不会解压冷块。修改后重启或 `/hp reload` 生效。原生 PostgreSQL 和 MySQL 不使用此项。
 
 **合并不是所有事件的写入延迟。** 玩家不进入机器合并桶；机器达到数量上限或被检查时仍可提前写出。高频大宗物品在 `COALESCE` 模式下最多再汇总 `rules.machine-container.sample-interval-seconds`（默认 300 秒）；自动模式下还受当前普通窗口的 10 倍限制。`/hp farmtop` 显示当前普通合并窗口。已有数字配置仍为固定窗口。无效期限会给出警告并回退 `auto`。
+
+**高频流体与农场载具默认防刷屏。** `water-flow`、`lava-flow` 与 `logging.mob-farms.vehicle-destroy-environmental` 默认均为 `false`，开箱即拦截下界/刷石机自然岩浆流动、下界顶层船门刷怪塔烧船及仙人掌/岩浆收矿车产生的高频空载具快照（防止 `entity` 表膨胀及 32 位 `rowid` 耗尽）；玩家倒桶、发射器放收液体、爆炸破坏（`#tnt`/`#creeper`）、玩家拆毁载具、命名或载客载具以及仍装有物品的容器载具均保持完整记录。
 
 ## 耗时调试
 

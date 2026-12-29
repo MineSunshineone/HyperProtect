@@ -27,7 +27,7 @@
 
 ---
 
-**HyperProtect** 是面向现代 **Paper / Purpur / Folia 1.21–26.4.1** 服务端的高性能 [CoreProtect](https://github.com/PlayPro/CoreProtect) 社区分支，原生支持 **PostgreSQL 17/18 + TimescaleDB (Hypercore)**、**PostgreSQL 17/18+ 原生声明式分区**、**MySQL 8.0/8.4/9.x/26.10 与 MariaDB 11+**，并提供零 NMS **CraftEngine** 联动与完整中文体验。
+**HyperProtect** 是面向现代 **Paper / Purpur / Folia 1.21–26.4.1** 服务端的高性能 [CoreProtect](https://github.com/PlayPro/CoreProtect) 社区分支，原生支持 **PostgreSQL 18.7+ / 17 + TimescaleDB (Hypercore)**（新装推荐 **PostgreSQL 18.7 + TimescaleDB 2.32.3+**）、**PostgreSQL 18.7+ / 17 原生声明式分区**、**MySQL 8.0/8.4/9.x/26.10 与 MariaDB 11+**，并提供零 NMS **CraftEngine** 联动与完整中文体验。
 
 > **与 CoreProtect 功能 100% 一致**：完整保留所有命令（`/co`、`/hp`）、权限（`coreprotect.*` / `hyperprotect.*`）、`CoreProtectAPI` 及全部日志与回滚功能（高噪声项仅默认关闭，可随时在 `config.yml` 开启；旧版 SQLite 已替换为 PostgreSQL / TimescaleDB / MySQL）。
 >
@@ -40,7 +40,7 @@
 - **高吞吐低占用写入管线**：有界多生产者队列与异步磁盘溢写、按堆内存自适应的预算管理（`memory.profile: auto`）、二进制 `COPY` / `UNNEST` 批量写入、LZ4 二进制编码与 SHA-256 元数据/头颅去重。
 - **Paper 与 Folia 1.21–26.4.1 原生适配**：区域安全的异步查询、游标分页与直达跳页、6 ms 协作式 Folia 区域分片回滚，完整覆盖 1.21–26.4.1 全部方块与实体。
 - **零 NMS CraftEngine 与 WorldEdit 联动**：软依赖支持 **CraftEngine `26.5–26.12+`** 自定义方块、家具、物品及本地化中文名称，完整兼容 **WorldEdit `7.3+` / FAWE `2.11+`** 操作记录。
-- **智能默认配置与 `x9999` 容器合并**：默认开启生产级防刷屏策略，支持红石机器容器高频交互 `x9999` 智能合并（贵重/带 NBT/自定义物品保持精确逐条记录），保留经典 `#tnt` / `#creeper` / `#bed` 爆炸归因。
+- **智能默认配置与 `x9999` 容器合并**：默认关闭自然岩浆/水流刷屏及刷怪塔/船门机器高频空载具环境销毁噪声（玩家倒桶、爆炸破坏、命名/载客载具及非空容器载具仍完整记录），支持红石机器容器高频交互 `x9999` 智能合并（贵重/带 NBT/自定义物品保持精确逐条记录）。
 - **在线无痛迁移工具**：内置 `/hp migrate`，可将旧版 CoreProtect MySQL 数据流式迁移至 PostgreSQL / TimescaleDB，支持断点续传与可选噪声过滤。
 - **中文优先与多语言体验**：内置 `zh-cn` / `zh-tw` / `en` 离线语言包、Adventure 原生可翻译组件、可点击分页、中文参数别名（如 `t:7天`、`a:容器`、`b:橡木楼梯`），更新检查直接对接 Modrinth。
 
@@ -51,7 +51,7 @@
 ### 为什么更快？
 
 - **有界队列与批量写入**：新事件和待重试批次共用主队列容量。队列满时，可编码的记录异步溢写到磁盘，无法编码的活对象使用独立的有界备用队列。PostgreSQL 使用 Hi-Lo 预分配 ID，并以二进制 `COPY` / `UNNEST` 批写。
-- **时间分片 + 128×128 空间网格索引**：所有事件表按时间自动切块（12h / 3d / 7d），配合 `(wid, grid_x, grid_z, time DESC, rowid DESC)` 与 `(wid, x, z, y, time DESC, rowid DESC)` 索引。`/co i`、`/co l`、`/co near` 可直接按时间裁剪分片、下推 `grid_x`/`grid_z` 精准命中索引；首页先探查近期热块，第 2 页起通过标量 `time <= ?` 游标继续裁剪历史分片。
+- **时间分片 + 128×128 空间网格索引**：所有事件表按时间自动切块（24h / 3d / 7d），配合 `(wid, grid_x, grid_z, time DESC, rowid DESC)` 与 `(wid, x, z, y, time DESC, rowid DESC)` 索引。`/co i`、`/co l`、`/co near` 可直接按时间裁剪分片、下推 `grid_x`/`grid_z` 精准命中索引；首页先探查近期热块，第 2 页起通过标量 `time <= ?` 游标继续裁剪历史分片。
 - **延迟关联 + 跳过无谓全表扫描**：查询内层直查基表、不展开视图，仅对最终返回的一页结果延迟关联元数据与回滚表；`#rolledback` 与容器/告示牌还原直接从体量极小的 `hp_rollback_state` 反查驱动。
 - **在线清理**：在 PostgreSQL 17/18+ 和 TimescaleDB 上，`/hp purge t:30d` 和自动保留期清理允许审计写入继续。符合条件的完整过期分区或块可整段删除；部分过期数据和活跃实体引用需要额外处理。筛选清理、锁等待及 `#optimize` 的影响见[配置指南](docs/config_CN.md)。
 
@@ -66,7 +66,7 @@
 
 | 对比维度 | MySQL 8.0/8.4/9.x/26.10 & MariaDB 11+ | 原生 PostgreSQL 17/18+ | PostgreSQL 17/18 + TimescaleDB |
 | :--- | :--- | :--- | :--- |
-| **表结构** | 单张大表随时间无限膨胀 | 声明式时间分区表（12h / 3d / 7d） | 自动时间超表分片（12h / 3d / 7d） |
+| **表结构** | 单张大表随时间无限膨胀 | 声明式时间分区表（24h / 3d / 7d） | 自动时间超表分片（24h / 3d / 7d） |
 | **冷数据压缩** | 仅 InnoDB 行存 | 行存 + LZ4 载荷编码 | **Hypercore 列式压缩** + Bloom/MinMax 稀疏索引 |
 | **时空索引裁剪** | `(wid, x, z, time)` B-Tree | 128×128 `grid_x`/`grid_z` + 分区裁剪 | 128×128 `segmentby` + Chunk Skipping（免解压跳过无关块） |
 | **写入管线** | 批量 `INSERT` | **Binary `COPY`** / `UNNEST` + Hi-Lo 预分配 | **Binary `COPY`** / `UNNEST` + Hi-Lo 预分配 |
@@ -92,9 +92,9 @@
 
 - **服务端**：Paper、Purpur 或 Folia **1.21 – 26.4.1**
 - **Java 运行环境**：**Java 21+**（Minecraft 26.x 服务端需 Java 25+）
-- **数据库**：**PostgreSQL 17/18 + TimescaleDB（`2.17–2.32+`；`>= 2.18` 标准列存语法，PG 18 需 `>= 2.23`，推荐 `>= 2.32.3`）+ `pg_trgm`**（**强烈推荐，默认模式**）、**PostgreSQL 17/18+**（原生 PG 19；PG 20 待验证）或 **MySQL 8.0/8.4 LTS/9.7 LTS/26.10 / MariaDB 11.4/11.8 LTS**
+- **数据库**：**PostgreSQL 18.7+（新装推荐；兼容 17.12+）+ TimescaleDB（推荐 `2.32.3+`；支持 `2.17–2.32+`，PG 18 需 `>= 2.23`）+ `pg_trgm`**（**强烈推荐，默认模式**）、**PostgreSQL 18.7+ / 17**（原生 PG 19；PG 20 待验证）或 **MySQL 8.0/8.4 LTS/9.7 LTS/26.10 / MariaDB 11.4/11.8 LTS**
 
-> **强烈推荐**：为了让所有服主获得最极致的存储压缩率（Hypercore 列存压缩）与查询/模糊搜索性能，**强烈推荐在 PostgreSQL 服务端安装 `timescaledb` 与 `pg_trgm` 扩展**。TimescaleDB 为 PostgreSQL 服务端原生扩展，需由服主先在数据库宿主机上安装并重启 PostgreSQL：
+> **强烈推荐**：新部署与升级**优先推荐安装 PostgreSQL 18.7 + TimescaleDB `2.32.3+` + `pg_trgm` 扩展**，同时兼具 Hypercore 列存高压缩率与 PostgreSQL 18 原生异步 I/O（Linux 推荐 `io_method = 'io_uring'` 或默认 `'worker'`）带来的压缩块扫描与 `VACUUM` 加速。TimescaleDB 为 PostgreSQL 服务端原生扩展，需由服主先在数据库宿主机上安装并重启 PostgreSQL：
 > - [Timescale 文档 | 在 Windows 上安装 TimescaleDB - TimescaleDB 时序数据库](https://docs.timescaledb.cn/self-hosted/latest/install/installation-windows/)
 > - [Timescale 文档 | 在 Linux 上安装 TimescaleDB - TimescaleDB 时序数据库](https://docs.timescaledb.cn/self-hosted/latest/install/installation-linux/)
 
