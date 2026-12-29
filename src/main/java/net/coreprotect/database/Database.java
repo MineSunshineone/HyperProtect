@@ -732,7 +732,7 @@ public class Database extends Queue {
             return !pgLock.isHeld();
         }
         RelationalDatabaseLock lock = activeRelationalLock;
-        return lock != null && !lock.isOwned();
+        return lock != null && !lock.ensureCurrent();
     }
 
     public static void revalidateRelationalDatabaseLock() {
