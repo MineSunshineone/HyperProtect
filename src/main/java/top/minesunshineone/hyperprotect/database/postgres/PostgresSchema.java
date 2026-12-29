@@ -54,7 +54,7 @@ public final class PostgresSchema {
     public static final long DEFAULT_LARGE_CHUNK_SECONDS = 86_400L; // 24 hours (block)
     public static final long DEFAULT_MEDIUM_CHUNK_SECONDS = 259_200L; // 3 days (container, item)
     public static final long DEFAULT_SMALL_CHUNK_SECONDS = 604_800L; // 7 days (entity_container & low-volume tables)
-    public static final long DEFAULT_COMPRESS_AFTER_SECONDS = 43_200L; // 12 hours
+    public static final long DEFAULT_COMPRESS_AFTER_SECONDS = 86_400L; // 24 hours
     public static final int DEFAULT_PARTITION_PRECREATE_DAYS = 7;
 
     /** Minimum TimescaleDB SemVer supporting {@code enable_chunk_skipping}. */

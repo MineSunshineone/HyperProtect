@@ -164,7 +164,7 @@ public class Config {
         DEFAULT_VALUES.put("timescaledb-cold-merge", "false");
         DEFAULT_VALUES.put("timescaledb-cold-merge-after-days", "30");
         DEFAULT_VALUES.put("timescaledb-cold-merge-span-days", "7");
-        DEFAULT_VALUES.put("timescaledb-cold-merge-hour-utc", "4");
+        DEFAULT_VALUES.put("timescaledb-cold-merge-hour-utc", "20");
         DEFAULT_VALUES.put("timescaledb-cold-merge-max-mib", "4096");
         DEFAULT_VALUES.put("postgresql-host", "127.0.0.1");
         DEFAULT_VALUES.put("postgresql-port", "5432");
@@ -229,11 +229,11 @@ public class Config {
         HEADERS.put("timescaledb-cold-merge", new String[] { "# Opt in to merging one group of old compressed block chunks in the UTC window." });
         HEADERS.put("timescaledb-cold-merge-after-days", new String[] { "# Minimum age of the newest edge of a cold group (days)." });
         HEADERS.put("timescaledb-cold-merge-span-days", new String[] { "# Target width of one full UTC/epoch-aligned group (2..28 days)." });
-        HEADERS.put("timescaledb-cold-merge-hour-utc", new String[] { "# Maintenance hour in UTC (0..23)." });
+        HEADERS.put("timescaledb-cold-merge-hour-utc", new String[] { "# Maintenance hour in UTC (0..23; 20 = 04:00 UTC+8)." });
         HEADERS.put("timescaledb-cold-merge-max-mib", new String[] { "# Skip groups exceeding this recorded compressed input size (MiB); not a disk-space limit." });
         HEADERS.put("timescaledb-block-target-mib", new String[] { "# Opt in to sizing future 12h/24h block chunks with auto hot windows. 0 = off, 64..65536 MiB." });
         HEADERS.put("postgres-repack-max-mib", new String[] { "# Native PG19+ #optimize: repack at most one bloated heap. Requires pgstattuple and spare disk. 0 = off, 32..4096 MiB." });
-        HEADERS.put("timescaledb-hot-window", new String[] { "# TimescaleDB compression window (history is preserved): auto or a fixed duration such as 12h, 3d" });
+        HEADERS.put("timescaledb-hot-window", new String[] { "# TimescaleDB compression window (history is preserved): auto (24h-7d, minimum 24h) or a fixed duration such as 24h, 3d" });
         HEADERS.put("table-prefix", new String[] { "# Database table prefix" });
         HEADERS.put("mysql-host", new String[] { "# MySQL / MariaDB connection (reads HYPERPROTECT_MYSQL_PASSWORD env var when password is empty)" });
         HEADERS.put("postgresql-host", new String[] { "# PostgreSQL / TimescaleDB connection (reads HYPERPROTECT_PG_PASSWORD env var when password is empty)" });

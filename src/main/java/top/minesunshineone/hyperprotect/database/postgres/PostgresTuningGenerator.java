@@ -283,17 +283,17 @@ public final class PostgresTuningGenerator {
 
         long hotWindowSeconds;
         String hotWindowLabel;
-        if (memoryBudgetBytes >= 16L * GIB) {
-            hotWindowSeconds = 86_400L; // 24h
-            hotWindowLabel = "24h";
+        if (memoryBudgetBytes >= 24L * GIB) {
+            hotWindowSeconds = 259_200L; // 3d
+            hotWindowLabel = "3d";
         }
-        else if (memoryBudgetBytes >= 12L * GIB) {
-            hotWindowSeconds = 64_800L; // 18h (12h-24h range)
-            hotWindowLabel = "12h-24h";
+        else if (memoryBudgetBytes >= 16L * GIB) {
+            hotWindowSeconds = 86_400L; // 24h (24h-3d range)
+            hotWindowLabel = "24h-3d";
         }
         else {
-            hotWindowSeconds = 43_200L; // 12h
-            hotWindowLabel = "12h";
+            hotWindowSeconds = 86_400L; // 24h
+            hotWindowLabel = "24h";
         }
 
         return new TuningRecommendation(

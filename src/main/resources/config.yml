@@ -36,8 +36,8 @@ timescaledb-cold-merge: false
 timescaledb-cold-merge-after-days: 30
 # Target width of one full UTC/epoch-aligned group (2..28 days).
 timescaledb-cold-merge-span-days: 7
-# Maintenance hour in UTC (0..23).
-timescaledb-cold-merge-hour-utc: 4
+# Maintenance hour in UTC (0..23; 20 = 04:00 UTC+8).
+timescaledb-cold-merge-hour-utc: 20
 # Skip groups exceeding this recorded compressed input size (MiB); not a disk-space limit.
 timescaledb-cold-merge-max-mib: 4096
 

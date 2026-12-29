@@ -11,11 +11,13 @@ import top.minesunshineone.hyperprotect.database.capability.TimescaleVersionProf
 
 /** Age of a closed chunk before compression, not a chunk interval or deletion policy. */
 record HotWindows(long large, long small) {
-    static final String SHORT_SCHEDULE_INTERVAL = "1 hour";
+    static final String SUB_12H_SCHEDULE_INTERVAL = "1 hour";
+    static final String DAY_SCHEDULE_INTERVAL = "2 hours";
     static final String MEDIUM_SCHEDULE_INTERVAL = "6 hours";
-    static final String LONG_SCHEDULE_INTERVAL = "1 day";
+    static final String LONG_SCHEDULE_INTERVAL = "12 hours";
     static String scheduleInterval(long compressAfterSeconds) {
-        if (compressAfterSeconds <= 86_400L) return SHORT_SCHEDULE_INTERVAL;
+        if (compressAfterSeconds < 43_200L) return SUB_12H_SCHEDULE_INTERVAL;
+        if (compressAfterSeconds <= 86_400L) return DAY_SCHEDULE_INTERVAL;
         if (compressAfterSeconds <= 3L * 86_400L) return MEDIUM_SCHEDULE_INTERVAL;
         return LONG_SCHEDULE_INTERVAL;
     }
@@ -63,12 +65,13 @@ record HotWindows(long large, long small) {
 
     static long chooseLarge(long sharedBuffersBytes, long estimatedDailyBytes) {
         // Reserve half the DB cache for other working sets. Discrete tiers avoid tiny policy rewrites.
-        if (sharedBuffersBytes <= 0 || estimatedDailyBytes <= 0) return 43200;
+        // Minimum automatic hot window is 24h so UTC-aligned 00:00 chunks roll into columnstore during
+        // early-morning off-peak hours instead of evening prime time.
+        if (sharedBuffersBytes <= 0 || estimatedDailyBytes <= 0) return PostgresSchema.DEFAULT_COMPRESS_AFTER_SECONDS;
         long budget = sharedBuffersBytes / 2;
-        if (estimatedDailyBytes <= budget / 7) return 7 * 86400L;
-        if (estimatedDailyBytes <= budget / 3) return 3 * 86400L;
-        if (estimatedDailyBytes <= budget) return 86400;
-        return 43200;
+        if (estimatedDailyBytes <= budget / 7) return 7L * 86_400L;
+        if (estimatedDailyBytes <= budget / 3) return 3L * 86_400L;
+        return PostgresSchema.DEFAULT_COMPRESS_AFTER_SECONDS;
     }
 
     String reconcileSql(String prefix) {
