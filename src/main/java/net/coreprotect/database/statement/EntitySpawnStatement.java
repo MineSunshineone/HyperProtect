@@ -3,6 +3,7 @@ package net.coreprotect.database.statement;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLDataException;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Types;
@@ -46,6 +47,16 @@ public final class EntitySpawnStatement {
 
     private EntitySpawnStatement() {
         throw new IllegalStateException("Database class");
+    }
+
+    public static float finiteRotation(float rotation) {
+        return Float.isFinite(rotation) ? rotation : 0.0F;
+    }
+
+    public static void requireFiniteCoordinates(double x, double y, double z) throws SQLDataException {
+        if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
+            throw new SQLDataException("Non-finite tracked entity coordinates", "22003");
+        }
     }
 
     public static int insert(ConsumerWriteBatch batch, int time, EntitySpawnData data, Location loggedLocation) throws Exception {
@@ -421,6 +432,7 @@ public final class EntitySpawnStatement {
                         break;
                     case LOCATION:
                         Location targetLocation = data.getLocation();
+                        requireFiniteCoordinates(targetLocation.getX(), targetLocation.getY(), targetLocation.getZ());
                         int worldId = WorldUtils.getWorldId(targetLocation.getWorld().getName());
                         LocationMatch match = matchActiveLocation(data.getUuid(), worldId, targetLocation);
                         if (match == LocationMatch.MISSING) {
@@ -708,12 +720,13 @@ public final class EntitySpawnStatement {
         }
 
         private void setLocation(PreparedStatement statement, int worldId, Location value, int offset) throws Exception {
+            requireFiniteCoordinates(value.getX(), value.getY(), value.getZ());
             statement.setInt(offset, worldId);
             statement.setDouble(offset + 1, value.getX());
             statement.setDouble(offset + 2, value.getY());
             statement.setDouble(offset + 3, value.getZ());
-            statement.setFloat(offset + 4, value.getYaw());
-            statement.setFloat(offset + 5, value.getPitch());
+            statement.setFloat(offset + 4, finiteRotation(value.getYaw()));
+            statement.setFloat(offset + 5, finiteRotation(value.getPitch()));
         }
 
         private LocationMatch matchActiveLocation(UUID uuid, int worldId, Location value) throws Exception {

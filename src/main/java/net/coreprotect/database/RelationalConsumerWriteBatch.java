@@ -688,6 +688,8 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
 
     @Override
     public int addEntitySpawn(int time, Long blockRowId, Integer killRowId, UUID uuid, int originWorldId, int currentWorldId, double originX, double originY, double originZ, double currentX, double currentY, double currentZ, float yaw, float pitch, byte[] data, int removed) throws Exception {
+        EntitySpawnStatement.requireFiniteCoordinates(originX, originY, originZ);
+        EntitySpawnStatement.requireFiniteCoordinates(currentX, currentY, currentZ);
         PreparedStatement statement = entitySpawnStatement();
         bindTime(statement, 1, time);
         setNullableLong(statement, 2, blockRowId);
@@ -701,8 +703,8 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
         statement.setDouble(10, currentX);
         statement.setDouble(11, currentY);
         statement.setDouble(12, currentZ);
-        statement.setFloat(13, yaw);
-        statement.setFloat(14, pitch);
+        statement.setFloat(13, EntitySpawnStatement.finiteRotation(yaw));
+        statement.setFloat(14, EntitySpawnStatement.finiteRotation(pitch));
         setNullableBytes(statement, 15, data);
         statement.setInt(16, removed);
         return Math.toIntExact(executeReturningId(statement, "entity spawn insert"));
@@ -734,6 +736,7 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
 
     @Override
     public boolean checkpointEntitySpawn(int trackingRowId, int worldId, double x, double y, double z, float yaw, float pitch) throws Exception {
+        EntitySpawnStatement.requireFiniteCoordinates(x, y, z);
         if (entitySpawnCheckpointStatement == null) {
             entitySpawnCheckpointStatement = own(connection.prepareStatement("UPDATE " + tables.raw() + "entity_spawn SET current_wid=?,x=?,y=?,z=?,yaw=?,pitch=? WHERE rowid=? AND removed=0"));
         }
@@ -741,8 +744,8 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
         entitySpawnCheckpointStatement.setDouble(2, x);
         entitySpawnCheckpointStatement.setDouble(3, y);
         entitySpawnCheckpointStatement.setDouble(4, z);
-        entitySpawnCheckpointStatement.setFloat(5, yaw);
-        entitySpawnCheckpointStatement.setFloat(6, pitch);
+        entitySpawnCheckpointStatement.setFloat(5, EntitySpawnStatement.finiteRotation(yaw));
+        entitySpawnCheckpointStatement.setFloat(6, EntitySpawnStatement.finiteRotation(pitch));
         entitySpawnCheckpointStatement.setInt(7, trackingRowId);
         int updated = entitySpawnCheckpointStatement.executeUpdate();
         if (updated == 1) {

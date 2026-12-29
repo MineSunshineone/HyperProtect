@@ -435,7 +435,7 @@ public class Process {
                                     }
                                     break;
                                 case Process.ITEM_TRANSACTION:
-                                    long itemResult = ItemTransactionProcess.process(writeBatch, i, processId, id, forceData, replaceData, blockData, user, object, lastRun);
+                                    long itemResult = ItemTransactionProcess.process(writeBatch, i, processId, data, user, object, lastRun);
                                     if (itemResult > 0L) {
                                         earliestDeferredReadyAtMillis = Math.min(earliestDeferredReadyAtMillis, itemResult);
                                     }
@@ -1027,12 +1027,19 @@ public class Process {
             if (data == null) {
                 continue;
             }
+            Integer id = (Integer) data[0];
+            if ((int) data[1] == ITEM_TRANSACTION
+                    && !ItemTransactionProcess.tryReleaseDeferred(data, users.get(id), QueuePayload.primary(consumerObject.get(id)))) {
+                // Cleanup removes only the original prefix. Keep this row, payload and token
+                // at the tail without replaying already committed neighbours.
+                consumerData.add(data);
+                continue;
+            }
             UUID token = removeStorageToken(data);
             if (token != null) {
                 eventFailures.remove(token);
                 BatchCommitPolicy.forget(token);
             }
-            Integer id = (Integer) data[0];
             discardConsumerData(users, consumerObject, id, (int) data[1]);
             if (batchData != consumerData) {
                 batchData.set(index, null);
