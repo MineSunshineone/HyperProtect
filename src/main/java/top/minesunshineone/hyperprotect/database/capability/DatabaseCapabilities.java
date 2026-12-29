@@ -180,19 +180,19 @@ public record DatabaseCapabilities(
     // ---- Display & schema-qualification helpers ----
 
     /**
-     * Returns a concise engine label including detected major (PG) or major.minor (MySQL/MariaDB)
-     * version when known, e.g. {@code "PostgreSQL 18"}, {@code "PostgreSQL 19"}, {@code "MySQL 8.4"},
-     * {@code "MariaDB 11.8"}, or {@code "PostgreSQL"} / {@code "MySQL"} when unknown.
+     * Returns a concise engine label including the detected server version when known,
+     * e.g. {@code "PostgreSQL 18.7"}, {@code "PostgreSQL 19.0"}, {@code "MySQL 8.4.4"},
+     * {@code "MariaDB 11.8.2"}, or {@code "PostgreSQL"} / {@code "MySQL"} when unknown.
      */
     public String engineDisplayName() {
         if (vendor == DatabaseVendor.POSTGRESQL) {
-            return serverVersion.isKnown() ? ("PostgreSQL " + serverVersion.major()) : "PostgreSQL";
+            return serverVersion.isKnown() ? ("PostgreSQL " + serverVersion.displayVersion()) : "PostgreSQL";
         }
         if (vendor == DatabaseVendor.MARIADB) {
-            return serverVersion.isKnown() ? ("MariaDB " + serverVersion.majorMinorString()) : "MariaDB";
+            return serverVersion.isKnown() ? ("MariaDB " + serverVersion.displayVersion()) : "MariaDB";
         }
         if (vendor == DatabaseVendor.MYSQL) {
-            return serverVersion.isKnown() ? ("MySQL " + serverVersion.majorMinorString()) : "MySQL";
+            return serverVersion.isKnown() ? ("MySQL " + serverVersion.displayVersion()) : "MySQL";
         }
         return effectiveType != null ? effectiveType.getDisplayName() : "Unknown";
     }

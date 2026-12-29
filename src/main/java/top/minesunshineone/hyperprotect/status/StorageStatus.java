@@ -15,6 +15,7 @@ import net.coreprotect.database.Database;
 import net.coreprotect.database.DatabaseType;
 import net.coreprotect.database.TablePrefix;
 import net.coreprotect.utility.ErrorReporter;
+import top.minesunshineone.hyperprotect.database.capability.DatabaseCapabilities;
 import top.minesunshineone.hyperprotect.database.capability.DatabaseCatalogProbe;
 import top.minesunshineone.hyperprotect.database.capability.JdbcSavepoints;
 import top.minesunshineone.hyperprotect.database.postgres.TimescaleStorageSql;
@@ -32,12 +33,34 @@ public record StorageStatus(Long firstVersionTime, Long databaseBytes, Compressi
             .maximumSize(2).expireAfterWrite(5, TimeUnit.MINUTES).build();
     private static final Cache<Target, StorageStatus> COMPRESSION = Caffeine.newBuilder()
             .maximumSize(2).expireAfterWrite(30, TimeUnit.SECONDS).build();
+    private static final Cache<Target, DatabaseCapabilities> CAPABILITIES = Caffeine.newBuilder()
+            .maximumSize(2).expireAfterWrite(30, TimeUnit.SECONDS).build();
+
+    public static void invalidateCache() {
+        OVERVIEW.invalidateAll();
+        COMPRESSION.invalidateAll();
+        CAPABILITIES.invalidateAll();
+    }
+
+    /** Display-only snapshot from the same pool and prefix as the storage probe. */
+    public static DatabaseCapabilities displayCapabilities(DatabaseType type, String prefix) {
+        HikariDataSource pool = ConfigHandler.hikariDataSource;
+        if (pool != null && !pool.isClosed() && type != null && TablePrefix.isValid(prefix)) {
+            DatabaseCapabilities live = CAPABILITIES.getIfPresent(new Target(pool, type, TablePrefix.of(prefix)));
+            if (live != null) return live;
+        }
+        return ConfigHandler.getDatabaseCapabilities();
+    }
 
     public static StorageStatus capture(DatabaseType type, String prefix, boolean detail) {
         HikariDataSource pool = ConfigHandler.hikariDataSource;
         if (type == null || !TablePrefix.isValid(prefix) || pool == null || pool.isClosed()) return UNKNOWN;
         Target target = new Target(pool, type, TablePrefix.of(prefix));
+        boolean overviewCached = OVERVIEW.getIfPresent(target) != null;
         StorageStatus base = OVERVIEW.get(target, key -> load(key, false));
+        if (overviewCached) {
+            CAPABILITIES.get(target, StorageStatus::loadCapabilities);
+        }
         if (base == null) return UNKNOWN;
         if (!detail || !type.isTimescaleDB()) return base;
         StorageStatus ts = COMPRESSION.get(target, key -> load(key, true));
@@ -55,7 +78,30 @@ public record StorageStatus(Long firstVersionTime, Long databaseBytes, Compressi
         try (Connection c = Database.getReadOnlyConnection()) {
             if (c == null || key.pool != ConfigHandler.hikariDataSource || key.type != ConfigHandler.databaseType
                     || !key.prefix.raw().equals(ConfigHandler.prefix)) return null;
+            if (!compression) {
+                DatabaseCapabilities refreshed = ConfigHandler.probeDatabaseCapabilities(c);
+                if (refreshed != null) {
+                    CAPABILITIES.put(key, refreshed);
+                }
+            }
             return compression ? compressionStats(c, key.prefix) : overview(c, key.type, key.prefix);
+        }
+        catch (SQLException failure) {
+            ErrorReporter.report(failure, false);
+            return null;
+        }
+    }
+
+    private static DatabaseCapabilities loadCapabilities(Target key) {
+        HikariDataSource pool = ConfigHandler.readOnlyHikariDataSource;
+        if (pool == null || pool.isClosed()) pool = key.pool;
+        var metrics = pool.getHikariPoolMXBean();
+        if (metrics != null && (metrics.getThreadsAwaitingConnection() > 0
+                || metrics.getActiveConnections() >= pool.getMaximumPoolSize())) return null;
+        try (Connection c = Database.getReadOnlyConnection()) {
+            if (c == null || key.pool != ConfigHandler.hikariDataSource || key.type != ConfigHandler.databaseType
+                    || !key.prefix.raw().equals(ConfigHandler.prefix)) return null;
+            return ConfigHandler.probeDatabaseCapabilities(c);
         }
         catch (SQLException failure) {
             ErrorReporter.report(failure, false);

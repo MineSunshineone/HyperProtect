@@ -284,12 +284,11 @@ public class PluginInitializationService {
     private static void displayStartupMessages(JavaPlugin plugin) {
         ChatUtils.sendConsoleComponentStartup(Bukkit.getServer().getConsoleSender(), Phrase.build(Phrase.ENABLE_SUCCESS, ConfigHandler.EDITION_NAME));
 
-        if (ConfigHandler.databaseType.isMySQL()) {
-            Chat.console(Phrase.build(Phrase.USING_MYSQL));
-        }
-        else {
-            Chat.console(Phrase.build(Phrase.USING_DATABASE, ConfigHandler.databaseType.getDisplayName()));
-        }
+        var capabilities = ConfigHandler.getDatabaseCapabilities();
+        String storageSummary = (capabilities.serverVersion().isKnown() || capabilities.isTimescaleActive() || capabilities.isMariaDb())
+                ? capabilities.fullEngineSummary()
+                : ConfigHandler.databaseType.getDisplayName();
+        Chat.console(Phrase.build(Phrase.USING_DATABASE, storageSummary));
     }
 
     /**

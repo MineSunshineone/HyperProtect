@@ -83,33 +83,39 @@ public final class DatabaseCatalogProbe {
             Connection connection,
             DatabaseType configuredType,
             DatabaseType effectiveType) {
-        DatabaseType resolvedEffective = effectiveType != null ? effectiveType : configuredType;
-        if (connection == null) {
-            return DatabaseCapabilities.builder(configuredType)
-                    .effectiveType(resolvedEffective)
-                    .vendor(DatabaseVendor.POSTGRESQL)
-                    .serverVersion(DatabaseServerVersion.UNKNOWN)
-                    .build();
+        return probePostgres(connection, configuredType, effectiveType, null);
+    }
+
+    /** A successful empty catalog result clears a capability; a failed read preserves it. */
+    public static DatabaseCapabilities probePostgres(Connection connection, DatabaseType configuredType,
+            DatabaseType effectiveType, DatabaseCapabilities previous) {
+        DatabaseType mode = effectiveType != null ? effectiveType : configuredType;
+        DatabaseCapabilities.Builder result = DatabaseCapabilities.builder(configuredType)
+                .effectiveType(mode).vendor(DatabaseVendor.POSTGRESQL);
+        if (previous != null && previous.isPostgreSQL() && previous.effectiveType() == mode) {
+            result = previous.toBuilder();
         }
-        DatabaseServerVersion serverVersion = probeServerVersion(connection, DatabaseVendor.POSTGRESQL);
-        boolean lz4Supported = probeLz4ToastSupport(connection);
-        String pgTrgmSchema = probeExtensionSchema(connection, "pg_trgm");
-        boolean pgTrgmAvailable = pgTrgmSchema != null;
+        if (connection == null) return result.build();
 
-        TimescaleVersionProfile ts = resolvedEffective == DatabaseType.POSTGRESQL_TIMESCALEDB
-                ? probeTimescaleProfile(connection) : TimescaleVersionProfile.legacyDefault();
-
-        return DatabaseCapabilities.builder(configuredType)
-                .effectiveType(resolvedEffective)
-                .vendor(DatabaseVendor.POSTGRESQL)
-                .serverVersion(serverVersion)
-                .lz4ToastSupported(lz4Supported)
-                .pgTrgmAvailable(pgTrgmAvailable)
-                .pgTrgmSchema(pgTrgmSchema)
-                .timescaleAvailable(ts.isAvailable())
-                .timescaleVersion(ts.version())
-                .timescaleSchema(ts.extensionSchema())
-                .build();
+        DatabaseServerVersion version = probeServerVersion(connection, DatabaseVendor.POSTGRESQL);
+        if (version.isKnown()) result.serverVersion(version);
+        Boolean lz4 = readLz4ToastSupport(connection);
+        if (lz4 != null) result.lz4ToastSupported(lz4);
+        try {
+            String schema = readExtensionSchema(connection, "pg_trgm");
+            result.pgTrgmAvailable(schema != null).pgTrgmSchema(schema);
+        }
+        catch (SQLException unavailable) {
+            // No evidence of removal; keep the last confirmed value.
+        }
+        if (mode == DatabaseType.POSTGRESQL_TIMESCALEDB) {
+            TimescaleVersionProfile ts = JdbcSavepoints.queryOptional(connection, "hp_ts_profile",
+                    () -> readTimescaleProfile(connection), null);
+            if (ts != null) {
+                result.timescaleAvailable(ts.isAvailable()).timescaleVersion(ts.version()).timescaleSchema(ts.extensionSchema());
+            }
+        }
+        return result.build();
     }
 
     /**
@@ -144,20 +150,18 @@ public final class DatabaseCatalogProbe {
     /**
      * Probes the server version for PostgreSQL, MySQL, or MariaDB.
      *
-     * <p>For PostgreSQL, prefers {@code SHOW server_version_num} for exact numeric parsing,
-     * falling back to {@link DatabaseMetaData}. For MySQL/MariaDB, prefers
-     * {@link DatabaseMetaData#getDatabaseProductVersion()} (which includes MariaDB suffixes)
-     * and falls back to {@code SELECT VERSION()} or major/minor metadata.
+     * <p>For PostgreSQL, reads exclusively from {@code SHOW server_version_num} (the single
+     * authoritative integer GUC compiled into the PostgreSQL backend, e.g. {@code 180007 -> 18.7}),
+     * avoiding stale JDBC handshake metadata or connection-pooler greeting strings.
+     * For MySQL/MariaDB, prefers {@link DatabaseMetaData#getDatabaseProductVersion()}
+     * (which includes MariaDB suffixes) and falls back to {@code SELECT VERSION()}.
      */
     public static DatabaseServerVersion probeServerVersion(Connection connection, DatabaseVendor vendor) {
         if (connection == null) {
             return DatabaseServerVersion.UNKNOWN;
         }
         if (vendor == DatabaseVendor.POSTGRESQL) {
-            DatabaseServerVersion fromNum = probePostgresVersionNum(connection);
-            if (fromNum.isKnown()) {
-                return fromNum;
-            }
+            return probePostgresVersionNum(connection);
         }
         DatabaseServerVersion fromMeta = probeVersionFromMetadata(connection);
         if (fromMeta.isKnown()) {
@@ -176,8 +180,11 @@ public final class DatabaseCatalogProbe {
      * <p>Do not emit a build-dependent column clause unless the server confirms support.
      */
     public static boolean probeLz4ToastSupport(Connection connection) {
-        if (connection == null) return false;
-        Boolean probed = JdbcSavepoints.queryOptional(connection, "hp_probe_lz4", () -> {
+        return connection != null && Boolean.TRUE.equals(readLz4ToastSupport(connection));
+    }
+
+    private static Boolean readLz4ToastSupport(Connection connection) {
+        return JdbcSavepoints.queryOptional(connection, "hp_probe_lz4", () -> {
             try (Statement stmt = connection.createStatement()) {
                 if (stmt == null) {
                     return null;
@@ -193,7 +200,6 @@ public final class DatabaseCatalogProbe {
             }
             return null;
         }, null);
-        return Boolean.TRUE.equals(probed);
     }
 
     /**
@@ -216,25 +222,30 @@ public final class DatabaseCatalogProbe {
         if (!SAFE_EXTENSION_NAME.matcher(normalized).matches()) {
             throw new IllegalArgumentException("Invalid PostgreSQL extension name: " + extensionName);
         }
-        return JdbcSavepoints.queryOptional(connection, "hp_probe_ext_ns", () -> {
+        try {
+            return readExtensionSchema(connection, normalized);
+        }
+        catch (SQLException unavailable) {
+            return null;
+        }
+    }
+
+    private static String readExtensionSchema(Connection connection, String normalized) throws SQLException {
+        return JdbcSavepoints.runInSavepoint(connection, "hp_probe_ext_ns", () -> {
             try (Statement stmt = connection.createStatement()) {
-                if (stmt == null) {
-                    return null;
-                }
+                if (stmt == null) throw new SQLException("No statement for extension probe");
                 try (ResultSet rs = stmt.executeQuery(
                         "SELECT n.nspname FROM pg_catalog.pg_extension e "
                                 + "JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace "
                                 + "WHERE e.extname = '" + normalized + "' LIMIT 1")) {
-                    if (rs != null && rs.next()) {
-                        String schema = rs.getString(1);
-                        if (schema != null && !schema.isBlank()) {
-                            return schema.trim();
-                        }
-                    }
+                    if (rs == null) throw new SQLException("No result for extension probe");
+                    if (!rs.next()) return null;
+                    String schema = rs.getString(1);
+                    if (schema == null || schema.isBlank()) throw new SQLException("Missing extension namespace");
+                    return schema.trim();
                 }
             }
-            return null;
-        }, null);
+        });
     }
 
     /** Read schema and version in one snapshot, including for standalone maintenance sessions. */
@@ -249,7 +260,8 @@ public final class DatabaseCatalogProbe {
         try (Statement stmt = connection.createStatement();
                 ResultSet rs = stmt.executeQuery("SELECT e.extversion, n.nspname FROM pg_catalog.pg_extension e "
                         + "JOIN pg_catalog.pg_namespace n ON n.oid=e.extnamespace WHERE e.extname='timescaledb'")) {
-            if (rs != null && rs.next()) {
+            if (rs == null) throw new SQLException("No result for TimescaleDB probe");
+            if (rs.next()) {
                 return TimescaleVersionProfile.installed(PostgresSchema.TimescaleVersion.parse(rs.getString(1)), rs.getString(2));
             }
         }

@@ -215,10 +215,15 @@ public class StatusCommand {
                     lines = StatusDetails.storagePage(safeLabel, type, storage, MemoryDiagnostics.estimatedCoreBytes(Consumer.getIngestQueue()));
                 }
                 else {
+                    CoreProtectRuntime runtime = CoreProtectRuntime.active();
+                    boolean canQueryStorage = runtime.hasOpenDatabase()
+                            && ConfigHandler.databaseReachable
+                            && !runtime.isDatabaseReopenRequired();
+                    StorageStatus storage = canQueryStorage
+                            ? StorageStatus.capture(ConfigHandler.databaseType, ConfigHandler.prefix, false)
+                            : StorageStatus.UNKNOWN;
                     StatusSnapshot snapshot = captureLiveSnapshot(safeLabel, description, worldEditEnabled, worldEditInstalled, includesSenderCommand);
                     BoundedDiskSpillQueue ingest = snapshot.consumerRunning() ? Consumer.getIngestQueue() : null;
-                    StorageStatus storage = snapshot.databaseOpen() && snapshot.databaseReachable()
-                            ? StorageStatus.capture(snapshot.databaseType(), snapshot.tablePrefix(), false) : StorageStatus.UNKNOWN;
                     lines = renderStatusLines(snapshot, ingest == null ? null : ingest.loadSnapshot(), storage);
                 }
                 for (String line : lines) {
@@ -325,7 +330,7 @@ public class StatusCommand {
                 runtime.totalMemory() - runtime.freeMemory(),
                 runtime.maxMemory(),
                 ConfigHandler.postgresInitResult,
-                ConfigHandler.getDatabaseCapabilities());
+                StorageStatus.displayCapabilities(databaseType, prefix));
     }
 
     static List<String> renderStatusLines(StatusSnapshot s) {
@@ -350,6 +355,7 @@ public class StatusCommand {
         // 1. Database backend & health
         lines.add(Color.GREY + formatStatusLabel(Phrase.STATUS_LABEL_DB) + Color.WHITE + formatDatabaseDisplay(s));
         PostgresSchema.InitializationResult pgInit = s.postgresInit();
+        DatabaseCapabilities caps = resolveCapabilities(s);
         if (s.databaseType() == DatabaseType.POSTGRESQL && pgInit != null && pgInit.fellBackFromTimescale()) {
             if (pgInit.fallbackReason() == PostgresSchema.FallbackReason.EXISTING_NATIVE_PARTITIONS) {
                 lines.add(Color.YELLOW + "⚠ " + Phrase.build(Phrase.STATUS_PG_FALLBACK_WARNING));
@@ -358,7 +364,11 @@ public class StatusCommand {
                 lines.add(Color.YELLOW + "⚠ " + Phrase.build(Phrase.STATUS_PG_FALLBACK_MISSING_TS_WARNING));
             }
         }
-        if (s.databaseType() == DatabaseType.POSTGRESQL_TIMESCALEDB && pgInit != null && !pgInit.trgmExtensionAvailable()) {
+        boolean hasPgExtensionState = pgInit != null
+                || (s.databaseCapabilities() != null && s.databaseCapabilities().isPostgreSQL());
+        if (s.databaseType() == DatabaseType.POSTGRESQL_TIMESCALEDB
+                && hasPgExtensionState
+                && !resolvePgTrgmAvailable(s, caps)) {
             lines.add(Color.YELLOW + "⚠ " + Phrase.build(Phrase.STATUS_PG_TRGM_MISSING_HINT));
         }
 
@@ -438,17 +448,26 @@ public class StatusCommand {
     }
 
     private static DatabaseCapabilities resolveCapabilities(StatusSnapshot s) {
+        DatabaseCapabilities liveCaps = s.databaseCapabilities();
         PostgresSchema.InitializationResult pgInit = s.postgresInit();
-        if (pgInit != null && pgInit.capabilities() != null) {
-            DatabaseCapabilities pgCaps = pgInit.capabilities();
-            if (pgCaps.serverVersion().isKnown() || s.databaseCapabilities() == null) {
-                return pgCaps;
+        DatabaseCapabilities initCaps = pgInit != null ? pgInit.capabilities() : null;
+        if (liveCaps != null) {
+            if (liveCaps.serverVersion().isKnown() || initCaps == null || !initCaps.serverVersion().isKnown()) {
+                return liveCaps;
             }
+            return liveCaps.toBuilder().serverVersion(initCaps.serverVersion()).build();
         }
-        if (s.databaseCapabilities() != null) {
-            return s.databaseCapabilities();
+        if (initCaps != null) {
+            return initCaps;
         }
         return DatabaseCapabilities.forFallback(s.databaseType());
+    }
+
+    private static boolean resolvePgTrgmAvailable(StatusSnapshot s, DatabaseCapabilities caps) {
+        if (s.databaseCapabilities() != null && s.databaseCapabilities().isPostgreSQL()) {
+            return s.databaseCapabilities().pgTrgmAvailable();
+        }
+        return s.postgresInit() != null ? s.postgresInit().trgmExtensionAvailable() : caps.pgTrgmAvailable();
     }
 
     private static String formatDatabaseDisplay(StatusSnapshot s) {
@@ -459,13 +478,13 @@ public class StatusCommand {
             base = switch (s.databaseType()) {
                 case POSTGRESQL_TIMESCALEDB -> {
                     String engineLabel = caps.isPostgreSQL() ? caps.engineDisplayName() : "PostgreSQL";
-                    PostgresSchema.TimescaleVersion tsVersion = (pgInit != null && pgInit.timescaleVersion() != null)
-                            ? pgInit.timescaleVersion()
-                            : caps.timescaleVersion();
-                    String tsVer = tsVersion != null ? " " + tsVersion : "";
-                    String trgmTag = pgInit == null ? ""
+                    String tsVer = caps.timescaleVersion() != null ? " " + caps.timescaleVersion()
+                            : (pgInit != null && !caps.timescaleAvailable() ? Color.YELLOW + " ✗" : "");
+                    boolean hasPgExtensionState = pgInit != null
+                            || (s.databaseCapabilities() != null && s.databaseCapabilities().isPostgreSQL());
+                    String trgmTag = !hasPgExtensionState ? ""
                             : " " + Color.DARK_GREY + "[" + Color.GREY + "pg_trgm "
-                                    + (pgInit.trgmExtensionAvailable() ? Color.GREEN + "✓" : Color.YELLOW + "✗")
+                                    + (resolvePgTrgmAvailable(s, caps) ? Color.GREEN + "✓" : Color.YELLOW + "✗")
                                     + Color.DARK_GREY + "]";
                     yield engineLabel + " + TimescaleDB" + tsVer + trgmTag;
                 }
@@ -473,19 +492,22 @@ public class StatusCommand {
                     String engineLabel = caps.isPostgreSQL() ? caps.engineDisplayName() : "PostgreSQL";
                     String nativeTag = (pgInit != null && pgInit.fellBackFromTimescale() ? Color.YELLOW : Color.GREY)
                             + " (" + Phrase.build(Phrase.STATUS_DB_NATIVE_TAG) + ")";
+                    boolean hasPgExtensionState = pgInit != null
+                            || (s.databaseCapabilities() != null && s.databaseCapabilities().isPostgreSQL());
+                    boolean trgmAvailable = resolvePgTrgmAvailable(s, caps);
                     String extTag;
-                    if (pgInit == null) {
+                    if (!hasPgExtensionState) {
                         extTag = "";
                     }
-                    else if (pgInit.fellBackFromTimescale()) {
+                    else if (pgInit != null && pgInit.fellBackFromTimescale()) {
                         extTag = " " + Color.DARK_GREY + "[" + Color.GREY + "timescaledb " + Color.YELLOW + "✗"
                                 + Color.DARK_GREY + " | " + Color.GREY + "pg_trgm "
-                                + (pgInit.trgmExtensionAvailable() ? Color.GREEN + "✓" : Color.YELLOW + "✗")
+                                + (trgmAvailable ? Color.GREEN + "✓" : Color.YELLOW + "✗")
                                 + Color.DARK_GREY + "]";
                     }
                     else {
                         extTag = " " + Color.DARK_GREY + "[" + Color.GREY + "pg_trgm "
-                                + (pgInit.trgmExtensionAvailable() ? Color.GREEN + "✓" : Color.GREY + "✗")
+                                + (trgmAvailable ? Color.GREEN + "✓" : Color.GREY + "✗")
                                 + Color.DARK_GREY + "]";
                     }
                     yield engineLabel + nativeTag + extTag;

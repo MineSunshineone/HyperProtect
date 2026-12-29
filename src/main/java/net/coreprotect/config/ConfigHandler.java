@@ -106,6 +106,7 @@ import top.minesunshineone.hyperprotect.database.postgres.PostgresTuningGenerato
 import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
 import top.minesunshineone.hyperprotect.farm.FarmControlEngine;
 import top.minesunshineone.hyperprotect.runtime.PrimaryThreadCall;
+import top.minesunshineone.hyperprotect.status.StorageStatus;
 
 public class ConfigHandler {
 
@@ -214,6 +215,56 @@ public class ConfigHandler {
     public static DatabaseCapabilities getDatabaseCapabilities() {
         DatabaseCapabilities current = databaseCapabilities;
         return current != null ? current : DatabaseCapabilities.forFallback(databaseType);
+    }
+
+    /** Read-only diagnostics must not change the capability gates used by live connections. */
+    public static DatabaseCapabilities probeDatabaseCapabilities(Connection connection) {
+        DatabaseType currentType = databaseType;
+        if (connection == null || currentType == null) return getDatabaseCapabilities();
+        PostgresSchema.InitializationResult init = postgresInitResult;
+        DatabaseCapabilities previous = databaseCapabilities;
+        if (currentType.isPostgreSQL()) {
+            if (previous == null && init != null) previous = init.capabilities();
+            DatabaseType requested = init != null && init.requestedMode() != null ? init.requestedMode() : currentType;
+            return DatabaseCatalogProbe.probePostgres(connection, requested, currentType, previous);
+        }
+        DatabaseCapabilities probed = DatabaseCatalogProbe.probe(connection, currentType);
+        if (previous != null && previous.vendor() == probed.vendor()) {
+            var result = probed.toBuilder();
+            if (!probed.serverVersion().isKnown()) result.serverVersion(previous.serverVersion());
+            if (probed.mysqlSessionVariables() == null) result.mysqlSessionVariables(previous.mysqlSessionVariables());
+            return result.build();
+        }
+        return probed;
+    }
+
+    /** Publish a fresh runtime snapshot only during a lifecycle-controlled reload. */
+    public static DatabaseCapabilities refreshDatabaseCapabilities(Connection connection) {
+        DatabaseType currentType = databaseType;
+        if (connection == null || currentType == null) return getDatabaseCapabilities();
+        PostgresSchema.InitializationResult prevInit = postgresInitResult;
+        DatabaseCapabilities probed = probeDatabaseCapabilities(connection);
+        ConfigHandler.databaseCapabilities = probed;
+        if (prevInit != null && currentType.isPostgreSQL()) {
+            PostgresSchema.TimescaleVersion tsVer = currentType.isTimescaleDB()
+                    ? probed.timescaleVersion()
+                    : prevInit.timescaleVersion();
+            boolean tsAvail = currentType.isTimescaleDB()
+                    ? probed.timescaleAvailable()
+                    : prevInit.timescaleExtensionAvailable();
+            ConfigHandler.postgresInitResult = new PostgresSchema.InitializationResult(
+                    prevInit.requestedMode(),
+                    currentType,
+                    tsAvail,
+                    prevInit.hypercoreSecondaryIndexSupported(),
+                    prevInit.statementsExecuted(),
+                    tsVer,
+                    probed.pgTrgmAvailable(),
+                    prevInit.fallbackReason(),
+                    prevInit.chunkSkippingEnabled(),
+                    probed);
+        }
+        return probed;
     }
     public static final boolean isSpigot = VersionUtils.isSpigot();
     public static final boolean isPaper = VersionUtils.isPaper();
@@ -1771,6 +1822,7 @@ public class ConfigHandler {
         QueryGuard.alignWithReadPoolSize(readPoolMaximumSize());
         postgresInitResult = null;
         databaseCapabilities = null;
+        StorageStatus.invalidateCache();
         if (ConfigHandler.databaseType.isMySQL()) {
             HikariConfig mysqlWriteConfig = createMysqlHikariConfig();
             ConfigHandler.hikariDataSource = new HikariDataSource(mysqlWriteConfig);
@@ -3010,16 +3062,22 @@ public class ConfigHandler {
                     && preReloadSnapshot.sameDatabaseConnection(captureReloadSnapshot())
                     && canReuseHealthyDatabasePools();
             if (canReuseDatabase) {
-                if (databaseType.isTimescaleDB()) {
-                    // Pool identity excludes compression policy. Reconcile idempotently even on retry
-                    // after a failed reload, when the in-memory config already has the new value.
-                    try (Connection connection = Database.getConnection(true, 0)) {
-                        if (connection == null) {
+                try (Connection connection = Database.getConnection(true, 0)) {
+                    if (connection == null) {
+                        if (databaseType.isTimescaleDB()) {
                             throw new SQLException("Cannot reconcile TimescaleDB compression policy during reload");
                         }
-                        PostgresSchema.refreshHotWindow(connection, prefix, Config.getGlobal().TIMESCALE_HOT_WINDOW_SECONDS);
+                    }
+                    else {
+                        if (databaseType.isTimescaleDB()) {
+                            // Pool identity excludes compression policy. Reconcile idempotently even on retry
+                            // after a failed reload, when the in-memory config already has the new value.
+                            PostgresSchema.refreshHotWindow(connection, prefix, Config.getGlobal().TIMESCALE_HOT_WINDOW_SECONDS);
+                        }
+                        refreshDatabaseCapabilities(connection);
                     }
                 }
+                StorageStatus.invalidateCache();
             }
             else {
                 databaseCutoverStarted = true;

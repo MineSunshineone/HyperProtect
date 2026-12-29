@@ -347,6 +347,9 @@ public final class PostgresSchema {
         DatabaseServerVersion serverVersion = DatabaseCatalogProbe.probeServerVersion(connection, DatabaseVendor.POSTGRESQL);
         boolean lz4ToastSupported = DatabaseCatalogProbe.probeLz4ToastSupport(connection);
         PostgresVersionProfile versionProfile = PostgresVersionProfile.forVersion(serverVersion, lz4ToastSupported);
+        String detectedPgLabel = serverVersion.isKnown()
+                ? ("PostgreSQL " + serverVersion.displayVersion())
+                : "PostgreSQL";
         TimescaleVersionProfile tsProfile = TimescaleVersionProfile.legacyDefault();
         DatabaseType effectiveMode = requestedMode;
         FallbackReason fallbackReason = FallbackReason.NONE;
@@ -355,7 +358,7 @@ public final class PostgresSchema {
             if (hasExistingNativePartitionedEventTables(connection, safePrefix)) {
                 fallbackReason = FallbackReason.EXISTING_NATIVE_PARTITIONS;
                 LOGGER.warning(Phrase.build(Phrase.STATUS_PG_FALLBACK_WARNING)
-                        + " [engine=" + versionProfile.displayLabel()
+                        + " [engine=" + detectedPgLabel
                         + "; prefix=" + safePrefix + "; scripts/migrate-pg17-to-timescaledb-step1-prepare.sql & step2-copy.sql; /hp status]");
                 effectiveMode = DatabaseType.POSTGRESQL;
             }
@@ -365,22 +368,22 @@ public final class PostgresSchema {
                 if (!tsProfile.isAvailable()) {
                     fallbackReason = FallbackReason.TIMESCALEDB_UNAVAILABLE;
                     LOGGER.warning(Phrase.build(Phrase.STATUS_PG_FALLBACK_MISSING_TS_WARNING)
-                            + " [engine=" + versionProfile.displayLabel() + "] "
+                            + " [engine=" + detectedPgLabel + "] "
                             + "Windows: https://docs.timescaledb.cn/self-hosted/latest/install/installation-windows/ | "
                             + "Linux: https://docs.timescaledb.cn/self-hosted/latest/install/installation-linux/ | "
                             + "SQL: CREATE EXTENSION IF NOT EXISTS timescaledb; CREATE EXTENSION IF NOT EXISTS pg_trgm;");
                     effectiveMode = DatabaseType.POSTGRESQL;
                 }
                 else {
-                    LOGGER.info("Detected " + versionProfile.displayLabel() + " with TimescaleDB extension version " + tsProfile.version());
+                    LOGGER.info("Detected " + detectedPgLabel + " with TimescaleDB extension version " + tsProfile.version());
                 }
             }
         }
         else if (serverVersion.isKnown()) {
-            LOGGER.info("Detected " + versionProfile.displayLabel() + " (native declarative partitioning)");
+            LOGGER.info("Detected " + detectedPgLabel + " (native declarative partitioning)");
         }
         if (!lz4ToastSupported) {
-            LOGGER.info(versionProfile.displayLabel() + " LZ4 TOAST support not confirmed; using portable BYTEA (server default).");
+            LOGGER.info(detectedPgLabel + " LZ4 TOAST support not confirmed; using portable BYTEA (server default).");
         }
 
         int executed = 0;
@@ -449,13 +452,11 @@ public final class PostgresSchema {
                         connection, statement, safePrefix, effectiveMode, compressedHypertables, tsProfile);
             }
 
-            if (options.createIndexes()) {
+            trgmSchema = DatabaseCatalogProbe.probeExtensionSchema(connection, "pg_trgm");
+            if (options.createIndexes() && trgmSchema == null && installAvailableExtension(connection, statement, "pg_trgm")) {
                 trgmSchema = DatabaseCatalogProbe.probeExtensionSchema(connection, "pg_trgm");
-                if (trgmSchema == null && installAvailableExtension(connection, statement, "pg_trgm")) {
-                    trgmSchema = DatabaseCatalogProbe.probeExtensionSchema(connection, "pg_trgm");
-                }
-                trgmOpClass = trgmOperatorClass(trgmSchema);
             }
+            trgmOpClass = trgmOperatorClass(trgmSchema);
             if (options.createIndexes() && trgmOpClass != null) {
                 for (String trgmDdl : buildOptionalTrgmIndexStatements(safePrefix, trgmOpClass)) {
                     if (existingRelations != null && !existingRelations.isEmpty()) {

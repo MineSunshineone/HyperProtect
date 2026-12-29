@@ -809,6 +809,7 @@ public class Database extends Queue {
         releaseRelationalLock(true);
         ConfigHandler.postgresInitResult = null;
         ConfigHandler.databaseCapabilities = null;
+        top.minesunshineone.hyperprotect.status.StorageStatus.invalidateCache();
         if (ConfigHandler.readOnlyHikariDataSource != null) {
             try {
                 ConfigHandler.readOnlyHikariDataSource.close();
