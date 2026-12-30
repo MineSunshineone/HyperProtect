@@ -1,340 +1,152 @@
 # Commands
----
-You can access the following commands by using `/co`.
-___
 
-## Command Overview
+All commands accept `/hp`, `/hyperprotect`, `/co`, `/core`, or `/coreprotect`. Examples below use `/hp`.
 
-| Command | Description |
-| --- | --- |
-| [/co help](#co-help) | Display a list of commands |
-| [/co inspect](#co-inspect) | Toggle the inspector |
-| [/co lookup](#co-lookup) | Lookup block data |
-| [/co rollback](#co-rollback) | Rollback block data |
-| [/co restore](#co-restore) | Restore block data |
-| [/co purge](#co-purge) | Delete old block data |
-| [/co reload](#co-reload) | Reload the configuration file |
-| [/co status](#co-status) | View the plugin status |
-| [/co consumer](#co-consumer) | Toggle consumer processing |
-| [/co migrate-db](#co-migrate-db) | Migrate between database backends |
+## Overview
 
-### Alias Commands
-
-| Command | Description |
-| --- | --- |
-| /co near | Performs a lookup with a radius of 5 |
-| /co undo | Revert a rollback/restore via the opposite action|
+| Command | Aliases | Description |
+| :--- | :--- | :--- |
+| `/hp help` | — | List commands in-game |
+| [`/hp inspect`](#hp-inspect) | `i`, `inspector` | Toggle the block/container inspector |
+| [`/hp lookup`](#hp-lookup) | `l`, `page` (`pg`) | Query recorded history |
+| [`/hp rollback`](#hp-rollback--hp-restore) | `rb`, `ro` | Revert recorded changes |
+| [`/hp restore`](#hp-rollback--hp-restore) | `rs`, `re` | Reapply rolled-back changes |
+| `/hp apply` / `cancel` / `undo` | — | Confirm/cancel a `#preview` or reverse your last rollback/restore |
+| `/hp near` | — | Lookup within a 5-block radius |
+| `/hp teleport` | `tp` | Teleport to a lookup coordinate |
+| [`/hp purge`](#hp-purge) | — | Delete old history |
+| `/hp reload` | — | Reload `config.yml` and world configs |
+| [`/hp status`](#hp-status) | `stats`, `version` | Show plugin, database, and runtime status |
+| `/hp consumer` | — | Console command to pause or resume the write queue |
+| [`/hp database`](#hp-database) | — | Read-only database audit and optional index/repack maintenance |
+| [`/hp migrate`](#hp-migrate) | — | Stream legacy CoreProtect MySQL data into PostgreSQL/TimescaleDB |
 
 ---
 
 ## Command Details
 
-*Detailed command information is listed below.*
+### `/hp inspect`
 
-### /co help
-Display a list of commands in-game.
-___
+Toggle the inspector (`/hp i`). Left-click checks placed blocks; right-click checks adjacent breaks, containers, or interactions. While active, the action bar reminds you every 2 seconds (set `inspector-action-bar: false` in `config.yml` to hide).
 
-### /co inspect
-Enable the inspector. Type the command again to disable it. You can also use just "/co i".
-___
+### `/hp lookup`
 
-### /co lookup
-Perform a lookup. Nearly all of the parameters are optional.
+```text
+/hp lookup u:<user> t:<time> r:<radius> a:<action> i:<include> e:<exclude> f:<filter> count:<range> #<hashtag>
+```
 
-| Command | Parameters |
-| --- | --- |
-| /co lookup | `u:<user> t:<time> r:<radius> a:<action> i:<include> e:<exclude>` |
-| /co l | *`/co lookup <params>`* |
+Nearly all parameters are optional; lookups search globally unless `r:` is set.
 
-#### Parameters
-| Parameter | Description |
-| --- | --- |
-| [`u:<user>`](#uuser) | Specify the user(s) to lookup. |
-| [`t:<time>`](#ttime) | Specify the amount of time to lookup. |
-| [`r:<radius>`](#rradius) | Specify a radius area to limit the lookup to. |
-| [`a:<action>`](#aaction) | Restrict the lookup to a certain action. |
-| [`i:<include>`](#iinclude) | Include specific blocks/entities in the lookup. |
-| [`e:<exclude>`](#eexclude) | Exclude blocks/entities from the lookup. |
-| [`f:<filter>`](#ffilter) | Include or exclude chat, command, or sign text by prefix. |
-| [`#<hashtag>`](#hashtag) | Add a hashtag to perform additional actions. |
+- **Pagination**: `/hp l <page>` switches pages; `/hp l <page>:<lines>` sets rows per page (e.g. `/hp l 1:10`).
+- **Per-row quantities (lookup only)**: `count:1-32` (short form `c:1-32`; `c:10,64,20` still means coordinates) filters inclusive row amounts before pagination, counting, or aggregation (`count:8` matches exactly 8; block breaks/places count as 1). `#count` still selects count output mode.
 
-#### Pagination
+### `/hp rollback` & `/hp restore`
 
-If multiple pages are returned, use the command `/co lookup <page>` to switch pages.  
-To change the number of lines displayed on a page, use `/co lookup <page>:<lines>`. 
+Use the same parameters as `/hp lookup`. Without `r:`, a default radius of `10` applies (use `r:#global` for all worlds). Add `#preview` to test first, then run `/hp apply` or `/hp cancel`. Run `/hp undo` to reverse the last rollback or restore.
 
-> *For example, `/co l 1:10` will return 10 lines of data, starting at the first page.*
+### `/hp purge`
 
----
+Deletes historical records (never world blocks or live entities). **Back up your database first.**
 
-### /co rollback
-Perform a rollback. Uses the same [parameters](#parameters) as /co lookup.  
-*Rollbacks can be used to revert player actions.*
+```text
+/hp purge t:<time> [r:<world|radius>] [i:<include>] [e:<exclude>] [a:kill] [#preview] [#optimize]
+```
 
-| Command | Parameters |
-| --- | --- |
-| /co rollback | `u:<user> t:<time> r:<radius> a:<action> i:<include> e:<exclude>` |
-| /co rb | *`/co rollback <params>`* |
+- **Minimum age**: `>30d` in-game; `>24h` from console. Example: `/hp purge t:30d` keeps the last 30 days.
+- **World filter**: `r:#world_nether` limits deletion to that world.
+- **Radius filter (in-game only)**: `r:50` or `r:50x10` (horizontal × vertical, capped by `max-radius`). Must be combined with `i:` or `a:kill`; applies to your current world only (cannot combine with `r:#world`).
+- **Blocks & entity kills**:
+  - `/hp purge t:30d i:stone,dirt` removes matching block history.
+  - `/hp purge t:30d a:kill` removes all entity kills and their saved rollback data.
+  - `/hp purge t:30d i:zombie,skeleton` removes matching kills (blocks and entities can mix in `i:`, but `a:kill` cannot mix with blocks).
+  - `/hp purge t:30d a:kill e:villager,wolf` removes kills except those types. `e:` accepts entity types only, requires `a:kill` or an entity `i:`, takes precedence over `i:`, and aborts on unknown IDs.
+- **Preview**: Add `#preview` (e.g. `/hp purge t:30d a:kill i:zombie r:#world #preview`) for a read-only estimate (`1000+` is a lower bound; auxiliary records excluded; never runs `#optimize`).
+- **Database optimization (`#optimize`)**: Allowed on unfiltered time purges only (rejected with world or target filters).
+  - **PostgreSQL / TimescaleDB**: Sweeps orphaned entity records, collects unused deduplication dictionary entries (briefly pausing writes), and runs `VACUUM ANALYZE` on mutable tables (plus optional native PG 19+ `REPACK` when `postgres-repack-max-mib` is configured).
+  - **MySQL / MariaDB**: Sweeps orphaned entity records (requires `CREATE TEMPORARY TABLES`) and runs `OPTIMIZE LOCAL TABLE` (can be slow and is usually unnecessary).
 
----
+### `/hp status`
 
-### /co restore
-Perform a restore. Uses the same [parameters](#parameters) as /co lookup.  
-*Restoring can be used to undo rollbacks or to restore player actions.*
+- `/hp status`: Installed/latest versions, initial DB version, engine, queue, pools, CPU, heap, memory budgets, and integrations.
+- `/hp status detail` (or `/hp status 2`): Database age, total size, estimated HP memory, and TimescaleDB compression status (see [docs/config.md](config.md#status-and-update-checks)).
 
-| Command | Parameters |
-| --- | --- |
-| /co restore | `u:<user> t:<time> r:<radius> a:<action> i:<include> e:<exclude>` |
-| /co rs | *`/co restore <params>`* |
+### `/hp database`
 
----
+Requires `coreprotect.database` (OP by default). See [docs/config.md](config.md#database-inspection--maintenance-coreprotectdatabase-op-by-default) for full behavior.
 
-**Per-row quantities (lookup only):** `/hp lookup t:1d a:container count:1-32` includes a one-item transfer but not a 48-item transfer. Bounds are inclusive; `count:8` means exactly eight. `c:1-32` is the short form; `c:10,64,20` still means coordinates. Block placements/breaks count as one. Filtering happens before pagination, counting or aggregation. `#count` still selects the count output mode.
+- `/hp database check`: Read-only audit of extensions, layout, and index recommendations.
+- `/hp database optimize` (`trim`, `repack`): Preview maintenance repairs, then confirm within 2 minutes via `/hp database optimize confirm <code>`.
+- `/hp database progress`: Inspect the active or most recent manual run.
 
-**Inspector indicator:** while `/hp inspect` is on, the action bar reminds the player every two seconds. Set `inspector-action-bar: false` to disable this reminder.
+### `/hp migrate`
 
-### /co purge
-Purge historical events, not world blocks or live entities. Back up the database before deleting history.
+Stream legacy CoreProtect MySQL history into PostgreSQL / TimescaleDB with checkpoint resume and optional noise filtering (`coreprotect.migrate`):
 
-| Command | Parameters |
-| --- | --- |
-| /co purge | `t:<time> r:<world/radius> i:<include> e:<exclude> a:kill` |
-
-For example, `/co purge t:30d` will delete all data older than one month, and only keep the last 30 days of data.
-
-> If used in-game, only data older than 30 days can be purged.  
-> If used from the console, only data older than 24 hours can be purged.
-
-**Purging Worlds**  
-You can optionally specify a world in CoreProtect v19+.  
-For example, `/co purge t:30d r:#world_nether` will delete all data older than one month in the Nether, without removing data in any other worlds.
-
-**Purging by Radius**  
-A radius can limit a purge of specific block types or entity kills to the area around you. It only applies to block and entity kill data, so it must be combined with `i:` or `a:kill`, and it can only be used in-game. A radius always applies to the world you are in, so it cannot be combined with a world such as `r:#world_nether`. The radius is limited by `max-radius` in the config, like other commands.
-For example, `/co purge t:30d r:50 i:zombie` will delete zombie kills older than one month within 50 blocks of you, without removing any other data. Use `r:50x10` to also limit the height to 10 blocks above and below you.
-
-**Purging Blocks**  
-You can optionally specify block types in CoreProtect v23+.  
-For example, `/co purge t:30d i:stone,dirt` will delete all stone and dirt data older than one month, without removing other block data.
-
-**Purging Entity Kills**  
-Entity kill logs can be purged separately on MySQL, PostgreSQL and TimescaleDB. Each kill also removes the saved entity data used to restore the mob on rollback.
-
-* `/hp purge t:30d a:kill i:zombie r:#world #preview` runs a read-only preview of the same event predicate used for deletion. `1000+` is a lower bound; auxiliary records are not counted. Remove `#preview` to execute against the then-current data. This deletes history, not live mobs. Preview never runs `#optimize`. Targeted purges leave general orphan collection to a later retention purge; world- or target-filtered purges reject `#optimize`.
-* `/co purge t:30d a:kill` deletes all entity kills older than one month, and keeps all other data.
-* `/co purge t:30d i:zombie,skeleton` deletes zombie and skeleton kills older than one month. Entity and block types can be combined in `i:`.
-* `/hp purge t:30d a:kill e:villager,wolf` removes old kill history except those two types. An exclusion alone is rejected.
-* `/co purge t:30d a:kill e:villager r:#world` deletes entity kills older than one month in the overworld, except villager kills.
-
-`e:` only accepts entity types. Use it with `a:kill` or an entity inclusion; exclusions win when a type is in both lists. Unknown exclusion IDs abort the command rather than widening the deletion. `a:kill` cannot be combined with block types in `i:`.
-
-**Database Optimization**
-
-In CoreProtect v2.15+, adding `#optimize` to the end of the command (for example, `/co purge t:30d #optimize`) will also optimize supported database tables and reclaim unused disk space. How this option is handled depends on the database backend:
-
-* SQLite already rebuilds the database from retained data and reclaims unused file space as part of a manual purge, so `#optimize` is not needed.
-* MySQL normally deletes matching rows. Adding `#optimize` also removes saved entity data in the purged time range that no entity kill references anymore (this requires the `CREATE TEMPORARY TABLES` privilege), then optimizes its tables to reclaim unused space.
-* DuckDB deletes matching rows in one transaction and checkpoints afterward. `#optimize` has no additional effect.
-* ClickHouse drops fully covered monthly partitions for an unfiltered time purge and synchronously removes rows from partial or filtered partitions. Adding `#optimize` also runs `OPTIMIZE TABLE ... FINAL`.
-
-`#optimize` can significantly slow MySQL and ClickHouse purges and is generally unnecessary.
-
-___
-
-### /co reload
-Reloads the configuration file.
-___
-
-### /co status
-Displays the plugin status and version information.
-___
-
-### /co consumer
-Console command to pause or resume consumer queue processing.
-___
-
-### /hp migrate
-Stream legacy CoreProtect MySQL history into PostgreSQL / TimescaleDB with checkpoint resume and optional noise filtering.
-
-| Command | Parameters |
-| --- | --- |
-| `/hp migrate start` | `[prefix:co_] [t:90d] [filter:clean\|none]` |
-| `/hp migrate status` | Show live migration progress and table watermark |
-| `/hp migrate stop` | Pause migration cleanly at the current checkpoint |
+| Command | Purpose |
+| :--- | :--- |
+| `/hp migrate start [prefix:co_] [t:90d] [filter:clean\|none]` | Start or resume migration |
+| `/hp migrate status` | Show live progress and table watermark |
+| `/hp migrate stop` | Pause cleanly at the current checkpoint |
 | `/hp migrate reset` | Clear saved migration checkpoints |
 
-___
-
-
-## Parameter Details
-
-### `u:<user>`
-
-*You can specify a single user or multiple users.* 
-
-* Example: `u:Notch`
-* Example: `u:Notch,Intelli`
-* Example: `u:#fire,#tnt,#creeper,#explosion`
-
 ---
 
-### `t:<time>`
+## Parameters
 
-*You can specify weeks, days, hours, minutes, and seconds.*  
-*Time amounts can be combined, and decimals may be used.*
+| Parameter | Syntax & Examples | Notes |
+| :--- | :--- | :--- |
+| `u:<user>` | `u:Notch`, `u:Notch,Intelli`, `u:#fire,#tnt,#creeper,#explosion` | Single or comma-separated players / non-player actors. |
+| `t:<time>` | `t:2w,5d,7h,2m,10s`, `t:5d2h`, `t:1h-2h`, `t:2.50h` | Combines weeks, days, hours, minutes, seconds; supports ranges and decimals. |
+| `r:<radius>` | `r:10`, `r:#world_the_end`, `r:#global`, `r:#worldedit` (`r:#we`) | Numeric block radius around you, a specific world, all worlds, or a WorldEdit selection. |
+| `a:<action>` | `a:+block`, `a:container`, `a:kill` | Restrict to one action (see table below). |
+| `i:<include>` | `i:stone`, `i:stone,oak_wood,bedrock` | Include specific blocks, items, or entities. |
+| `e:<exclude>` | `e:tnt`, `e:villager` | Exclude specific blocks, items, entities, or users. |
+| `f:<filter>` | `a:command f:/ban,-/banlist`, `a:chat f:-hello`, `a:sign f:Shop` | Comma-separated prefixes for `a:chat`, `a:command`, `a:sign` (≥3 chars excluding `-`; exclusions can stand alone; spaces allowed; `*`, `%`, `_`, `~` are literal). |
+| `#<hashtag>` | `#preview`, `#count`, `#summary`, `#verbose`, `#silent` | Output or execution modifier (see table below). |
 
-* Example: `t:2w,5d,7h,2m,10s`
-* Example: `t:5d2h`
-* Example: `t:1h-2h` *(between one to two hours)*
-* Example: `t:2.50h` *(two and a half hours)*
+### Actions (`a:`)
 
----
+| Action | Matches |
+| :--- | :--- |
+| `block` / `+block` / `-block` | Blocks placed & broken / placed / broken |
+| `container` / `+container` / `-container` | Container item changes / added / removed |
+| `inventory` / `+inventory` / `-inventory` | Player inventory changes / added / removed |
+| `item` / `+item` / `-item` | World item drops, pickups, throws, ender transfers / picked up or withdrawn / dropped, thrown, or deposited |
+| `click` | Player interactions |
+| `kill` / `spawn` | Entity kills / player-placed or spawned entities |
+| `chat` / `command` / `sign` | Chat messages / commands / sign text |
+| `session` / `+session` / `-session` | Logins & logouts / logins / logouts |
+| `username` | Username changes |
 
-### `r:<radius>`
+### Hashtags (`#`)
 
-*A numeric radius targets within that many blocks of your player location.*
-
-* Example: `r:10` *(target within 10 blocks of your location)*
-* Example: `r:#world_the_end` *(target a specific world)*
-* Example: `r:#global` *(target the entire server)*
-* Example: `r:#worldedit` or `r:#we` *(target a WorldEdit selection)*
-
----
-
-### `a:<action>`
-
-*Restrict the command to a specific action*
-
-* Example: `a:+block` *(only include placed blocks)*
-
-#### Actions
-| Action | Description |
-| --- | --- |
-| `a:block` | blocks placed/broken |
-| `a:+block` | blocks placed |
-| `a:-block` | blocks broken |
-| `a:chat` | messages sent in chat |
-| `a:click` | player interactions |
-| `a:command` | commands used |
-| `a:container` | items taken from or put in chests |
-| `a:+container` | items put in chests |
-| `a:-container` | items taken from chests |
-| `a:inventory` | items added or removed from player inventories |
-| `a:+inventory` | items added to player inventories |
-| `a:-inventory` | items removed from player inventories |
-| `a:item` | items dropped, thrown, picked up, deposited, or withdrawn by players |
-| `a:+item` | items picked up or withdrawn by players |
-| `a:-item` | items dropped, thrown, or deposited by players |
-| `a:kill` | mobs/animals killed |
-| `a:spawn` | entities placed or spawned by players |
-| `a:session` | player logins/logouts |
-| `a:+session` | player logins |
-| `a:-session` | player logouts |
-| `a:sign` | messages written on signs |
-| `a:username` | username changes |
-
----
-
-### `i:<include>`
-
-*Can be used to specify a block/item/entity.* 
-
-* Example: `i:stone` *(only include stone)*
-* Example: `i:stone,oak_wood,bedrock` *(specify multiple blocks)*
-
-> You can find a list of block names at [https://coreprotect.net/wiki-blocks](https://coreprotect.net/wiki-blocks).  
-> You can find a list of entity names at [https://coreprotect.net/wiki-entities](https://coreprotect.net/wiki-entities).
-
----
-
-### `e:<exclude>`
-
-*Can be used to exclude a block/item/entity/user.*
-
-* Example: `e:tnt` *(exclude TNT)*
-
----
-
-### `f:<filter>`
-
-*Filter message prefixes when using `a:chat`, `a:command`, or `a:sign`.*
-
-* Example: `a:command f:/ban` *(commands starting with "/ban")*
-* Example: `a:command f:/ban,/kick` *(commands starting with either prefix)*
-* Example: `a:command f:/ban,-/banlist` *(include "/ban" and exclude "/banlist")*
-* Example: `a:chat f:-hello` *(exclude messages starting with "hello")*
-* Example: `a:sign f:Diamond Shop,-Diamond Shop Closed` *(filter prefixes on the recorded sign face)*
-
-> Separate filters with commas. Included prefixes are alternatives; any matching excluded prefix removes the result. Exclusions can be used on their own. Each prefix requires at least three characters, excluding the leading `-` marker. Spaces are allowed, and `*`, `%`, `_`, and `~` are matched literally.
-
----
-
-### `#<hashtag>`
-
-Add a hashtag to the end of your command to perform additional actions.
-
-* Example: `#preview` *(perform a rollback preview)*
-
-#### Hashtags
 | Hashtag | Effect |
-| --- | --- |
-| `#preview` | Preview a rollback/restore |
-| `#count` | Return the number of rows found in a lookup query |
-| `#summary` | Return the row count and per-user material totals |
-| `#verbose` | Display additional information during a rollback/restore |
-| `#silent` | Display minimal information during a rollback/restore |
-
-___
-
-## Example Commands
-
-### Example Rollback Commands
-
-By default, if no radius is specified, a radius of 10 will be applied, restricting the rollback to within 10 blocks of you. Use `r:#global` to do a global rollback.
-
-* `/co rollback Notch t:1h`  
-  *(rollback Notch 1 hour (with default radius of 10))*
-* `/co rollback u:Notch,Intelli t:1h #preview`  
-  *(PREVIEW rolling back both Notch & Intelli 1 hour (with default radius of 10))*
-* `/co rollback u:Notch t:23h17m`  
-  *(rollback Notch 23 hours and 17 minutes (with default radius of 10))*
-* `/co rollback u:Notch t:1h i:stone`  
-  *(rollback ONLY stone placed/broken by Notch within the last hour (with default radius of 10))*
-* `/co rollback u:Notch t:1h i:stone a:-block`  
-  *(rollback ONLY stone BROKEN by Notch within the last hour (with default radius of 10))*
-* `/co rollback u:Notch t:1h r:#global e:stone,dirt`  
-  *(rollback EVERYTHING Notch did in the last hour EXCEPT for stone and dirt placed/broken)*
-* `/co rollback u:Notch t:1h r:20`  
-  *(rollback griefing Notch did in the last hour that is within 20 blocks of you)*
-* `/co rollback u:Notch t:1h r:#nether`  
-  *(rollback griefing Notch did in the last hour ONLY in the Nether)*
-* `/co rollback u:Notch t:5m a:inventory`  
-  *(rollback inventory transactions by Notch in the last 5 minutes)*
-* `/co rollback t:15m r:30`  
-  *(rollback everything done in the last 15 minutes by anyone within 30 blocks of you)*
-* `/co rollback t:15m r:#worldedit`  
-  *(rollback everything done in the last 15 minutes in a WorldEdit selection)*
+| :--- | :--- |
+| `#preview` | Preview a rollback, restore, or purge without applying it |
+| `#count` | Return matching row count for a lookup |
+| `#summary` | Return row count and per-user material totals |
+| `#verbose` | Show detailed rollback/restore progress |
+| `#silent` | Show minimal rollback/restore output |
 
 ---
 
-### Example Lookup Commands
+## Examples
 
-Lookup commands are generally the same as rollback commands. The primary difference is that a default radius is not applied to lookups, meaning all lookup commands do a global search by default.
+### Rollbacks (default radius `10` unless `r:` is specified)
 
-* `/co lookup i:diamond_ore t:1h a:-block`  
-  *(lookup all diamond ore mined in the last hour)*
-* `/co lookup u:Notch t:30m a:chat`  
-  *(lookup chat messages sent by Notch in the last 30 minutes)*
-* `/co lookup u:Notch t:3d a:inventory`  
-  *(lookup inventory transactions by Notch in the last 3 days)*
-* `/co lookup u:Notch a:login`  
-  *(lookup all logins ever done by Notch)*
-* `/co lookup u:Notch a:login`  
-  *(lookup all logins ever done by Notch)*
-* `/co lookup u:Notch a:username`  
-  *(lookup previous usernames used by Notch)*
-* `/co lookup r:50 t:7d a:block #summary`
-  *(show the matching row count and material totals for each user within the same area and time range)*
+- `/hp rb Notch t:1h` — Roll back Notch's actions from the last hour within 10 blocks.
+- `/hp rb u:Notch,Intelli t:1h #preview` — Preview rolling back both users.
+- `/hp rb u:Notch t:1h i:stone a:-block` — Restore only stone broken by Notch.
+- `/hp rb u:Notch t:1h r:#global e:stone,dirt` — Global rollback excluding stone and dirt.
+- `/hp rb u:Notch t:1h r:#nether` — Roll back Notch only in the Nether.
+- `/hp rb u:Notch t:5m a:inventory` — Roll back Notch's inventory changes.
+- `/hp rb t:15m r:#worldedit` — Roll back everything in a WorldEdit selection.
 
-___
+### Lookups (global unless `r:` is specified)
+
+- `/hp l i:diamond_ore t:1h a:-block` — Diamond ore mined in the last hour.
+- `/hp l u:Notch t:30m a:chat` — Chat messages sent by Notch in the last 30 minutes.
+- `/hp l u:Notch t:3d a:inventory` — Notch's inventory transactions over 3 days.
+- `/hp l u:Notch a:session` — Notch's login/logout history.
+- `/hp l u:Notch a:username` — Notch's previous usernames.
+- `/hp l r:50 t:7d a:block #summary` — Row count and per-user block totals within 50 blocks.

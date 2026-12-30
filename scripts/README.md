@@ -1,95 +1,80 @@
-# Plain PostgreSQL (17 / 18+) Self-Check & Lossless Migration to TimescaleDB
+# Native PostgreSQL (17 / 18+) Check & Migration to TimescaleDB
 
 **English** | [简体中文](README_CN.md)
 
-This guide is for HyperProtect deployments currently running on **native PostgreSQL 17 / 18 declarative partitioning**. It explains how to verify which engine is actually active and how to migrate the 9 historical event tables to **TimescaleDB hypertables** without losing data (keeping all 17 non-event dimension/dedup/rollback/entity tables and all `rowid` sequences in place).
+**Skip this for a normal JAR upgrade.** Use this guide only to verify your active PostgreSQL engine or move the 9 event tables from **native PostgreSQL 17 / 18 partitioning** to **TimescaleDB hypertables** without data loss (the 17 dimension, deduplication, rollback, and entity tables and all `rowid` sequences stay in place).
 
-> **Version & Docker Requirements:**
-> - **PostgreSQL 17**: TimescaleDB `>= 2.17.1` (`>= 2.26.0` for composite Bloom sparse indexes and cold chunk merge).
-> - **PostgreSQL 18 (18.7+ recommended)**: requires **TimescaleDB `>= 2.23.0`**; **TimescaleDB `>= 2.32.3`** is strongly recommended for PG 18 `COPY`, background-worker owner-privilege, chunk-lock, and vectorized filter fixes.
-> - **Upgrade order**: before PG 18.7 / 17.12, update TimescaleDB (at least 2.32.1 on the 2.32 branch; see [backports](../docs/config.md)) or scheduled compression can fail. Do not run this migration on PG 19 with TimescaleDB 2.32.3.
-> - **Official PG 18 Docker images**: `timescale/timescaledb:2.32.3-pg18` or `timescale/timescaledb-ha:pg18`.
-> - Existing migration filenames (`scripts/migrate-pg17-to-timescaledb-step{1,2,3}.sql`) and default backup schema (`hp_pg17_backup`) are kept unchanged for backward compatibility and are fully compatible with PostgreSQL 17 and 18.
+## Requirements
 
----
+- **PostgreSQL 17**: TimescaleDB `>= 2.17.1` (`>= 2.26.0` for composite Bloom indexes and cold chunk merge).
+- **PostgreSQL 18 (`18.7+` recommended)**: TimescaleDB `>= 2.23.0` (`>= 2.32.3` recommended for PG 18 `COPY`, worker-privilege, chunk-lock, and vectorized-filter fixes). Official Docker images: `timescale/timescaledb:2.32.3-pg18` or `timescale/timescaledb-ha:pg18`.
+- **Upgrade order**: Update TimescaleDB before upgrading to PG `18.7` / `17.12` (at least `2.32.1` on the 2.32 branch; see [backports](../docs/config.md#versioned-database-capabilities)), or scheduled compression jobs can fail. Do not run this migration on PG 19 with TimescaleDB `2.32.3`.
+- **Naming**: Script names (`migrate-pg17-to-timescaledb-step{1,2,3}.sql`) and default backup schema (`hp_pg17_backup`) remain unchanged for compatibility and support both PG 17 and 18.
 
-## Quick path: native PostgreSQL to TimescaleDB only
+## Step 1: Check Your Active Engine
 
-**Skip this for a JAR upgrade.** Keep the `scripts/` files from one release together and run `psql` from the repository root against your target database (example: `hyperprotect`). Default mode only inspects. Start the new plugin once in native mode for backfill, stop all writers, take a restorable backup and install a compatible TimescaleDB build before preparation.
+Setting `database-type: timescaledb` does not convert existing native partitioned tables in place; HyperProtect stays in native partitioning mode until migrated.
 
-```sh
-psql -X -d hyperprotect -f scripts/migrate-timescaledb.psql
-# Check the database, schema, prefix and all nine native event tables before proceeding.
-psql -X -d hyperprotect -v step=prepare -f scripts/migrate-timescaledb.psql
-# Set database-type: timescaledb. Start once in maintenance mode to create hypertables. Stop again.
-psql -X -d hyperprotect -v step=copy -f scripts/migrate-timescaledb.psql
-```
-
-For custom names add `-v schema=game -v prefix=co_` to inspection and preparation only. Copy reads the source manifest. If overriding `-v backup=backup_name`, use the same name throughout. Retry `copy` after interruptions; `restore_jobs` only restores scheduling. The backup stays by default. Only after checking historical lookups and stopping writers again should you consider `-v step=drop_verified_backup`. Never use `-1` or run concurrent writers or migration sessions. The steps below explain the same workflow and standalone SQL alternative; do not run both.
-
-## Step 1: Install TimescaleDB (If Not Yet Installed)
-
-TimescaleDB is a native PostgreSQL server extension. Install it on your PostgreSQL host, add `timescaledb` to `shared_preload_libraries`, and restart PostgreSQL:
-
-- [Timescale Docs | Install TimescaleDB on Windows](https://docs.timescaledb.cn/self-hosted/latest/install/installation-windows/)
-- [Timescale Docs | Install TimescaleDB on Linux](https://docs.timescaledb.cn/self-hosted/latest/install/installation-linux/)
-
----
-
-## Step 2: Self-Check Which Engine Is Actually Active
-
-> **Note:** Even if your `config.yml` already says `database-type: timescaledb`, if the extension was not installed when tables were first created, HyperProtect automatically fell back to native PostgreSQL declarative partitioning and created native partitioned tables. Even after installing TimescaleDB later, existing native partitioned tables cannot be converted in place and remain in native PostgreSQL mode until migrated.
-
-### Option A (Recommended — In-Plugin Check)
-
-Run `/hp status` (or `/co status`) and inspect the **DB** line:
-
-- **`PostgreSQL <major> + TimescaleDB <version> [pg_trgm ✓]`** (e.g. `PostgreSQL 18 + TimescaleDB 2.32.3 [pg_trgm ✓]`) → TimescaleDB hypertables and `pg_trgm` are truly active; no migration needed.
-- **`PostgreSQL <major> (Native)`** (e.g. `PostgreSQL 18 (Native)` or `PostgreSQL 17 (Native)`) → you are actually running **plain PostgreSQL** (if `config.yml` requested `database-type: timescaledb` and fell back, it additionally displays `[timescaledb ✗ | ...]` and a yellow **`⚠`** alert distinguishing missing `timescaledb` vs. existing native partitioned tables; explicitly configured `database-type: postgresql` stays quiet with no extra warning).
-
-### Option B (SQL Check, Optional)
+- **In-plugin (`/hp status`)**:
+  - `PostgreSQL <major> + TimescaleDB <version> [pg_trgm ✓]` → already on TimescaleDB; no migration needed.
+  - `PostgreSQL <major> (Native)` → running native partitioning (adds `[timescaledb ✗ | ...]` and a yellow `⚠` alert if `database-type: timescaledb` fell back; stays quiet when `database-type: postgresql`).
+- **Optional SQL check**:
 
 ```sql
--- 1) Check installed extensions
+-- 1) Active extensions (healthy: both timescaledb and pg_trgm)
 SELECT extname, extversion FROM pg_extension WHERE extname IN ('timescaledb', 'pg_trgm');
--- Expected (healthy): both timescaledb and pg_trgm are returned, e.g.:
---   timescaledb | 2.32.3
---   pg_trgm     | 1.6
--- If timescaledb is missing (or 0 rows), TimescaleDB is not enabled.
 
--- 2) Check hp_block relation kind
+-- 2) Table kind ('p' = native partitioned; 'r' = regular/hypertable)
 SELECT n.nspname AS schema, c.relname, c.relkind
-FROM pg_class c
-JOIN pg_namespace n ON n.oid = c.relnamespace
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = current_schema() AND c.relname = 'hp_block';
--- Expected:
---   relkind = 'r' -> healthy (regular table / TimescaleDB hypertable; verify with query 3)
---   relkind = 'p' -> native partitioned table (plain PostgreSQL; migration needed)
 
--- 3) (When timescaledb is enabled) Confirm hp_block is a TimescaleDB hypertable
+-- 3) Confirm hypertable (expected: 1 row `hp_block`)
 SELECT hypertable_name FROM timescaledb_information.hypertables
 WHERE hypertable_schema = current_schema() AND hypertable_name = 'hp_block';
--- Expected: returns 1 row (`hp_block`), confirming TimescaleDB hypertables are active.
 ```
 
----
+## Step 2: Install TimescaleDB
 
-## Step 3: Lossless Migration to TimescaleDB Hypertables
+Install TimescaleDB on your PostgreSQL host, add `timescaledb` to `shared_preload_libraries`, and restart PostgreSQL:
 
-- **Not ready to migrate yet**: Upgrading the plugin keeps existing plain PostgreSQL databases running smoothly in native partitioning mode with no forced shutdown.
-- **Run the 3-step lossless migration** (original partitioned tables stay preserved in an isolated backup schema until every row is verified):
-  1. **Back up & finish legacy backfill**: Retain an independent `pg_dump`. Start the current plugin once with `database-type: postgresql` to finish schema upgrades and the legacy rollback backfill on the original tables, then stop it. Install TimescaleDB and restart PostgreSQL.
-  2. **Run [Step 1: prepare](migrate-pg17-to-timescaledb-step1-prepare.sql)**: Run as the migration administrator. It requires all nine native partitioned tables, a completed backfill marker, and a backup schema name that **does not exist**. For custom schemas/prefixes, use identical settings across all three scripts.
-  3. **Initialize empty hypertables**: Set `database-type: timescaledb`, start once in maintenance mode to initialize all nine hypertables, then **stop the server**. Allow no other writers, DDL, or concurrent migrations during the copy.
-  4. **Run [Step 2: copy and verify](migrate-pg17-to-timescaledb-step2-copy.sql)**: Run in a dedicated autocommit session (e.g. `psql -X -v ON_ERROR_STOP=1 -f scripts/migrate-pg17-to-timescaledb-step2-copy.sql`, **without `-1`**). If row-level security (RLS) would filter data for the migration role, the script fails rather than accepting partial visibility. Use a migration role authorized to read all rows. Where TimescaleDB supports it, the script turns on chunk skipping in each copy transaction and checks range stats after every table, re-registering only columns with gaps without rewriting rows; if repair fails, keep the backup, check table ownership, and retry. Each source row is verified by `(time, rowid)` and content within its partition. Conflicts never overwrite the target: retain the backup, investigate the reported key, then retry. An interruption can leave compression jobs paused; to stop without resuming the copy, rerun Step 2 with `operation` set to `restore_jobs` (this only restores schedules and does not finish the migration).
-  5. **Verify & optional cleanup**: After success, start the server, check `/hp status` (`PostgreSQL <major> + TimescaleDB ... [pg_trgm ✓]`), and use `/hp lookup` to verify historical events. Then stop the server, other writers and purge jobs again. In a fresh `READ COMMITTED` session run the optional [Step 3: cleanup](migrate-pg17-to-timescaledb-step3-cleanup.sql). Cleanup locks the targets against writes and compares every source row again before committing. Missing or changed data retains the entire backup; target-only events are allowed. Budget downtime for large databases. Unexpected objects or external dependencies roll back cleanup atomically; **do not substitute `CASCADE`**.
+- [Install on Windows](https://docs.timescaledb.cn/self-hosted/latest/install/installation-windows/)
+- [Install on Linux](https://docs.timescaledb.cn/self-hosted/latest/install/installation-linux/)
 
-> **Legacy backup note:** If you already ran an older Step 1 without a migration manifest (`migration_sources` / `migration_jobs`), keep that backup and rehearse recovery in a separate restore database; do not mix script versions or fabricate a manifest.
+## Step 3: Run the Lossless Migration
 
----
+Keep all files in `scripts/` from the same release together and run `psql` from the repository root (replace `hyperprotect` with your database name). Native PostgreSQL servers that do not want to migrate can keep running natively.
 
-## PostgreSQL 18+ Upgrade & Tuning Notes (Optional Off-Peak Maintenance)
+1. **Back up & backfill**: Take an independent `pg_dump`. Start the current plugin once with `database-type: postgresql` so schema upgrades and the legacy rollback backfill complete, then stop the server and all other writers.
+2. **Inspect & prepare** (default mode is read-only):
+   ```sh
+   psql -X -d hyperprotect -f scripts/migrate-timescaledb.psql
+   # Confirm database, schema, prefix, and all 9 native event tables, then:
+   psql -X -d hyperprotect -v step=prepare -f scripts/migrate-timescaledb.psql
+   ```
+   Requires all 9 native partitioned tables, a completed backfill marker, and a backup schema name that does not yet exist.
+3. **Create empty hypertables**: Set `database-type: timescaledb`, start once in maintenance mode so HyperProtect initializes all 9 hypertables, then **stop the server**. Allow no concurrent writers, DDL, or migrations.
+4. **Copy & verify**:
+   ```sh
+   psql -X -d hyperprotect -v step=copy -f scripts/migrate-timescaledb.psql
+   ```
+   Every source row is verified per partition by `(time, rowid)` and content; conflicts never overwrite target data. Where supported, `copy` enables chunk skipping per transaction and repairs missing column range stats without rewriting rows. If row-level security (RLS) filters rows for the migration role, `copy` aborts—use a role authorized to read all rows.
+5. **Verify & optional cleanup**: Start the server, confirm `/hp status` shows TimescaleDB + `[pg_trgm ✓]`, and spot-check historical `/hp lookup` results. The backup schema stays by default. To drop it later, stop all writers and purge jobs again, then run:
+   ```sh
+   psql -X -d hyperprotect -v step=drop_verified_backup -f scripts/migrate-timescaledb.psql
+   ```
+   Cleanup runs in `READ COMMITTED`, locks target tables against writes, and re-verifies every source row before dropping (target-only new rows are allowed; unexpected objects or dependencies roll back atomically—**never use `CASCADE`**). Budget downtime on large databases.
 
-- **Authentication (`scram-sha-256`)**: PostgreSQL 18 deprecates MD5 password authentication (emitting warnings on `CREATE ROLE`/`ALTER ROLE`, with login warnings in PG 19+). Ensure `password_encryption = 'scram-sha-256'` in `postgresql.conf`, use `scram-sha-256` in `pg_hba.conf`, and rotate legacy MD5 role passwords before upgrading.
-- **PostgreSQL 18 AIO advisory tuning (`postgresql.conf`, requires restart)**: HyperProtect never modifies cluster-level settings automatically. On PostgreSQL 18+, `io_method = 'worker'` is enabled by default (Linux hosts built with `liburing` can optionally set `io_method = 'io_uring'`), and tuning `io_workers` (PG 18; auto-scaled in PG 19+) and `effective_io_concurrency` can speed up historical partition/chunk scans and `VACUUM`.
-- **Post-`pg_upgrade` `pg_trgm` GIN `REINDEX` (off-peak)**: If you upgrade an existing cluster from PostgreSQL 17 to PostgreSQL 18 via `pg_upgrade` (especially with OS/ICU collation changes), plan an off-peak `REINDEX` of `pg_trgm` GIN indexes on `hp_chat`, `hp_command`, and `hp_sign` (or affected child chunks/partitions) if PostgreSQL reports a collation version mismatch. Skipping this during startup is normal and does not affect writes, but reindexing during a maintenance window keeps substring lookups accurate.
+### Flags, Interruptions & Standalone SQL
+
+- **Custom targets**: Pass `-v schema=<schema> -v prefix=<prefix>` to inspect and `prepare` only (`copy` reads the saved manifest). If overriding `-v backup=<name>`, pass the same name to every step.
+- **Session rules**: Never pass `-1` (`--single-transaction`) and never run concurrent writers or migrations.
+- **Interruptions**: Re-run `step=copy` to resume. If you stop without resuming and compression jobs remain paused, run `-v step=restore_jobs` (restores schedules only; does not finish migration).
+- **Standalone SQL alternative**: Do not mix with the wrapper above. Run [step 1 (prepare)](migrate-pg17-to-timescaledb-step1-prepare.sql), initialize hypertables, run [step 2 (copy)](migrate-pg17-to-timescaledb-step2-copy.sql) in an autocommit `psql -X -v ON_ERROR_STOP=1` session (without `-1`), then optionally [step 3 (cleanup)](migrate-pg17-to-timescaledb-step3-cleanup.sql). Keep schema/prefix/backup settings identical across all three files.
+- **Legacy backups**: If an older Step 1 ran without creating a migration manifest (`migration_sources` / `migration_jobs`), keep that backup and test recovery in a separate restore database; never mix script versions or fabricate a manifest.
+
+## Optional Post-Upgrade Tuning (PostgreSQL 18+)
+
+- **Authentication (`scram-sha-256`)**: PG 18 deprecates MD5 passwords (login warnings in PG 19+). Set `password_encryption = 'scram-sha-256'` in `postgresql.conf`, use `scram-sha-256` in `pg_hba.conf`, and rotate MD5 role passwords before upgrading.
+- **PostgreSQL 18 AIO (`postgresql.conf`, requires restart)**: HyperProtect never edits cluster config. PG 18+ defaults to `io_method = 'worker'` (Linux hosts with `liburing` can try `io_method = 'io_uring'`); tuning `io_workers` (PG 18; auto-scaled in PG 19+) and `effective_io_concurrency` speeds up chunk scans and `VACUUM`.
+- **Post-`pg_upgrade` `pg_trgm` `REINDEX`**: After upgrading PG 17 → 18 (especially with OS/ICU collation changes), run an off-peak `REINDEX` on `pg_trgm` GIN indexes (`hp_chat`, `hp_command`, `hp_sign`, or affected chunks/partitions) if PostgreSQL reports a collation mismatch. Skipping on startup is normal and does not affect writes.

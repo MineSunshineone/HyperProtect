@@ -2,150 +2,128 @@
 
 **English** | [简体中文](config_CN.md)
 
-HyperProtect reads its global settings from `plugins/HyperProtect/config.yml`.
+Global settings live in `plugins/HyperProtect/config.yml` (see [default config.yml](../src/main/resources/config.yml)).
 
 ## Database Storage
 
-HyperProtect supports `timescaledb` (the bundled default for new installations; **PostgreSQL 18.7+ with TimescaleDB `2.32.3+`** is recommended, supporting PostgreSQL 17/18 and TimescaleDB `2.17–2.32+`, `>= 2.23` required on PostgreSQL 18), `postgresql` (PostgreSQL `18.7+ / 17 / 19`; `20` unverified), and `mysql` (MySQL `8.0 / 8.4 / 9.x / 26.10` and MariaDB `11+`). In `timescaledb` mode, HyperProtect automatically attempts to enable `timescaledb` and `pg_trgm` on startup; if `timescaledb` is unavailable or native partitioned tables already exist (including from an earlier fallback before installing the extension), it gracefully falls back to native PostgreSQL declarative partitioning and displays localized reminders on startup and in `/hp status`. There is no embedded database. See the repository README and bundled `config.yml` for connection options and native PostgreSQL-to-TimescaleDB migration scripts.
+HyperProtect requires an external database (no embedded SQLite). Start with an empty database or schema; changing `database-type`, database, schema, or `table-prefix` (default `hp_`) points to a different dataset and does not migrate history. Audit type IDs are 32-bit.
 
-Start with an empty database/schema. HyperProtect creates its current tables using the configured prefix (`hp_` by default) and 32-bit audit type IDs. Changing the backend, database, schema or prefix selects a different dataset; it does not migrate history.
+| Backend | Supported Versions | Notes |
+| :--- | :--- | :--- |
+| `timescaledb` (default) | PG `18.7+` (recommended) / `17.12+`, TimescaleDB `2.17–2.32+` (`>= 2.23` on PG 18; `2.32.3+` recommended) | Auto-enables `timescaledb` and `pg_trgm` when permitted; falls back to native PG partitioning if unavailable or if native partitioned tables already exist (alerts in startup logs and `/hp status`). |
+| `postgresql` | PG `17 / 18.7+ / 19` (`20` unverified) | Native declarative partitioning. To move to TimescaleDB later, use [scripts/README.md](../scripts/README.md). |
+| `mysql` | MySQL `8.0 / 8.4 LTS / 9.7 LTS / 26.10`, MariaDB `11.4 / 11.8 LTS` | Single-table relational layout. |
 
-**Upgrading on TimescaleDB 2.17.1+:** Replace the JAR and restart. Before opening the pools, HyperProtect checks the active event tables for missing `chunk_column_stats` rows and re-registers only the affected columns in a transaction, without touching event data or recompressing chunks. Existing chunks fall back to wider bounds afterwards (queries remain accurate, just less selective). If the check or repair fails, the plugin turns off chunk skipping on its own sessions and retries next startup—check the log for permission or lock issues. Any external writer creating chunks in these tables must also enable `timescaledb.enable_chunk_skipping`.
+- **TimescaleDB 2.17.1+ upgrades**: Replace the JAR and restart. Before opening pools, HyperProtect checks active event tables for missing `chunk_column_stats` rows and re-registers only affected columns inside a transaction (no data or chunk rewrites; existing chunks fall back to wider skip bounds). If repair fails, HyperProtect disables chunk skipping on its sessions and retries next startup. External writers creating chunks must also enable `timescaledb.enable_chunk_skipping`.
+- **MySQL background index check**: Existing MySQL installs check for `entity_spawn(block_rowid, removed)` (included on new tables). If missing, set `mysql-index-maintenance: true` during a maintenance window and run `/hp reload` or restart (online DDL only; 4s lock wait, 60s JDBC timeout), then disable it afterwards.
+- **TimescaleDB index maintenance**: `timescaledb-index-maintenance` defaults to `false`. Enable only in a maintenance window where writes can wait briefly, run `/hp reload`, then disable and reload when done. Scoped to the active database, schema, and prefix; failed steps stay retryable. Does not affect retention, native PostgreSQL, or MySQL.
 
-Existing MySQL databases are checked in the background for the entity lookup index on `entity_spawn(block_rowid, removed)`. To create a missing index, set `mysql-index-maintenance: true` during a maintenance window and run `/hp reload` or restart. The worker requests online DDL only (4-second lock wait, 60-second JDBC query timeout); if unsuccessful, retry later or use the SQL from the warning. Disable the option afterwards. New tables already include the index.
+### Database Inspection & Maintenance (`coreprotect.database`, OP by default)
 
-`timescaledb-index-maintenance` defaults to `false`. Enable it only during a maintenance window when audit writes can briefly wait, then run `/hp reload`. The task checks only the active database, schema and table prefix. If an upgrade fails, retry in a later maintenance window. Turn the option off and reload when finished. It does not change retention and has no effect on native PostgreSQL or MySQL.
+1. **`/hp database check`** — Read-only audit of the active target. PostgreSQL reports extensions, chunks, and index suggestions (dead-row estimates are not reclaimable bytes); MySQL/MariaDB checks the entity lookup index. No action is needed when healthy.
+2. **`/hp database optimize`** — Previews missing and recognized legacy index repairs. Back up first. The same admin confirms via `/hp database optimize confirm <code>` within 2 minutes (clicking only prefills the command). A new preview replaces the old one; target or plan changes require a new preview.
+3. **`/hp database progress`** — Shows the active or most recent manual run. Each step commits separately; completed steps stay applied if interrupted. None of these commands purge history or switch engines.
 
-### Database inspection and maintenance (`coreprotect.database`, OP by default)
+- **`/hp database optimize trim`**: Previews dropping TimescaleDB single-column time indexes already covered by `(time, rowid)` primary keys. Keep them if external reports, exact uncapped counts, or custom same-named indexes rely on them. Compressed tables still require `timescaledb-index-maintenance`, a supported TimescaleDB version, and lock headroom (enabling the toggle also runs the background index worker).
+- **`/hp database optimize repack`**: Native PG 19+ only; requires no purge.
 
-1. `/hp database check` only reads the active target. PostgreSQL reports extensions, chunk layout and index recommendations. Estimated dead rows are not reclaimable bytes. MySQL / MariaDB checks the entity lookup index. A healthy setup needs no action.
-2. `/hp database optimize` previews missing and recognized legacy index repairs. Back up first. The same administrator can submit the suggested `/hp database optimize confirm <code>` within two minutes. Clicking only fills in the command. A new preview replaces the previous one. A changed target or plan requires another preview.
-3. `/hp database progress` shows the current or most recent manual operation. Each step commits separately. If busy or interrupted, inspect again off-peak; completed steps remain applied. These commands do not purge history or switch engines.
+### Optional Maintenance Policies
 
-`/hp database optimize trim` separately previews dropping standard TimescaleDB time-only indexes covered by `(time,rowid)` primary keys. Keep them for external reports, exact counts or custom indexes with matching names. Compressed tables still require `timescaledb-index-maintenance`, a supported version and enough locks. Enabling the setting and reloading also starts the existing background index worker. `/hp database optimize repack` is a separate native PG 19+ action that requires no purge.
+Both default to `0` (off). Invalid values fail closed. Do not enable both as a blanket template—they target different backends.
 
-### Optional maintenance policies
-
-Both settings default to `0` (off). Existing configurations need no edits. Invalid limits fail closed. These target different backends.
-
-- `timescaledb-block-target-mib: 0`: `64..65536` MiB, including indexes, not a hard limit. Requires `timescaledb-hot-window: auto`. Every six hours, sample the latest closed `block` chunk from the last day, only if uncompressed, analyzed and aligned with the current interval. A 24h chunk above 125% of target with at least 2,000 estimated rows per spatial segment selects 12h. A 12h chunk below 37.5% or under 500 rows per segment selects 24h. Opting in allows management of either 12h or 24h, not custom intervals. Only future chunks change; transition chunks may be shorter. Disabling stops updates without reverting the interval. Retention, segment keys and historical chunks are unchanged.
-- `postgres-repack-max-mib: 0`: native PG 19+ only. `32..4096` MiB limits input including indexes, **not** WAL, temporary files or peak disk use. Use `/hp database optimize repack` without a purge, or run after a manual `#optimize` purge and VACUUM; at most one of `rollback_state` and `entity_spawn`, ≥32 MiB, ≥45% estimated free heap space and no other session holding the target. Requires admin-installed `pgstattuple`, permission to execute its stats function and `MAINTAIN` on the target. No automatic installation or privilege changes. `REPACK (CONCURRENTLY, ANALYZE)` still needs a brief exclusive lock at swap. Back up, check free space, WAL and replication slots, use off-peak and disable afterwards. Do not run a purge just to test this setting: purge deletes data.
-- Optional index maintenance yields on pool pressure, disk spill, a pending batch (1,000 rows) or queued rollback updates. Heavy TimescaleDB index operations also check locks on the target and its chunks. Skipped work remains pending; retry with `/hp reload` off-peak. A lock snapshot cannot guarantee zero blocking.
+- **`timescaledb-block-target-mib: 0`** (`64..65536` MiB, target including indexes, not a hard limit; requires `timescaledb-hot-window: auto`): Every 6 hours, samples the newest closed, uncompressed, analyzed `block` chunk from the last 24h matching the current interval. A 24h chunk >125% of target with ≥2,000 estimated rows/segment switches future chunks to 12h; a 12h chunk <37.5% or <500 rows/segment switches back to 24h. Manages only 12h/24h intervals (never custom intervals, retention, segment keys, or past chunks); transition chunks may be shorter. Disabling stops updates without reverting the interval.
+- **`postgres-repack-max-mib: 0`** (native PG 19+ only; `32..4096` MiB input cap including indexes, **not** WAL, temp files, or peak disk): Runs via `/hp database optimize repack` or after a manual `#optimize` purge and `VACUUM`. Evaluates at most one of `rollback_state` / `entity_spawn` (≥32 MiB, ≥45% estimated free heap, no other session holding the table) with `REPACK (CONCURRENTLY, ANALYZE)`. Requires admin-installed `pgstattuple`, stats execute privilege, and `MAINTAIN` on the target; never installs or escalates privileges. Final swap still takes a brief exclusive lock. Back up, verify free disk/WAL/replication slots, run off-peak, and disable afterwards. Never run a purge just to test this option.
+- **Yielding**: Optional index maintenance yields on pool pressure, disk spill, a pending batch (1,000 rows), or queued rollback updates. Heavy TimescaleDB DDL also checks table and chunk locks (a point-in-time check, not a zero-blocking guarantee). Skipped work stays pending until the next off-peak `/hp reload`.
 
 ### Versioned Database Capabilities
 
-- **Native PostgreSQL 17 / 18 / 19:** Detect `server_version_num` and confirm LZ4 before specifying `BYTEA COMPRESSION lz4`. Grid columns are explicitly `STORED`. PG 18+ uses byte counters in `pg_stat_io` and `vacuum_truncate=false` on append-only leaves, not partitioned parents. PG 18 has `io_workers`; PG 19 uses `io_min_workers` / `io_max_workers`. Parallel autovacuum is advisory; `REPACK` requires explicit opt-in and manual maintenance. After `pg_upgrade` to 19, reindex affected `pg_trgm` indexes off-peak if non-libc character classification differs from `LC_CTYPE`.
-- **TimescaleDB 2.17 – 2.32+:** Automatically dispatches canonical columnstore syntax (`timescaledb.enable_columnstore`, `add_columnstore_policy`, `convert_to_columnstore`) on TimescaleDB `>= 2.18` with transparent `2.17.x` legacy compression fallback. Features are strictly SemVer-gated: `enable_chunk_skipping` (`>= 2.17.1`), `sparse_index` (`>= 2.22`), PostgreSQL 18 support (`>= 2.23`, with `>= 2.32.3` recommended for PG 18 `COPY`, background-worker, chunk-lock, and vectorized filter fixes), and composite `bloom(c1, c2)` plus optional cold chunk merging (`>= 2.26`).
-- New hypertables use backward scans of the `(time,rowid)` primary key for recent pages without an extra default time-only index. Existing indexes are not removed. Keep the time-only index for frequent uncapped time-range counts.
-- **Upgrade TimescaleDB before PostgreSQL.** For PG 18.7 / 17.12 and later minors, scheduler fixes landed in 2.27.3, 2.28.5, 2.29.3, 2.30.3, 2.31.2 and 2.32.1 on their respective branches. Unpatched workers can fail every scheduled compression job even when reads and writes work. Official TimescaleDB 2.32.3 builds do not support PG 19. A known incompatible installed extension stops schema initialization instead of initiating a native fallback.
-- **Existing columnstore data:** `action` is `SMALLINT`; builds before 2.27 no longer receive explicit Bloom indexes for it. Check existing chunks against upstream #9579 before upgrading; HyperProtect does not rewrite them. If the catalog lacks a separate output timestamp, status reports sizes with an unknown time.
-- **MySQL 8.0 / 8.4 LTS / 9.7 LTS / 26.10 & MariaDB 11.4 / 11.8 LTS:** Uses portable `CAST(... AS BINARY)` instead of the deprecated MySQL `BINARY` operator, aligns new tables with explicit `DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci` (matching `connectionCollation`), and uses non-deprecated `sslMode` properties (`enable-ssl: true` sets `sslMode=REQUIRED` on MySQL Connector/J or `sslMode=trust` on MariaDB Connector/J; when `enable-ssl: false`, MySQL Connector/J keeps opportunistic TLS via `sslMode=PREFERRED`, and setting `mysql-allow-public-key-retrieval: true` adds `allowPublicKeyRetrieval=true` only as a fallback for unencrypted MySQL 8.4/9.x `caching_sha2_password` connections with a startup advisory recommending explicit TLS). MariaDB is auto-detected at startup to switch read-pool timeouts to `max_statement_time` (instead of MySQL's `max_execution_time`) and set `sslMode=disable` when TLS is off (plus `allowLocalInfile=false` and `permitNoResults=true`) for MariaDB Connector/J 3.x/4.0 compatibility; MariaDB Connector/J `>= 3.5.0` is recommended for `connectionCollation` support.
+- **Native PostgreSQL 17 / 18 / 19**: Confirms LZ4 support before `BYTEA COMPRESSION lz4`. Spatial grid columns are explicitly `STORED`. PG 18+ reads `pg_stat_io` byte counters and sets `vacuum_truncate=false` on append-only leaves only. PG 18 uses `io_workers`; PG 19 uses `io_min_workers` / `io_max_workers`. Parallel autovacuum is advisory; `REPACK` is opt-in. After `pg_upgrade` to 19, reindex `pg_trgm` indexes off-peak if non-libc character classification differs from `LC_CTYPE`.
+- **TimescaleDB 2.17 – 2.32+**: Uses canonical columnstore syntax (`timescaledb.enable_columnstore`, `add_columnstore_policy`, `convert_to_columnstore`) on `>= 2.18` with automatic `2.17.x` fallback. SemVer-gated features: `enable_chunk_skipping` (`>= 2.17.1`), `sparse_index` (`>= 2.22`), PG 18 (`>= 2.23`; `>= 2.32.3` recommended for PG 18 `COPY`, worker, chunk-lock, and vectorized-filter fixes), composite `bloom(c1, c2)` and cold merge (`>= 2.26`). New hypertables scan `(time, rowid)` backwards without creating a default time-only index; existing indexes stay untouched.
+- **Upgrade TimescaleDB before PostgreSQL**: For PG 18.7 / 17.12+, scheduler fixes require TimescaleDB `2.27.3`, `2.28.5`, `2.29.3`, `2.30.3`, `2.31.2`, or `2.32.1+` on their respective branches, or scheduled compression jobs can fail while reads/writes keep working. Official TimescaleDB `2.32.3` builds do not support PG 19; an installed incompatible extension halts initialization instead of falling back to native partitions.
+- **Existing columnstore data**: `action` is `SMALLINT`; builds before `2.27` no longer get explicit Bloom indexes on it. Check existing chunks against upstream `#9579` before upgrading (HyperProtect does not rewrite them). If catalog views lack a separate compression timestamp, status reports sizes with an unknown time.
+- **MySQL & MariaDB**: Uses `CAST(... AS BINARY)`, explicit `utf8mb4` / `utf8mb4_unicode_ci` on new tables, and `sslMode` (`enable-ssl: true` → `REQUIRED` on MySQL / `trust` on MariaDB; `enable-ssl: false` → `PREFERRED` on MySQL / `disable` on MariaDB). Setting `mysql-allow-public-key-retrieval: true` adds `allowPublicKeyRetrieval=true` only as a fallback for unencrypted MySQL 8.4/9.x `caching_sha2_password` (logs a TLS advisory). MariaDB is auto-detected to use `max_statement_time`, `allowLocalInfile=false`, and `permitNoResults=true` (Connector/J `>= 3.5.0` recommended for `connectionCollation`).
 
-## Status and update checks
+## Status and Update Checks
 
-`/hp status` and `/co status` show the installed plugin version, latest stable release, earliest plugin version recorded in the database, and the JVM's available logical CPUs and heap. Rendering uses the background check result without waiting on the network. With `check-updates: true`, the updater checks Modrinth and falls back to GitHub Releases. The status page shows the release number even when it matches the installed version. Pending, unavailable, cached and disabled results are labeled separately. Spill, drop, retry and reserve counts appear only when relevant.
+- **`/hp status`** (`/co status`): Shows installed version, latest stable release, earliest recorded plugin version in the DB, storage backend, queues, pools, logical CPUs, heap, memory budgets, and integrations. Renders from background state without blocking on the network. With `check-updates: true`, queries Modrinth and falls back to GitHub Releases; pending, unavailable, cached, and disabled states are labeled. Spill, drop, retry, and reserve counters appear only when non-zero.
+- **`/hp status detail`** (`/hp status 2`):
+  - **Age & DB size**: Age starts from the earliest valid HP version record under the active prefix; DB size covers the whole database (cached 5 minutes).
+  - **HP memory estimate**: Covers the in-memory queue, spill buffers, dedup weights, farm arrays, and sampled active rollback data—not total JVM heap or exact retained plugin size.
+  - **TimescaleDB compression**: Reports the newest compressed chunk, earliest cold threshold, next policy check, and projected compression (cached 30 seconds). Projected sizes use the next batch's current footprint and same-table historical compression ratio (excluding future writes; without samples, shows input size only; batches >64 chunks skip size estimation). Probes run asynchronously on demand.
 
-## Ingestion and rollback budgets
+## Ingestion and Rollback Budgets
 
-- `memory.queue` sets the main record capacity, estimated at 512 bytes per event. It is not a hard heap limit. Uncommitted retries keep their slots and run before newer ordinary events. `memory.disk-spill` bounds temporary spill data; set it to `0` to disable spilling. **Spill files are not a write-ahead log and do not support restart or crash recovery.**
-- Live objects that cannot be encoded safely share a separate bounded reserve with priority retries. When the main queue and available spill space fill up, noncritical machine events are dropped and counted. If the reserve also fills up, critical submissions fail explicitly. Check pending, spilled and dropped counts in `/hp status` and investigate database and disk health.
+- **`memory.queue`**: Sets main record capacity (estimated at 512 B/event; not a hard heap limit). Uncommitted retries keep their slots and run ahead of new ordinary events.
+- **`memory.disk-spill`**: Bounds temporary spill files (`0` disables). **Not a write-ahead log—does not survive crashes or restarts.**
+- **Reserve & overflow**: Unencodable live objects share a bounded reserve with priority retries. When main queue and spill fill, noncritical machine events are dropped and counted; if the reserve fills, critical submissions fail explicitly. Check `/hp status` and inspect DB/disk health.
 
-`memory.profile` sets the targets for entries left on `auto`. Fractions refer to the JVM maximum heap (`-Xmx`); ranges in parentheses are in MiB. These are on-demand targets, not startup allocations.
+`memory.profile` sets targets for `auto` entries as fractions of `-Xmx` (parentheses show MiB clamps). Targets are on-demand, not pre-allocated at startup:
 
-| Profile | Write queue | Runtime caches | PG deduplication | Initial rollback or restore window |
-| --- | --- | --- | --- | --- |
+| Profile | Write queue | Runtime caches | PG deduplication | Initial rollback/restore window |
+| :--- | :--- | :--- | :--- | :--- |
 | `auto` (default) | 0.30% (32–512) | 0.12% (16–256) | 0.10% (8–256) | 1/16 (16–2,048) |
 | `low` | 0.08% (16–128) | 0.04% (8–64) | 0.02% (2–16) | 1/32 (8–512) |
 | `balanced` | 0.15% (32–256) | 0.08% (16–128) | 0.04% (4–32) | 1/20 (16–1,024) |
 | `high` | 0.50% (64–512) | 0.20% (32–512) | 0.20% (16–512) | 1/8 (32–4,096) |
 
-- Queue slots round up to a power of two, capped at 1,048,576. `memory.disk-spill: auto` allows four times the queue byte target (twice for `low`). Runtime caches scale by entry count and deduplication caches by weight; neither measures actual h- With `memory.rollback: auto`, the table specifies an **initial window, not a hard per-operation ceiling**. Main and item queries share the budget. When the window fills, a fresh heap check allows another window if space is available. For example, `auto` on an 8 GiB heap starts at 512 MiB and can grow beyond it without switching to `high`.
-- To enforce a ceiling, use a size such as `1G` or a percentage such as `50%`. Values are clamped to 4 MiB through the maximum heap, not one quarter of it. An explicit value equal to the initial window is still a hard ceiling.
-- All modes reserve 1/32 of the maximum heap (8–256 MiB) for the server. Headroom is checked at admission, roughly every 4 MiB of estimated charges, on renewal and before dispatching world work. A transient low sample does not permanently reduce subsequent allowances. Insufficient headroom or hitting an explicit ceiling aborts before world changes, never by truncating results. This guard covers read and grouping costs, not the whole JVM.
-the limit.
-- `/hp status` includes buffered rows in the main watermark; retries and deferred rows are a subset, and the reserve is separate. The memory line shows targets and, when lower, the rollback allowance for a new operation.
-- `/hp reload` applies spill limits, caches and future rollback budgets. If the main queue slot count changes, the plugin shows both the live and requested capacities. **Restart the server** to switch capacities without discarding the backlog. No restart is needed if both byte targets round to the same slot count.
+- **Sizing rules**: Queue slots round up to a power of two (max `1,048,576`). `memory.disk-spill: auto` is 4× the queue byte target (2× on `low`). Runtime caches scale by entry count and dedup caches by weight; neither measures actual heap bytes directly.
+- **`memory.rollback: auto`**: Table values are an **initial window, not a hard ceiling**. Main and item queries share the budget; when full, a fresh heap check opens another window if headroom allows (e.g., `auto` on an 8 GiB heap starts at 512 MiB and can grow without switching to `high`).
+- **Explicit rollback ceiling**: Set a fixed size (`1G`) or percentage (`50%`), clamped to `4 MiB .. -Xmx`. Even if equal to the profile's initial window, an explicit value acts as a hard ceiling.
+- **Heap reserve**: All modes reserve `1/32` of `-Xmx` (8–256 MiB) for the server, checked at admission, roughly every 4 MiB, on window renewal, and before dispatching world edits. Transient dips do not permanently shrink later allowances. Running out of headroom or hitting a ceiling aborts before world changes rather than truncating results. Covers read and grouping costs only, not the entire JVM.
+- **Status & reloads**: `/hp status` includes buffered rows in the main watermark (retries/deferred are subsets; reserve is separate) and shows the effective rollback allowance when lower than target. `/hp reload` updates spill, caches, and future rollback budgets immediately; changing queue slot count requires a **server restart** (same rounded slot count needs no restart).
 
-## Writes during retention
+## Writes During Retention
 
-On PostgreSQL and TimescaleDB, cutoff-only retention (`/hp purge t:30d` or `auto-purge`) does not pause the entire writer. Database locks can still delay individual writes. World, radius, event filters and two-sided time ranges require exclusive maintenance. With `#optimize`, collecting unused deduplication entries also requires write isolation. Do not overlap purges with rollback, restore or reload.
+On PostgreSQL and TimescaleDB, cutoff-only purges (`/hp purge t:30d`, `auto-purge`) let audit writes continue, though database locks can briefly delay individual writes. World, radius, event-filtered, or two-sided time purges require exclusive maintenance, as does `#optimize` deduplication cleanup. Do not overlap purges with rollback, restore, or reload.
 
-## Optional: merge old compressed block chunks
+## Optional: Merge Old Compressed Block Chunks
 
-**Disabled by default.** On TimescaleDB 2.26 or later, HyperProtect can merge small historical chunks of the active `<prefix>block` table. This can reduce query planning time when inspecting a single coordinate across the full history. Merging changes how rows are partitioned on disk: it does not delete or aggregate events, resize new chunks, change the compression window, enable index maintenance, or affect other tables.
+**Disabled by default.** On TimescaleDB `>= 2.26`, merges small historical chunks of the active `<prefix>block` table to cut planning time on full-history coordinate lookups. Re-partitions rows on disk only—does not delete/aggregate events, resize new chunks, change compression windows, enable index maintenance, or touch other tables.
 
 ```yaml
-# Set to true to enable, then run /hp reload or restart.
-timescaledb-cold-merge: false
-# The newest chunk in the group must have ended at least this many days ago.
-timescaledb-cold-merge-after-days: 30
-# The merged chunk must cover exactly this many days (2–28).
-timescaledb-cold-merge-span-days: 7
-# Maintenance hour in UTC (0–23). Default 20 = 04:00 in Beijing (UTC+8).
-timescaledb-cold-merge-hour-utc: 20
-# Maximum recorded compressed size of the whole input group, in MiB.
-# This is not a limit on WAL or temporary disk usage.
-timescaledb-cold-merge-max-mib: 4096
+timescaledb-cold-merge: false          # true to enable, then /hp reload or restart
+timescaledb-cold-merge-after-days: 30  # min age of newest edge in group (1–3650, >= span)
+timescaledb-cold-merge-span-days: 7    # merged chunk width in days (2–28)
+timescaledb-cold-merge-hour-utc: 20    # UTC hour 0–23 (20 = 04:00 UTC+8)
+timescaledb-cold-merge-max-mib: 4096   # max recorded compressed input size (1–65536; not WAL/temp cap)
 ```
 
-- **Schedule:** The plugin checks the window once a minute and schedules at most one attempt per UTC date while it stays running. Each attempt merges at most one group, starting with the oldest eligible group. Missed windows are not replayed. Restarting during the same window can trigger another attempt. No database job is installed. Disabling the option stops future scheduling; it does not split chunks that have already been merged.
-- **Eligible chunks:** A group must contain 2–64 adjacent compressed chunks that exactly fill one target interval aligned to the Unix epoch. Hot chunks, gaps, groups that cross interval boundaries, and groups over the size limit are skipped. If `auto-purge` is enabled, the plugin leaves one target interval of margin inside the retention boundary. For example, with 30-day retention and a minimum merge age of 30 days, no group qualifies.
-- **Limits and logging:** The minimum age is 1–3650 days and must be at least the target span. The size limit is 1–65536 MiB. Invalid settings log a warning and disable merging. Look for `TimescaleDB cold merge` in the log to see which table and time range were merged or why the task skipped a group.
-- **Before enabling:** Take a backup and test both inspection queries and purges on a copy. Merging rewrites cold chunks and can block queries that need them. A purge that cuts through a larger chunk can also cost more. The task skips a candidate immediately if it cannot lock it; other lock waits are limited to 2 seconds, and each SQL statement to 60 seconds. A failed group is rolled back. Choose an off-peak hour, leave room for disk and WAL growth, and avoid repeated restarts to clear a backlog.
+- **Schedule**: Checked once per minute; at most one attempt per UTC day while running, merging one oldest eligible group. Missed windows are not replayed (restarting inside the window can trigger another attempt). Creates no DB jobs. Disabling stops future runs without splitting merged chunks.
+- **Eligibility**: 2–64 adjacent compressed chunks filling one Unix-epoch-aligned interval. Skips hot chunks, gaps, boundary crossings, and oversized groups. With `auto-purge`, leaves one full target span of margin inside retention (e.g., 30d retention + 30d merge age matches nothing).
+- **Safety**: Invalid settings log a warning and disable merging; check `TimescaleDB cold merge` logs for results or skip reasons. Back up and test lookups/purges on a copy first—rewriting cold chunks can block queries on them, and partial purges over wider chunks cost more. Unobtainable candidate locks skip immediately; other lock waits cap at 2s, SQL at 60s, and failures roll back cleanly. Choose off-peak hours, leave disk/WAL headroom, and avoid restart loops to clear backlogs.
 
-## Automatic windows
+## Automatic Windows & High-Noise Defaults
 
-Leave these settings on `auto` unless you need a fixed interval. The compression window and the machine event coalescing window serve different purposes.
+Leave both windows on `auto` unless you need a fixed interval.
 
-| Setting | How `auto` works | Fixed override |
-| --- | --- | --- |
-| `timescaledb-hot-window` | For large event tables, the plugin estimates the last 24 hours of writes from hot chunks. It chooses the longest window of 7, 3 or 1 day whose estimated data fits in half of PostgreSQL's `shared_buffers`; otherwise it uses 24 hours (never shorter than 24 hours in `auto` mode). Without data it starts at 24 hours. Small event tables use 7 days. | `24h` or `3d` makes chunks on all event tables eligible for compression that long after they end. Range: 1 hour to 365 days. |
-| `farm-control.container-coalescing.window-seconds` | Applies only to ordinary machine-container event batches. The window starts at 30 seconds. Every 10 seconds, the plugin uses the machine event rate to choose 10, 30 or 60 seconds. With many active batches or high JVM heap usage, it favors 5–10 seconds instead. | `30`, `30s` or `2m`. Range: 1 second to 1 day. |
+| Setting | `auto` behavior | Fixed override |
+| :--- | :--- | :--- |
+| `timescaledb-hot-window` | Large tables estimate the last 24h of writes from hot chunks and pick the longest of 7d, 3d, or 1d fitting inside half of `shared_buffers` (floor: 24h; no data starts at 24h). Small tables stay at 7d. | `24h`, `3d`, etc. (`1h`–`365d`); applies to all event tables. |
+| `farm-control.container-coalescing.window-seconds` | Machine-container batches only. Starts at 30s; adjusts every 10s to 10s, 30s, or 60s by machine rate (shrinks to 5–10s under many active batches or high heap pressure). | `30`, `30s`, `2m` (`1s`–`1d`). |
 
-**Compression is not deletion.** Closed chunks are compressed by a background job once they age past the hot window: every `2 hours` for windows of `12h`–`24h` (including the `24h` default floor, so `00:00 UTC` chunks compress during early-morning off-peak hours), every `6 hours` for windows `> 24h`–`3d`, every `12 hours` for windows `> 3d` (including `7d` small tables), and every `1 hour` only for explicit windows `< 12h`. Only policies created by the plugin whose interval hasn't been edited manually are rescheduled; pre-upgrade policies keep their existing interval and only update the compression age. Settings apply on startup, and `auto` re-checks roughly every 6 hours without scanning rows or decompressing cold chunks. Restart or run `/hp reload` after changes. Native PostgreSQL and MySQL ignore this setting.
-
-**Coalescing does not delay every write.** Player events do not enter machine batches. A machine batch can flush early when it reaches its count limit or is inspected. In `COALESCE` mode, high-frequency bulk item events can be grouped for up to `rules.machine-container.sample-interval-seconds` (default: 300 seconds); in automatic mode this is also capped at 10 times the current ordinary window. `/hp farmtop` shows the current ordinary window. Existing numeric settings remain fixed windows. An invalid duration logs a warning and falls back to `auto`.
-
-**High-noise flow and farm vehicle defaults.** `water-flow`, `lava-flow`, and `logging.mob-farms.vehicle-destroy-environmental` default to `false` so natural Nether lava/cobble-generator flows, boat-portal farms, and cactus/fire/lava minecart unloaders do not bloat storage or exhaust 32-bit `entity` sequence IDs. Player bucket/dispenser placements, explosions (`#tnt`, `#creeper`), player vehicle breaks, custom-named or occupied vehicles, and container vehicles carrying items remain logged.
+- **Compression is not deletion**: Closed chunks compress after aging past the hot window. Background job cadence: every `2h` for `12h–24h` (including the 24h auto floor), `6h` for `>24h–3d`, `12h` for `>3d` (including 7d small tables), and `1h` only for explicit `<12h`. Only plugin-created, unedited policies are rescheduled; pre-upgrade policies keep their interval and update compression age only. `auto` re-evaluates roughly every 6h without scanning rows or decompressing chunks. Reload or restart after edits. Ignored on native PostgreSQL and MySQL.
+- **Coalescing scope**: Player events bypass machine batches; batches flush early on count limit or inspection. In `COALESCE` mode, bulk machine items group up to `rules.machine-container.sample-interval-seconds` (default 300s), capped at 10× the current ordinary window in `auto` mode. Invalid durations warn and fall back to `auto`.
+- **High-noise defaults**: `water-flow`, `lava-flow`, and `logging.mob-farms.vehicle-destroy-environmental` default to `false` to prevent Nether/cobble-generator flow bloat and boat/minecart farm spam from exhausting 32-bit `entity` IDs. Player buckets/dispensers, explosions (`#tnt`, `#creeper`), player vehicle breaks, named/occupied vehicles, and non-empty container vehicles remain logged.
 
 ## Debug Timing
 
-Set `debug-timing: true` in `config.yml` (default `false`) and run `/hp reload` to append the elapsed time (`ms`) after lookups, pagination, inspector clicks, rollbacks/restores, purges, teleports, reloads, and status checks. Messages follow the configured `language`.
+Set `debug-timing: true` (default `false`) and run `/hp reload` to append elapsed `ms` to lookups, pagination, inspector clicks, rollbacks/restores, purges, teleports, reloads, and status checks.
 
 ## Per-World Configuration
 
-If you'd like to modify the logging settings for a specific world, simply do the following:
+Copy `config.yml` (or create a partial override file) named `<world_folder>.yml` (e.g. `world_nether.yml`) in `plugins/HyperProtect/`, then restart or run `/hp reload`. Omitted keys inherit from `config.yml`.
 
-1. Copy the config.yml file to the name of the world (e.g. world_nether.yml)
-2. In the new file, modify the logging settings as desired.
-3. Either restart your server, or type "/co reload" in-game.
+- Example: put `rollback-entities: false` in `world_nether.yml` to disable entity rollbacks only in the Nether.
 
-Secondary configuration files override the value specified in config.yml. If you leave an option out of a secondary configuration file, then the option specified in config.yml will be used.
+## Disabling Logging (`blacklist.txt`)
 
-#### Examples
-* If you'd like to disable all logging for the End, copy the `config.yml` file to `world_the_end.yml` (matching the folder name for the world). Then, simply disable all logging options within the new file.
-* If you just want to disable entity death logging in the Nether, but keep all other logging options the same, simply create a file named `world_nether.yml` containing the text "rollback-entities: false".
+Create `plugins/HyperProtect/blacklist.txt` with one entry per line, then restart or run `/hp reload`. Blocks, entities, and items require namespaces (e.g. `minecraft:`).
 
-## Disabling Logging
-
-To disable logging for specific users, blocks or commands, simply do the following:
-
-1. In the HyperProtect plugin directory, create a file named `blacklist.txt`.
-2. Enter the names of the users, commands, blocks, or entities you'd like to disable logging for (each entry on a new line).
-3. Either restart your server, or type "/co reload" in-game.
-
-The blacklist supports disabling logs for:
-
-- Users, which includes Players and non-player users, such as "#creeper"
-- Commands, such as `/help`
-- Blocks, such as minecraft:stone. Only `block` actions are affected.
-- Entities, such as minecraft:creeper, which will disable logging the death for that entity. *Note: renamed entities will be logged even if blacklisted.*
-- Filters can also be specified for a particular user, by using the `@` symbol after the specific item, block, or entity namespaced ID. The format is `id@user`. This will filter all `block`, `kill`, `item` and `container` actions involving that particular block, item or mob, only when caused by the specified player or non-player user. 
-- Items and container actions are only affected by filtered blacklist entries, not by generic item or block IDs.
-
-*Please note that you must include the namespace (e.g. minecraft:) for blocks, entities and items.*
-
-An example blacklist.txt file would look like this:
+- **Users / sources**: Player names or non-player actors (`#creeper`).
+- **Commands**: e.g. `/help`.
+- **Blocks**: e.g. `minecraft:stone` (affects `block` actions only).
+- **Entities**: e.g. `minecraft:creeper` (disables death logs; renamed entities are still logged).
+- **Source-scoped filters (`id@user`)**: Filters `block`, `kill`, `item`, and `container` actions for that ID only when caused by that actor. Item and container actions only match `id@user` rules.
 
 ```text
 Notch ; User
@@ -155,7 +133,3 @@ minecraft:stone ; Stone blocks
 minecraft:creeper ; Creeper entity
 minecraft:shears@#dispenser ; Shears being dispensed
 ```
-
-
-*Please note that to disable logging for blocks, CoreProtect v23+ is required.*
-*To disable logging for entities or to use filtering, CoreProtect v24+ is required.*
