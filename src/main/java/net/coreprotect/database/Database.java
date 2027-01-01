@@ -364,7 +364,7 @@ public class Database extends Queue {
         }
         DatabaseResources owner = resources();
         try {
-            return openRegisteredConnection(owner, force, true);
+            return openRegisteredConnection(owner, force, PoolUse.WRITE);
         }
         catch (Exception exception) {
             if (owner != CoreProtectRuntime.installed().databaseResources()) return null;
@@ -385,28 +385,45 @@ public class Database extends Queue {
         return !Consumer.isDatabaseReloadBlocked() && (force || (!ConfigHandler.converterRunning && !ConfigHandler.purgeRunning));
     }
 
-    private static Connection openRegisteredConnection(DatabaseResources owner, boolean force, boolean publishReachability) throws Exception {
+    private enum PoolUse {
+        WRITE, READ, STATUS, MIGRATION_CHECK;
+
+        boolean readOnly() {
+            return this == READ || this == STATUS;
+        }
+
+        Connection borrow(DatabaseResources.Snapshot pools) throws SQLException {
+            var source = readOnly() ? pools.forRead() : pools.write();
+            if (source != null) return source.getConnection();
+
+            DatabaseType type = ConfigHandler.databaseType;
+            String name = type != null ? type.getDisplayName() : "database";
+            String kind = readOnly() ? " read-only" : "";
+            throw new SQLException("The HyperProtect " + name + kind + " connection pool is unavailable");
+        }
+
+        boolean reportsHealth() {
+            return this == WRITE || this == READ;
+        }
+    }
+
+    private static Connection openRegisteredConnection(DatabaseResources owner, boolean force, PoolUse use) throws SQLException {
         Consumer.lockDatabaseAccess();
         try {
-            if (owner != resources() || !databaseAccessAllowed(force)) {
+            if (owner != resources() || !databaseAccessAllowed(force)) return null;
+            var pools = owner.snapshot();
+            Connection connection = use.borrow(pools);
+            if (connection == null) return null;
+
+            // Borrowing can block across a cutover. Reads also depend on the fallback writer.
+            var live = owner.snapshot();
+            if (owner != resources() || live.write() != pools.write() || (use.readOnly() && live.read() != pools.read())) {
+                connection.close();
                 return null;
             }
-            var dataSource = owner.snapshot().write();
-            if (dataSource == null) {
-                DatabaseType type = ConfigHandler.databaseType;
-                String name = type != null ? type.getDisplayName() : "database";
-                throw new SQLException("The HyperProtect " + name + " connection pool is unavailable");
-            }
-            Connection connection = dataSource.getConnection();
-            if (connection != null) {
-                if (owner != resources() || owner.snapshot().write() != dataSource) {
-                    connection.close();
-                    return null;
-                }
-                owner.register(connection);
-                if (publishReachability && owner == CoreProtectRuntime.installed().databaseResources()) {
-                    ConfigHandler.databaseReachable = true;
-                }
+            owner.register(connection);
+            if (use.reportsHealth() && owner == CoreProtectRuntime.installed().databaseResources()) {
+                ConfigHandler.databaseReachable = true;
             }
             return connection;
         }
@@ -424,70 +441,35 @@ public class Database extends Queue {
     }
 
     public static Connection getReadOnlyConnection(boolean force) {
-        return getReadOnlyConnection(force, true);
+        return getReadOnlyConnection(force, PoolUse.READ);
     }
 
     /** Optional status probes must not change the last known health of normal traffic. */
     public static Connection getStatusConnection() {
-        return getReadOnlyConnection(false, false);
+        return getReadOnlyConnection(false, PoolUse.STATUS);
     }
 
-    private static Connection getReadOnlyConnection(boolean force, boolean updateHealth) {
-        if (!databaseAccessAllowed(force)) {
-            return null;
-        }
+    private static Connection getReadOnlyConnection(boolean force, PoolUse use) {
+        if (!databaseAccessAllowed(force)) return null;
         var runtime = CoreProtectRuntime.active();
-        DatabaseResources owner = runtime.databaseResources();
-        CoreProtectRuntime.DatabaseReadLease preLease = null;
-        if (!force && CoreProtectRuntime.isReadGated()) {
-            preLease = runtime.tryAcquireDatabaseRead();
-            if (preLease == null) {
-                return null;
-            }
-        }
-        boolean wrapped = false;
+        boolean gated = !force && CoreProtectRuntime.isReadGated();
+        var lease = gated ? runtime.tryAcquireDatabaseRead() : null;
+        if (gated && lease == null) return null;
+
+        Connection result = null;
         try {
-            Consumer.lockDatabaseAccess();
-            try {
-                if (owner != resources() || !databaseAccessAllowed(force)) {
-                    return null;
-                }
-                var pools = owner.snapshot();
-                var dataSource = pools.forRead();
-                if (dataSource == null) {
-                    DatabaseType type = ConfigHandler.databaseType;
-                    String name = type != null ? type.getDisplayName() : "database";
-                    throw new SQLException("The HyperProtect " + name + " read-only connection pool is unavailable");
-                }
-                Connection connection = dataSource.getConnection();
-                if (connection != null) {
-                    var live = owner.snapshot();
-                    if (owner != resources() || pools.write() != live.write() || pools.read() != live.read()) {
-                        connection.close();
-                        return null;
-                    }
-                    owner.register(connection);
-                    if (updateHealth && runtime == CoreProtectRuntime.installed()) ConfigHandler.databaseReachable = true;
-                    if (preLease != null) {
-                        wrapped = true;
-                        return CoreProtectRuntime.wrapReadConnection(connection, preLease);
-                    }
-                }
-                return connection;
-            }
-            finally {
-                Consumer.unlockDatabaseAccess();
-            }
+            Connection connection = openRegisteredConnection(runtime.databaseResources(), force, use);
+            if (connection == null) return null;
+            result = CoreProtectRuntime.wrapReadConnection(connection, lease);
+            return result;
         }
         catch (Exception exception) {
-            if (updateHealth && runtime == CoreProtectRuntime.installed()) ConfigHandler.databaseReachable = false;
+            if (use.reportsHealth() && runtime == CoreProtectRuntime.installed()) ConfigHandler.databaseReachable = false;
             ErrorReporter.report(exception);
             return null;
         }
         finally {
-            if (preLease != null && !wrapped) {
-                preLease.close();
-            }
+            if (result == null && lease != null) lease.close();
         }
     }
 
@@ -539,7 +521,7 @@ public class Database extends Queue {
             if (owner != CoreProtectRuntime.installed().databaseResources() || !databaseAccessAllowed(force)) return null;
             DatabaseType type = ConfigHandler.databaseType;
             if (dedicated && (type == null || !isActiveDatabaseOpen())) return null;
-            if (type == null || (type.isMySQL() && !dedicated)) return openRegisteredConnection(owner, force, true);
+            if (type == null || (type.isMySQL() && !dedicated)) return openRegisteredConnection(owner, force, PoolUse.WRITE);
             Connection connection = type.isMySQL() ? openDirectMySQLConnection(40_000) : openDirectPostgresMaintenanceConnection(type);
             if (owner != CoreProtectRuntime.installed().databaseResources()) {
                 connection.close();
@@ -770,7 +752,7 @@ public class Database extends Queue {
     }
 
     public static boolean hasIncompleteMigrationMarker() throws SQLException {
-        try (Connection connection = openRegisteredConnection(resources(), true, false)) {
+        try (Connection connection = openRegisteredConnection(resources(), true, PoolUse.MIGRATION_CHECK)) {
             if (connection == null) {
                 throw new SQLException("Unable to open the database to inspect its migration marker");
             }
