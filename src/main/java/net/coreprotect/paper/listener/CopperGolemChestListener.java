@@ -103,36 +103,13 @@ public final class CopperGolemChestListener implements Listener {
         }
 
         Entity entity = event.getEntity();
-        if (gameEvent == GameEvent.CONTAINER_OPEN && entity != null && !(entity instanceof CopperGolem)) {
-            return;
-        }
-        // Hot-path: for CONTAINER_CLOSE without a CopperGolem entity, short-circuit when no golem has open/skip state
-        // (preserving CONTAINER_OPEN's findOpeningGolem() lookup when entity == null).
-        if (gameEvent == GameEvent.CONTAINER_CLOSE && !(entity instanceof CopperGolem)
-                && openInteractionIndexByContainerKey.isEmpty() && emptySkipGolemsByContainerKey.isEmpty()) {
-            return;
-        }
-        if (entity instanceof CopperGolem && !PaperAdapter.ADAPTER.isOwnedByCurrentRegion((CopperGolem) entity)) {
+        if (!shouldInspectContainerGameEvent(gameEvent, entity)) {
             return;
         }
 
         Location eventLocation = event.getLocation();
-        if (eventLocation == null || eventLocation.getWorld() == null
-                || !PaperAdapter.ADAPTER.isOwnedByCurrentRegion(eventLocation.getWorld(), eventLocation.getBlockX() >> 4, eventLocation.getBlockZ() >> 4)) {
-            return;
-        }
-
-        Config config = Config.getConfig(eventLocation.getWorld());
-        if (config == null || !config.CONTAINER_TRANSACTIONS) {
-            return;
-        }
-
-        Block eventBlock = eventLocation.getBlock();
-        if (!isChest(eventBlock.getType()) || !ownsPartnerHalfIfAny(eventBlock)) {
-            return;
-        }
-        BlockState blockState = PaperAdapter.ADAPTER.getBlockState(eventBlock, false);
-        if (!(blockState instanceof InventoryHolder)) {
+        BlockState blockState = resolveEventContainerState(eventLocation);
+        if (blockState == null) {
             return;
         }
 
@@ -141,32 +118,62 @@ public final class CopperGolemChestListener implements Listener {
             return;
         }
 
-        Material containerType = blockState.getType();
-
         long now = System.currentTimeMillis();
         cleanupOpenInteractions(now);
 
-        InventoryHolder inventoryHolder = (InventoryHolder) blockState;
+        dispatchContainerGameEvent(gameEvent, entity, eventLocation, containerLocation, blockState.getType(), (InventoryHolder) blockState, now);
+    }
+
+    private boolean shouldInspectContainerGameEvent(GameEvent gameEvent, Entity entity) {
+        if (entity instanceof CopperGolem) {
+            return PaperAdapter.ADAPTER.isOwnedByCurrentRegion((CopperGolem) entity);
+        }
+        if (gameEvent == GameEvent.CONTAINER_OPEN) {
+            return entity == null;
+        }
+        // Hot-path: for CONTAINER_CLOSE without a CopperGolem entity, short-circuit when no golem has open/skip state
+        // (preserving CONTAINER_OPEN's findOpeningGolem() lookup when entity == null).
+        return !openInteractionIndexByContainerKey.isEmpty() || !emptySkipGolemsByContainerKey.isEmpty();
+    }
+
+    private static BlockState resolveEventContainerState(Location eventLocation) {
+        if (eventLocation == null || eventLocation.getWorld() == null
+                || !PaperAdapter.ADAPTER.isOwnedByCurrentRegion(eventLocation.getWorld(), eventLocation.getBlockX() >> 4, eventLocation.getBlockZ() >> 4)) {
+            return null;
+        }
+
+        Config config = Config.getConfig(eventLocation.getWorld());
+        if (config == null || !config.CONTAINER_TRANSACTIONS) {
+            return null;
+        }
+
+        Block eventBlock = eventLocation.getBlock();
+        if (!isChest(eventBlock.getType()) || !ownsPartnerHalfIfAny(eventBlock)) {
+            return null;
+        }
+
+        BlockState blockState = PaperAdapter.ADAPTER.getBlockState(eventBlock, false);
+        return blockState instanceof InventoryHolder ? blockState : null;
+    }
+
+    private void dispatchContainerGameEvent(GameEvent gameEvent, Entity entity, Location eventLocation, Location containerLocation, Material containerType, InventoryHolder inventoryHolder, long now) {
         Inventory inventory = inventoryHolder.getInventory();
         Location canonicalLocation = getCanonicalContainerLocation(containerLocation, inventory);
         TransactionKey containerKey = TransactionKey.of(canonicalLocation);
 
         if (gameEvent == GameEvent.CONTAINER_OPEN) {
-            if (entity == null) {
-                entity = findOpeningGolem(eventLocation, inventory);
-                if (entity == null) {
-                    return;
-                }
+            Entity resolvedEntity = entity != null ? entity : findOpeningGolem(eventLocation, inventory);
+            if (resolvedEntity instanceof CopperGolem) {
+                handleContainerOpen((CopperGolem) resolvedEntity, canonicalLocation, containerKey, containerType, inventoryHolder, now);
             }
-            handleContainerOpen((CopperGolem) entity, canonicalLocation, containerKey, containerType, inventoryHolder, now);
+            return;
         }
-        else {
-            if (entity instanceof CopperGolem) {
-                handleContainerClose((CopperGolem) entity, canonicalLocation, containerKey, containerType, now);
-            }
-            else if (entity == null || openInteractionIndexByContainerKey.containsKey(containerKey)) {
-                handleContainerCloseWithoutEntity(containerKey, containerType, entity == null, now);
-            }
+
+        if (entity instanceof CopperGolem) {
+            handleContainerClose((CopperGolem) entity, canonicalLocation, containerKey, containerType, now);
+        }
+        else if (entity == null || openInteractionIndexByContainerKey.containsKey(containerKey)) {
+            handleContainerCloseWithoutEntity(containerKey, containerType, entity == null, now);
         }
     }
 
@@ -188,63 +195,91 @@ public final class CopperGolemChestListener implements Listener {
             return;
         }
 
-        Map<EquipmentSlot, EntityEquipmentChangedEvent.EquipmentChange> changes = event.getEquipmentChanges();
-        EntityEquipmentChangedEvent.EquipmentChange mainHandChange = changes == null ? null : changes.get(EquipmentSlot.HAND);
-        if (mainHandChange == null || Objects.equals(mainHandChange.oldItem(), mainHandChange.newItem())) {
+        EntityEquipmentChangedEvent.EquipmentChange mainHandChange = extractChangedMainHand(event);
+        if (mainHandChange == null) {
             return;
         }
 
         Location golemLocation = golem.getLocation();
-        if (golemLocation == null || golemLocation.getWorld() == null) {
-            return;
-        }
-
-        Config config = Config.getConfig(golemLocation.getWorld());
-        if (config == null || !config.CONTAINER_TRANSACTIONS || !FarmControlConfig.active().isCopperGolemTransactions()) {
+        if (golemLocation == null || !isCopperGolemTrackingEnabled(golemLocation.getWorld())) {
             return;
         }
 
         long now = System.currentTimeMillis();
         cleanupOpenInteractions(now);
+        handleEquipmentChangeForGolem(golem, golemLocation, isCopperChestPickupChange(mainHandChange), now);
+    }
 
+    private static EntityEquipmentChangedEvent.EquipmentChange extractChangedMainHand(EntityEquipmentChangedEvent event) {
+        Map<EquipmentSlot, EntityEquipmentChangedEvent.EquipmentChange> changes = event.getEquipmentChanges();
+        EntityEquipmentChangedEvent.EquipmentChange mainHandChange = changes == null ? null : changes.get(EquipmentSlot.HAND);
+        if (mainHandChange == null || Objects.equals(mainHandChange.oldItem(), mainHandChange.newItem())) {
+            return null;
+        }
+        return mainHandChange;
+    }
+
+    private static boolean isCopperGolemTrackingEnabled(World world) {
+        if (world == null) {
+            return false;
+        }
+        Config config = Config.getConfig(world);
+        return config != null && config.CONTAINER_TRANSACTIONS && FarmControlConfig.active().isCopperGolemTransactions();
+    }
+
+    private boolean isCopperChestPickupChange(EntityEquipmentChangedEvent.EquipmentChange mainHandChange) {
         ItemStack oldItem = mainHandChange.oldItem();
         ItemStack newItem = mainHandChange.newItem();
-        boolean isCopperPickup = isEmptyItem(oldItem) && !isEmptyItem(newItem) && newItem.getAmount() <= 16;
+        return isEmptyItem(oldItem) && !isEmptyItem(newItem) && newItem.getAmount() <= 16;
+    }
 
+    private void handleEquipmentChangeForGolem(CopperGolem golem, Location golemLocation, boolean isCopperPickup, long now) {
         UUID golemId = golem.getUniqueId();
         OpenInteraction interaction = openInteractions.get(golemId);
-        ResolvedCopperChestTarget resolvedTarget = null;
+        ResolvedCopperChestTarget overridingTarget = null;
         if (interaction != null) {
-            boolean expiredOrOutOfRange = now - interaction.openedAtMillis > OPEN_INTERACTION_TIMEOUT_MILLIS
-                    || !interaction.bounds.isWithinRange(golemLocation);
-            boolean overriddenByTarget = false;
+            boolean expiredOrOutOfRange = isInteractionExpiredOrOutOfRange(interaction, golemLocation, now);
             if (!expiredOrOutOfRange && isCopperPickup && isCopperChest(interaction.containerType) && interaction.heldMaterial == null) {
-                resolvedTarget = resolveInRangeCopperChestTarget(golemId, golemLocation, now);
-                overriddenByTarget = resolvedTarget != null
-                        && !interaction.bounds.containsKey(resolvedTarget.rawKey)
-                        && !interaction.bounds.containsKey(resolvedTarget.canonicalKey);
+                overridingTarget = resolveOverridingTarget(golemId, golemLocation, interaction, now);
             }
-            if (expiredOrOutOfRange || overriddenByTarget) {
-                if (openInteractions.remove(golemId, interaction)) {
-                    unindexInteraction(golemId, interaction);
-                }
-            }
-            else {
-                if (!isRecentlyClosed(new GolemContainerKey(golemId, interaction.containerKey), now)
-                        && interaction.probing.compareAndSet(false, true)) {
-                    scheduleCloseFinalize(golemId, interaction, true, 1);
-                }
+            if (!expiredOrOutOfRange && overridingTarget == null) {
+                probeInteractionOnEquipmentChange(golemId, interaction, now);
                 return;
             }
+            if (openInteractions.remove(golemId, interaction)) {
+                unindexInteraction(golemId, interaction);
+            }
         }
 
-        if (!isCopperPickup) {
-            return;
+        if (isCopperPickup) {
+            finalizeUntrackedPickupTarget(golem, golemId, golemLocation, overridingTarget, now);
         }
+    }
 
-        if (resolvedTarget == null) {
-            resolvedTarget = resolveInRangeCopperChestTarget(golemId, golemLocation, now);
+    private static boolean isInteractionExpiredOrOutOfRange(OpenInteraction interaction, Location golemLocation, long now) {
+        return now - interaction.openedAtMillis > OPEN_INTERACTION_TIMEOUT_MILLIS
+                || !interaction.bounds.isWithinRange(golemLocation);
+    }
+
+    private ResolvedCopperChestTarget resolveOverridingTarget(UUID golemId, Location golemLocation, OpenInteraction interaction, long now) {
+        ResolvedCopperChestTarget target = resolveInRangeCopperChestTarget(golemId, golemLocation, now);
+        if (target != null && !interaction.bounds.containsKey(target.rawKey) && !interaction.bounds.containsKey(target.canonicalKey)) {
+            return target;
         }
+        return null;
+    }
+
+    private void probeInteractionOnEquipmentChange(UUID golemId, OpenInteraction interaction, long now) {
+        if (!isRecentlyClosed(new GolemContainerKey(golemId, interaction.containerKey), now)
+                && interaction.probing.compareAndSet(false, true)) {
+            scheduleCloseFinalize(golemId, interaction, true, 1);
+        }
+    }
+
+    private void finalizeUntrackedPickupTarget(CopperGolem golem, UUID golemId, Location golemLocation, ResolvedCopperChestTarget preResolvedTarget, long now) {
+        ResolvedCopperChestTarget resolvedTarget = preResolvedTarget != null
+                ? preResolvedTarget
+                : resolveInRangeCopperChestTarget(golemId, golemLocation, now);
         if (resolvedTarget == null) {
             return;
         }
@@ -264,47 +299,12 @@ public final class CopperGolemChestListener implements Listener {
             return;
         }
 
-        InventoryHolder holder = PaperAdapter.ADAPTER.getHolder(inventory, false);
-        Location containerLocation = null;
-        Material containerType = null;
-        if (holder instanceof BlockState) {
-            BlockState state = (BlockState) holder;
-            containerLocation = state.getLocation();
-            containerType = state.getType();
-        }
-        else if (holder instanceof DoubleChest) {
-            DoubleChest doubleChest = (DoubleChest) holder;
-            containerLocation = doubleChest.getLocation();
-            if (doubleChest.getLeftSide() instanceof BlockState) {
-                BlockState leftSide = (BlockState) doubleChest.getLeftSide();
-                containerType = leftSide.getType();
-                if (containerLocation == null) {
-                    containerLocation = leftSide.getLocation();
-                }
-            }
-            else if (doubleChest.getRightSide() instanceof BlockState) {
-                BlockState rightSide = (BlockState) doubleChest.getRightSide();
-                containerType = rightSide.getType();
-                if (containerLocation == null) {
-                    containerLocation = rightSide.getLocation();
-                }
-            }
-            else {
-                containerType = Material.CHEST;
-            }
-        }
-
-        if (containerLocation == null || containerLocation.getWorld() == null || containerType == null
-                || !isChest(containerType) || isCopperChest(containerType)) {
+        SortContainerInfo containerInfo = resolveSortContainerInfo(PaperAdapter.ADAPTER.getHolder(inventory, false));
+        if (containerInfo == null || !isCopperGolemTrackingEnabled(containerInfo.location().getWorld())) {
             return;
         }
 
-        Config config = Config.getConfig(containerLocation.getWorld());
-        if (config == null || !config.CONTAINER_TRANSACTIONS || !FarmControlConfig.active().isCopperGolemTransactions()) {
-            return;
-        }
-
-        Location canonicalLocation = getCanonicalContainerLocation(containerLocation, inventory);
+        Location canonicalLocation = getCanonicalContainerLocation(containerInfo.location(), inventory);
         if (canonicalLocation == null || canonicalLocation.getWorld() == null) {
             return;
         }
@@ -316,7 +316,48 @@ public final class CopperGolemChestListener implements Listener {
 
         long now = System.currentTimeMillis();
         cleanupOpenInteractions(now);
+        recordSortBaselineInteraction(golem, inventory, canonicalLocation, containerInfo.type(), contents, heldStack, now);
+    }
 
+    private record SortContainerInfo(Location location, Material type) {
+    }
+
+    private static SortContainerInfo resolveSortContainerInfo(InventoryHolder holder) {
+        Location containerLocation = null;
+        Material containerType = null;
+        if (holder instanceof BlockState) {
+            BlockState state = (BlockState) holder;
+            containerLocation = state.getLocation();
+            containerType = state.getType();
+        }
+        else if (holder instanceof DoubleChest) {
+            DoubleChest doubleChest = (DoubleChest) holder;
+            containerLocation = doubleChest.getLocation();
+            BlockState sideState = resolveDoubleChestSideState(doubleChest);
+            containerType = sideState != null ? sideState.getType() : Material.CHEST;
+            if (containerLocation == null && sideState != null) {
+                containerLocation = sideState.getLocation();
+            }
+        }
+
+        if (containerLocation == null || containerLocation.getWorld() == null || containerType == null
+                || !isChest(containerType) || isCopperChest(containerType)) {
+            return null;
+        }
+        return new SortContainerInfo(containerLocation, containerType);
+    }
+
+    private static BlockState resolveDoubleChestSideState(DoubleChest doubleChest) {
+        if (doubleChest.getLeftSide() instanceof BlockState) {
+            return (BlockState) doubleChest.getLeftSide();
+        }
+        if (doubleChest.getRightSide() instanceof BlockState) {
+            return (BlockState) doubleChest.getRightSide();
+        }
+        return null;
+    }
+
+    private void recordSortBaselineInteraction(CopperGolem golem, Inventory inventory, Location canonicalLocation, Material containerType, ItemStack[] contents, ItemStack heldStack, long now) {
         UUID golemId = golem.getUniqueId();
         TransactionKey containerKey = TransactionKey.of(canonicalLocation);
         if (isRecentlyClosed(new GolemContainerKey(golemId, containerKey), now)) {
@@ -335,11 +376,15 @@ public final class CopperGolemChestListener implements Listener {
 
         ContainerBounds bounds = ContainerBounds.resolve(canonicalLocation, inventory);
         OpenInteraction interaction = new OpenInteraction(containerKey, canonicalLocation.clone(), bounds, containerType, baseline, HeldItemSnapshot.of(heldStack), now, golem);
+        registerOpenInteraction(golemId, interaction);
+    }
+
+    private void registerOpenInteraction(UUID golemId, OpenInteraction interaction) {
         OpenInteraction previous = openInteractions.put(golemId, interaction);
         if (previous != null) {
             unindexInteraction(golemId, previous);
         }
-        openInteractionIndexByContainerKey.compute(containerKey, (key, entries) -> {
+        openInteractionIndexByContainerKey.compute(interaction.containerKey, (key, entries) -> {
             Map<UUID, OpenInteraction> open = entries == null ? new ConcurrentHashMap<>() : entries;
             open.put(golemId, interaction);
             return open;
@@ -494,30 +539,13 @@ public final class CopperGolemChestListener implements Listener {
 
         HeldItemSnapshot held = getHeldItemSnapshot(golem);
         boolean isCopperChest = isCopperChest(containerType);
-        if (isCopperChest) {
-            if (held.stack != null) {
-                return;
-            }
-        }
-        else {
-            if (held.stack == null) {
-                return;
-            }
+        if (isCopperChest == (held.stack != null)) {
+            return;
         }
 
         UUID golemId = golem.getUniqueId();
         HeldItemSnapshot heldBefore = isCopperChest ? HeldItemSnapshot.EMPTY : held;
-        OpenInteraction existing = openInteractions.get(golemId);
-        if (existing != null && !existing.containerKey.equals(containerKey)) {
-            if (openInteractions.remove(golemId, existing)) {
-                unindexInteraction(golemId, existing);
-            }
-        }
-        else if (existing != null
-                && existing.containerKey.equals(containerKey)
-                && !existing.probing.get()
-                && existing.heldBefore.matchesSnapshot(heldBefore)
-                && nowMillis - existing.openedAtMillis <= SAME_TICK_OPEN_COALESCE_MILLIS) {
+        if (shouldCoalesceExistingOpen(golemId, containerKey, heldBefore, nowMillis)) {
             return;
         }
 
@@ -528,12 +556,7 @@ public final class CopperGolemChestListener implements Listener {
 
         if (isCopperChest) {
             if (isInventoryEmpty(contents)) {
-                recentClosedInteractions.remove(new GolemContainerKey(golemId, containerKey));
-                RecentEmptyCopperChestSkip previous = recentEmptyCopperChestSkips.put(golemId, new RecentEmptyCopperChestSkip(containerKey, nowMillis));
-                if (previous != null) {
-                    unindexEmptySkip(previous.containerKey, golemId);
-                }
-                indexEmptySkip(containerKey, golemId);
+                recordEmptyCopperChestSkip(golemId, containerKey, nowMillis);
                 return;
             }
         }
@@ -554,15 +577,32 @@ public final class CopperGolemChestListener implements Listener {
             unindexEmptySkip(removedSkip.containerKey, golemId);
         }
 
-        OpenInteraction previous = openInteractions.put(golemId, interaction);
-        if (previous != null) {
-            unindexInteraction(golemId, previous);
+        registerOpenInteraction(golemId, interaction);
+    }
+
+    private boolean shouldCoalesceExistingOpen(UUID golemId, TransactionKey containerKey, HeldItemSnapshot heldBefore, long nowMillis) {
+        OpenInteraction existing = openInteractions.get(golemId);
+        if (existing == null) {
+            return false;
         }
-        openInteractionIndexByContainerKey.compute(containerKey, (key, entries) -> {
-            Map<UUID, OpenInteraction> open = entries == null ? new ConcurrentHashMap<>() : entries;
-            open.put(golemId, interaction);
-            return open;
-        });
+        if (!existing.containerKey.equals(containerKey)) {
+            if (openInteractions.remove(golemId, existing)) {
+                unindexInteraction(golemId, existing);
+            }
+            return false;
+        }
+        return !existing.probing.get()
+                && existing.heldBefore.matchesSnapshot(heldBefore)
+                && nowMillis - existing.openedAtMillis <= SAME_TICK_OPEN_COALESCE_MILLIS;
+    }
+
+    private void recordEmptyCopperChestSkip(UUID golemId, TransactionKey containerKey, long nowMillis) {
+        recentClosedInteractions.remove(new GolemContainerKey(golemId, containerKey));
+        RecentEmptyCopperChestSkip previous = recentEmptyCopperChestSkips.put(golemId, new RecentEmptyCopperChestSkip(containerKey, nowMillis));
+        if (previous != null) {
+            unindexEmptySkip(previous.containerKey, golemId);
+        }
+        indexEmptySkip(containerKey, golemId);
     }
 
     private void unindexInteraction(UUID golemId, OpenInteraction interaction) {
@@ -677,56 +717,46 @@ public final class CopperGolemChestListener implements Listener {
         Scheduler.scheduleSyncDelayedTask(plugin, () -> finalizeUntrackedCopperChestClose(golem, containerLocation, containerType, attempt), containerLocation, (int) CLOSE_FINALIZE_DELAY_TICKS);
     }
 
+    private record ActiveContainerSnapshot(Material actualType, ItemStack[] contents) {
+    }
+
+    private static ActiveContainerSnapshot resolveActiveContainerSnapshot(Location location, Material expectedType) {
+        Block block = location.getBlock();
+        if (!ownsPartnerHalfIfAny(block)) {
+            return null;
+        }
+        BlockState blockState = PaperAdapter.ADAPTER.getBlockState(block, false);
+        if (!(blockState instanceof InventoryHolder) || !isCompatibleContainerType(expectedType, blockState.getType())) {
+            return null;
+        }
+        Inventory inventory = ((InventoryHolder) blockState).getInventory();
+        if (inventory == null) {
+            return null;
+        }
+        ItemStack[] currentContents = inventory.getContents();
+        return currentContents != null ? new ActiveContainerSnapshot(blockState.getType(), currentContents) : null;
+    }
+
     private void finalizeContainerClose(UUID golemId, OpenInteraction interaction, boolean probe, int attempt) {
         if (probe && openInteractions.get(golemId) != interaction) {
             return;
         }
 
         CopperGolem golem = getOwnedGolem(interaction.golem);
-        if (golem == null || PaperAdapter.ADAPTER == null) {
-            evictFailedProbe(golemId, interaction, probe);
-            return;
-        }
-        if (probe && !interaction.bounds.isWithinRange(golem.getLocation())) {
-            evictFailedProbe(golemId, interaction, true);
-            return;
-        }
-
-        Block block = interaction.location.getBlock();
-        if (!ownsPartnerHalfIfAny(block)) {
-            evictFailedProbe(golemId, interaction, probe);
-            return;
-        }
-        BlockState blockState = PaperAdapter.ADAPTER.getBlockState(block, false);
-        if (!isCompatibleContainerType(interaction.containerType, blockState.getType()) || !(blockState instanceof InventoryHolder)) {
+        if (golem == null || PaperAdapter.ADAPTER == null || (probe && !interaction.bounds.isWithinRange(golem.getLocation()))) {
             evictFailedProbe(golemId, interaction, probe);
             return;
         }
 
-        Inventory inventory = ((InventoryHolder) blockState).getInventory();
-        if (inventory == null) {
+        ActiveContainerSnapshot snapshot = resolveActiveContainerSnapshot(interaction.location, interaction.containerType);
+        if (snapshot == null) {
             evictFailedProbe(golemId, interaction, probe);
             return;
         }
 
-        ItemStack[] currentContents = inventory.getContents();
-        if (currentContents == null) {
-            evictFailedProbe(golemId, interaction, probe);
-            return;
-        }
-
-        boolean changed = hasInventoryChanged(interaction.baselineState, currentContents);
-        if (!changed || !isAttributableToGolem(golem, interaction, currentContents)) {
-            if (attempt < CLOSE_FINALIZE_MAX_ATTEMPTS) {
-                scheduleCloseFinalize(golemId, interaction, probe, attempt + 1);
-            }
-            else if (System.currentTimeMillis() - interaction.openedAtMillis > OPEN_INTERACTION_TIMEOUT_MILLIS
-                    || (probe && !hasMatchingHeldItem(golem, interaction))) {
-                evictFailedProbe(golemId, interaction, probe);
-            }
-            else {
-                interaction.probing.set(false);
-            }
+        ItemStack[] currentContents = snapshot.contents();
+        if (!hasInventoryChanged(interaction.baselineState, currentContents) || !isAttributableToGolem(golem, interaction, currentContents)) {
+            handleUnattributableCloseAttempt(golemId, golem, interaction, probe, attempt);
             return;
         }
 
@@ -736,12 +766,29 @@ public final class CopperGolemChestListener implements Listener {
             return;
         }
 
+        commitContainerCloseSnapshot(golemId, interaction, snapshot.actualType(), effectiveBaseline, currentContents, probe);
+    }
+
+    private void handleUnattributableCloseAttempt(UUID golemId, CopperGolem golem, OpenInteraction interaction, boolean probe, int attempt) {
+        if (attempt < CLOSE_FINALIZE_MAX_ATTEMPTS) {
+            scheduleCloseFinalize(golemId, interaction, probe, attempt + 1);
+        }
+        else if (System.currentTimeMillis() - interaction.openedAtMillis > OPEN_INTERACTION_TIMEOUT_MILLIS
+                || (probe && !hasMatchingHeldItem(golem, interaction))) {
+            evictFailedProbe(golemId, interaction, probe);
+        }
+        else {
+            interaction.probing.set(false);
+        }
+    }
+
+    private void commitContainerCloseSnapshot(UUID golemId, OpenInteraction interaction, Material actualType, ItemStack[] effectiveBaseline, ItemStack[] currentContents, boolean probe) {
         if (!probe || openInteractions.remove(golemId, interaction)) {
             if (probe) {
                 unindexInteraction(golemId, interaction);
                 recentClosedInteractions.put(new GolemContainerKey(golemId, interaction.containerKey), System.currentTimeMillis());
             }
-            InventoryChangeListener.queueContainerSnapshots(USERNAME, interaction.location, blockState.getType(), effectiveBaseline, currentContents);
+            InventoryChangeListener.queueContainerSnapshots(USERNAME, interaction.location, actualType, effectiveBaseline, currentContents);
             updateOtherBaselines(interaction, currentContents);
         }
     }
@@ -780,43 +827,28 @@ public final class CopperGolemChestListener implements Listener {
         }
 
         ItemStack heldNowStack = getHeldItemStack(golem);
-        if (isEmptyItem(heldNowStack) || heldNowStack == null || heldNowStack.getAmount() <= 0) {
+        if (isEmptyItem(heldNowStack)) {
             if (attempt < CLOSE_FALLBACK_MAX_ATTEMPTS) {
                 scheduleUntrackedCopperChestCloseFinalize(reference, containerLocation, containerType, attempt + 1);
             }
             return;
         }
 
-        int heldAmount = heldNowStack.getAmount();
-        if (heldAmount > 16) {
+        if (heldNowStack.getAmount() > 16) {
             return;
         }
 
-        Block containerBlock = containerLocation.getBlock();
-        if (!ownsPartnerHalfIfAny(containerBlock)) {
-            return;
-        }
-        BlockState blockState = PaperAdapter.ADAPTER.getBlockState(containerBlock, false);
-        if (!(blockState instanceof InventoryHolder) || !isCopperChest(blockState.getType())) {
+        ActiveContainerSnapshot snapshot = resolveActiveContainerSnapshot(containerLocation, containerType);
+        if (snapshot == null) {
             return;
         }
 
-        Inventory inventory = ((InventoryHolder) blockState).getInventory();
-        if (inventory == null) {
-            return;
-        }
-
-        ItemStack[] currentContents = inventory.getContents();
-        if (currentContents == null) {
-            return;
-        }
-
-        ItemStack[] baselineCandidate = reconstructCopperChestBaseline(currentContents, heldNowStack);
+        ItemStack[] baselineCandidate = reconstructCopperChestBaseline(snapshot.contents(), heldNowStack);
         if (baselineCandidate == null) {
             return;
         }
 
-        InventoryChangeListener.queueContainerSnapshots(USERNAME, containerLocation, blockState.getType(), baselineCandidate, currentContents);
+        InventoryChangeListener.queueContainerSnapshots(USERNAME, containerLocation, snapshot.actualType(), baselineCandidate, snapshot.contents());
     }
 
     private boolean isAttributableToGolem(CopperGolem golem, OpenInteraction interaction, ItemStack[] currentContents) {
@@ -894,7 +926,7 @@ public final class CopperGolemChestListener implements Listener {
     }
 
     private ItemStack[] reconstructCopperChestBaseline(ItemStack[] currentContents, ItemStack heldNowStack) {
-        if (currentContents == null || heldNowStack == null || isEmptyItem(heldNowStack) || heldNowStack.getAmount() <= 0) {
+        if (currentContents == null || isEmptyItem(heldNowStack)) {
             return null;
         }
 
@@ -904,29 +936,32 @@ public final class CopperGolemChestListener implements Listener {
         }
 
         int addAmount = heldNowStack.getAmount();
-        int remaining = addAmount;
         int rawMaxStack = heldNowStack.getMaxStackSize();
         int maxStack = rawMaxStack > 0 ? rawMaxStack : Math.max(addAmount, 64);
 
+        int remaining = addToSimilarBaselineSlots(baseline, heldNowStack, addAmount, maxStack);
+        remaining = addToEmptyBaselineSlots(baseline, heldNowStack, remaining, maxStack);
+        return remaining == 0 ? baseline : null;
+    }
+
+    private int addToSimilarBaselineSlots(ItemStack[] baseline, ItemStack heldNowStack, int remaining, int maxStack) {
         for (int i = 0; i < baseline.length && remaining > 0; i++) {
             ItemStack item = baseline[i];
-            if (isEmptyItem(item)) {
-                continue;
-            }
-            if (item.isSimilar(heldNowStack)) {
+            if (!isEmptyItem(item) && item.isSimilar(heldNowStack)) {
                 int available = maxStack - item.getAmount();
-                if (available <= 0) {
-                    continue;
+                if (available > 0) {
+                    int toAdd = Math.min(remaining, available);
+                    item.setAmount(item.getAmount() + toAdd);
+                    remaining -= toAdd;
                 }
-                int toAdd = Math.min(remaining, available);
-                item.setAmount(item.getAmount() + toAdd);
-                remaining -= toAdd;
             }
         }
+        return remaining;
+    }
 
+    private int addToEmptyBaselineSlots(ItemStack[] baseline, ItemStack heldNowStack, int remaining, int maxStack) {
         for (int i = 0; i < baseline.length && remaining > 0; i++) {
-            ItemStack item = baseline[i];
-            if (isEmptyItem(item)) {
+            if (isEmptyItem(baseline[i])) {
                 int toAdd = Math.min(remaining, maxStack);
                 ItemStack placed = heldNowStack.clone();
                 placed.setAmount(toAdd);
@@ -934,8 +969,7 @@ public final class CopperGolemChestListener implements Listener {
                 remaining -= toAdd;
             }
         }
-
-        return remaining == 0 ? baseline : null;
+        return remaining;
     }
 
     private ItemStack[] reconstructChestDepositBaseline(ItemStack[] currentContents, ItemStack depositedPrototype, int depositedAmount) {
@@ -1175,53 +1209,69 @@ public final class CopperGolemChestListener implements Listener {
 
         private static ContainerBounds resolve(Location fallbackLocation, Inventory inventory) {
             UUID worldId = fallbackLocation.getWorld().getUID();
-            int minX = fallbackLocation.getBlockX();
-            int maxX = minX;
+            int x = fallbackLocation.getBlockX();
             int y = fallbackLocation.getBlockY();
-            int minZ = fallbackLocation.getBlockZ();
-            int maxZ = minZ;
+            int z = fallbackLocation.getBlockZ();
+            ContainerBounds bounds = new ContainerBounds(worldId, x, x, y, z, z);
 
-            if (PaperAdapter.ADAPTER != null && inventory != null) {
-                InventoryHolder holder = PaperAdapter.ADAPTER.getHolder(inventory, false);
-                if (holder instanceof DoubleChest) {
-                    DoubleChest doubleChest = (DoubleChest) holder;
-                    if (doubleChest.getLeftSide() instanceof BlockState) {
-                        Location leftLoc = ((BlockState) doubleChest.getLeftSide()).getLocation();
-                        if (leftLoc != null && leftLoc.getWorld() != null && worldId.equals(leftLoc.getWorld().getUID())) {
-                            minX = Math.min(minX, leftLoc.getBlockX());
-                            maxX = Math.max(maxX, leftLoc.getBlockX());
-                            minZ = Math.min(minZ, leftLoc.getBlockZ());
-                            maxZ = Math.max(maxZ, leftLoc.getBlockZ());
-                        }
-                    }
-                    if (doubleChest.getRightSide() instanceof BlockState) {
-                        Location rightLoc = ((BlockState) doubleChest.getRightSide()).getLocation();
-                        if (rightLoc != null && rightLoc.getWorld() != null && worldId.equals(rightLoc.getWorld().getUID())) {
-                            minX = Math.min(minX, rightLoc.getBlockX());
-                            maxX = Math.max(maxX, rightLoc.getBlockX());
-                            minZ = Math.min(minZ, rightLoc.getBlockZ());
-                            maxZ = Math.max(maxZ, rightLoc.getBlockZ());
-                        }
-                    }
-                    if (minX == maxX && minZ == maxZ) {
-                        Location dcLoc = doubleChest.getLocation();
-                        if (dcLoc != null) {
-                            if (Math.abs(dcLoc.getX() - Math.floor(dcLoc.getX()) - 0.5) < 0.01) {
-                                int baseX = (int) Math.floor(dcLoc.getX());
-                                minX = Math.min(minX, baseX);
-                                maxX = Math.max(maxX, baseX + 1);
-                            }
-                            if (Math.abs(dcLoc.getZ() - Math.floor(dcLoc.getZ()) - 0.5) < 0.01) {
-                                int baseZ = (int) Math.floor(dcLoc.getZ());
-                                minZ = Math.min(minZ, baseZ);
-                                maxZ = Math.max(maxZ, baseZ + 1);
-                            }
-                        }
-                    }
-                }
+            if (PaperAdapter.ADAPTER == null || inventory == null) {
+                return bounds;
             }
+            InventoryHolder holder = PaperAdapter.ADAPTER.getHolder(inventory, false);
+            if (!(holder instanceof DoubleChest)) {
+                return bounds;
+            }
+            return bounds.expandForDoubleChest((DoubleChest) holder);
+        }
 
-            return new ContainerBounds(worldId, minX, maxX, y, minZ, maxZ);
+        private ContainerBounds expandForDoubleChest(DoubleChest doubleChest) {
+            ContainerBounds expanded = expandWithSide(doubleChest.getLeftSide()).expandWithSide(doubleChest.getRightSide());
+            if (expanded.minX == expanded.maxX && expanded.minZ == expanded.maxZ) {
+                return expanded.expandWithMidpoint(doubleChest.getLocation());
+            }
+            return expanded;
+        }
+
+        private ContainerBounds expandWithSide(InventoryHolder side) {
+            if (!(side instanceof BlockState)) {
+                return this;
+            }
+            Location sideLoc = ((BlockState) side).getLocation();
+            if (sideLoc == null || sideLoc.getWorld() == null || !worldId.equals(sideLoc.getWorld().getUID())) {
+                return this;
+            }
+            return new ContainerBounds(
+                    worldId,
+                    Math.min(minX, sideLoc.getBlockX()),
+                    Math.max(maxX, sideLoc.getBlockX()),
+                    y,
+                    Math.min(minZ, sideLoc.getBlockZ()),
+                    Math.max(maxZ, sideLoc.getBlockZ()));
+        }
+
+        private ContainerBounds expandWithMidpoint(Location dcLoc) {
+            if (dcLoc == null) {
+                return this;
+            }
+            int nextMinX = minX;
+            int nextMaxX = maxX;
+            int nextMinZ = minZ;
+            int nextMaxZ = maxZ;
+            if (isHalfBlockCoordinate(dcLoc.getX())) {
+                int baseX = (int) Math.floor(dcLoc.getX());
+                nextMinX = Math.min(nextMinX, baseX);
+                nextMaxX = Math.max(nextMaxX, baseX + 1);
+            }
+            if (isHalfBlockCoordinate(dcLoc.getZ())) {
+                int baseZ = (int) Math.floor(dcLoc.getZ());
+                nextMinZ = Math.min(nextMinZ, baseZ);
+                nextMaxZ = Math.max(nextMaxZ, baseZ + 1);
+            }
+            return new ContainerBounds(worldId, nextMinX, nextMaxX, y, nextMinZ, nextMaxZ);
+        }
+
+        private static boolean isHalfBlockCoordinate(double value) {
+            return Math.abs(value - Math.floor(value) - 0.5) < 0.01;
         }
 
         private boolean containsKey(TransactionKey key) {

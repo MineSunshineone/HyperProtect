@@ -37,6 +37,7 @@ import net.coreprotect.utility.Color;
 import net.coreprotect.utility.EntitySpawnSession;
 import net.coreprotect.utility.ErrorReporter;
 
+import top.minesunshineone.hyperprotect.farm.RuntimeFarmControl;
 import top.minesunshineone.hyperprotect.runtime.LeasedConnection;
 
 /**
@@ -62,6 +63,7 @@ public final class CoreProtectRuntime {
     private final ConsumerState consumerState;
     private final EntitySpawnSession entitySession = new EntitySpawnSession();
     private volatile RuntimeCaches caches;
+    private volatile RuntimeFarmControl farmControl = new RuntimeFarmControl();
 
     private final Object operationMonitor = new Object();
     private final RuntimeReload reloads;
@@ -308,6 +310,10 @@ public final class CoreProtectRuntime {
         return entitySession;
     }
 
+    public RuntimeFarmControl farmControl() {
+        return farmControl;
+    }
+
     public RuntimeCaches initializedCaches() {
         return caches;
     }
@@ -454,6 +460,7 @@ public final class CoreProtectRuntime {
 
     public void resetForTests() {
         entitySession.reset();
+        farmControl = new RuntimeFarmControl();
         caches = null;
         synchronized (operationMonitor) {
             commandState = new RuntimeCommandState();

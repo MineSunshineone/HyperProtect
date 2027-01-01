@@ -117,7 +117,6 @@ final class ContainerTransactionDispatcher {
             // Fix B2 & B5: route all automated machine container sources (#hopper/#dropper/#dispenser/#copper_golem/#crafter/#furnace)
             // through 45s net-delta coalescing & hot-state VALUABLE_ONLY governance!
             if (MachineContainerCoalescer.isCoalescedMachineActor(user) && !ConfigHandler.shutdownDrainRunning) {
-                InventoryChangeListener.wireCoalescerSinks();
                 if (MachineContainerCoalescer.active().recordBlockDelta(user, location, type, before, after)) {
                     return;
                 }

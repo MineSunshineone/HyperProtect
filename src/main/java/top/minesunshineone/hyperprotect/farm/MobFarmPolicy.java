@@ -28,18 +28,24 @@ final class MobFarmPolicy {
      * Zero-false-positive entity protection check (Paper/Folia 1.21.1–26.4 safe).
      */
     static boolean isProtectedEntity(Entity entity, FarmControlConfig cfg) {
-        if (entity == null || entity instanceof Player) {
+        if (isProtectedInherentIdentity(entity) || isProtectedOwnedOrPlayerBound(entity)) {
             return true;
         }
-        if (hasCustomName(entity)) {
+        boolean checkEquipment = (cfg == null || cfg.isProtectEquippedMobs());
+        return checkEquipment && entity instanceof LivingEntity living && hasProtectedEquipment(living, cfg);
+    }
+
+    private static boolean isProtectedInherentIdentity(Entity entity) {
+        if (entity == null || entity instanceof Player || hasCustomName(entity)) {
             return true;
         }
         if (isProtectedEntityTypeName(safeEntityTypeName(entity))) {
             return true;
         }
-        if (entity instanceof AbstractVillager || entity instanceof AbstractHorse) {
-            return true;
-        }
+        return entity instanceof AbstractVillager || entity instanceof AbstractHorse;
+    }
+
+    private static boolean isProtectedOwnedOrPlayerBound(Entity entity) {
         if (entity instanceof Tameable tameable && safeIsTamed(tameable)) {
             return true;
         }
@@ -52,13 +58,7 @@ final class MobFarmPolicy {
         if (entity instanceof LivingEntity living && safeIsLeashed(living)) {
             return true;
         }
-        if (entity instanceof org.bukkit.entity.Pig pig && safeHasSaddle(pig)) {
-            return true;
-        }
-        if ((cfg == null || cfg.isProtectEquippedMobs()) && entity instanceof LivingEntity living && hasProtectedEquipment(living, cfg)) {
-            return true;
-        }
-        return false;
+        return entity instanceof org.bukkit.entity.Pig pig && safeHasSaddle(pig);
     }
 
     private static boolean safeIsLeashed(LivingEntity living) {
@@ -466,10 +466,13 @@ final class MobFarmPolicy {
             return false;
         }
         // Vanilla sets dropChance = 2.0f (> 1.0f) when a mob picks up a player-dropped item
-        if (dropChance > 1.0f) {
+        if (dropChance > 1.0f || isProtectedGearMaterial(item.getType(), cfg, isHelmet)) {
             return true;
         }
-        Material mat = item.getType();
+        return hasDisplayNameOrLore(item);
+    }
+
+    private static boolean isProtectedGearMaterial(Material mat, FarmControlConfig cfg, boolean isHelmet) {
         if (cfg != null && cfg.isValuableItemMaterial(mat)) {
             return true;
         }
@@ -477,18 +480,18 @@ final class MobFarmPolicy {
         if (name.startsWith("DIAMOND_") || name.startsWith("NETHERITE_")) {
             return true;
         }
-        if (isHelmet && ("CARVED_PUMPKIN".equals(name) || name.endsWith("_HEAD") || name.endsWith("_SKULL"))) {
-            return true;
-        }
+        return isHelmet && ("CARVED_PUMPKIN".equals(name) || name.endsWith("_HEAD") || name.endsWith("_SKULL"));
+    }
+
+    private static boolean hasDisplayNameOrLore(ItemStack item) {
         try {
             if (item.hasItemMeta()) {
                 ItemMeta meta = item.getItemMeta();
-                if (meta != null && (meta.hasDisplayName() || meta.hasLore())) {
-                    return true;
-                }
+                return meta != null && (meta.hasDisplayName() || meta.hasLore());
             }
         }
         catch (Throwable ignored) {
+            // Mock or broken item stacks fall back to false
         }
         return false;
     }

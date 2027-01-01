@@ -1,9 +1,7 @@
 package top.minesunshineone.hyperprotect.farm;
 
-import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -13,6 +11,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
@@ -24,15 +23,15 @@ import org.bukkit.entity.EntityType;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.ItemMeta;
 
-import top.minesunshineone.hyperprotect.farm.FarmControlEngine.Decision;
-import net.coreprotect.utility.BlockUtils;
 import net.coreprotect.utility.ChestTool;
 import net.coreprotect.utility.ErrorReporter;
 import net.coreprotect.utility.HopperTransactionUtils;
 import net.coreprotect.utility.WorldUtils;
 
+import top.minesunshineone.hyperprotect.farm.FarmControlEngine.Decision;
+
 /**
- * 45-second net-delta coalescer for automated machine container transactions
+ * Windowed net-delta coalescer for automated machine container transactions
  * ({@code #hopper}, {@code #dropper}, {@code #dispenser}, {@code #copper_golem},
  * {@code #crafter}, {@code #furnace}) covering both block containers and entity containers.
  *
@@ -57,18 +56,15 @@ public final class MachineContainerCoalescer {
         void emit(String actor, UUID entityUuid, EntityType entityType, Location location, ItemStack[] before, ItemStack[] after);
     }
 
-    private static volatile MachineContainerCoalescer ACTIVE = new MachineContainerCoalescer(
-            FarmControlEngine::active, System::currentTimeMillis);
-
-    private final java.util.function.Supplier<FarmControlEngine> engine;
+    private final Supplier<FarmControlEngine> engine;
     private final LongSupplier clockMillis;
 
-    // Synchronized access-ordered LinkedHashMap gives O(1) oldest-entry eviction without extra structures
-    private final LinkedHashMap<BlockBucketKey, BlockBucket> blockBuckets = new LinkedHashMap<>(256, 0.75f, false);
-    private final LinkedHashMap<EntityBucketKey, EntityBucket> entityBuckets = new LinkedHashMap<>(128, 0.75f, false);
+    // Insertion-ordered LinkedHashMap gives O(1) oldest-entry eviction without extra structures
+    private final LinkedHashMap<BlockBucketKey, MachineBucket> blockBuckets = new LinkedHashMap<>(256, 0.75f, false);
+    private final LinkedHashMap<EntityBucketKey, MachineBucket> entityBuckets = new LinkedHashMap<>(128, 0.75f, false);
     // Long-window hot bulk summary buckets (COALESCE mode: merges bulk commodities into single x9999 rows)
-    private final LinkedHashMap<BlockBucketKey, BlockBucket> hotBulkBlockBuckets = new LinkedHashMap<>(128, 0.75f, false);
-    private final LinkedHashMap<EntityBucketKey, EntityBucket> hotBulkEntityBuckets = new LinkedHashMap<>(64, 0.75f, false);
+    private final LinkedHashMap<BlockBucketKey, MachineBucket> hotBulkBlockBuckets = new LinkedHashMap<>(128, 0.75f, false);
+    private final LinkedHashMap<EntityBucketKey, MachineBucket> hotBulkEntityBuckets = new LinkedHashMap<>(64, 0.75f, false);
 
     private static final List<String> MACHINE_ACTORS = List.of("#hopper", "#dropper", "#dispenser", "#copper_golem", "#crafter", "#furnace");
     // Monotonic sequence numbers shared safely across normal and hot-bulk bucket maps
@@ -88,17 +84,17 @@ public final class MachineContainerCoalescer {
         Objects.requireNonNull(engine, "engine");
     }
 
-    private MachineContainerCoalescer(java.util.function.Supplier<FarmControlEngine> engine, LongSupplier clockMillis) {
+    MachineContainerCoalescer(Supplier<FarmControlEngine> engine, LongSupplier clockMillis) {
         this.engine = engine;
         this.clockMillis = Objects.requireNonNull(clockMillis, "clockMillis");
     }
 
     public static MachineContainerCoalescer active() {
-        return ACTIVE;
+        return RuntimeFarmControl.active().coalescer();
     }
 
     public static void setActive(MachineContainerCoalescer coalescer) {
-        ACTIVE = Objects.requireNonNull(coalescer, "coalescer");
+        RuntimeFarmControl.active().setCoalescer(coalescer);
     }
 
     public void setSinks(BlockContainerSink blockSink, EntityContainerSink entitySink) {
@@ -135,10 +131,26 @@ public final class MachineContainerCoalescer {
         return recordBlockDelta(actor, location, containerType, before, after, false);
     }
 
+    private static boolean isValidSnapshotPair(String actor, World world, ItemStack[] before, ItemStack[] after) {
+        return isCoalescedMachineActor(actor) && world != null && before != null && after != null;
+    }
+
+    private static <K, V> V evictOldestIfFull(LinkedHashMap<K, V> map, int maxCapacity) {
+        if (map.size() < maxCapacity) {
+            return null;
+        }
+        return map.pollFirstEntry().getValue();
+    }
+
+    private boolean shouldFlushImmediate(long totalAbsDelta, long createdAtMillis, long now, FarmControlConfig cfg) {
+        return totalAbsDelta >= cfg.getContainerCoalescingMaxStackPerBatch()
+                || (now - createdAtMillis) >= windowMillis(cfg);
+    }
+
     public boolean recordBlockDelta(String actor, Location location, Material containerType, ItemStack[] before, ItemStack[] after, boolean bypassActorSwitch) {
         FarmControlConfig cfg = engine.get().config();
         World world = safeWorld(location);
-        if (!isCoalescedMachineActor(actor) || world == null || before == null || after == null) {
+        if (!isValidSnapshotPair(actor, world, before, after)) {
             return false;
         }
         if (!cfg.isContainerCoalescingEnabled()) {
@@ -162,36 +174,27 @@ public final class MachineContainerCoalescer {
         int bz = location.getBlockZ();
         BlockBucketKey key = new BlockBucketKey(world.getUID(), bx, by, bz, actor);
 
-        BlockBucket toFlush = null;
-        BlockBucket evicted = null;
+        MachineBucket toFlush = null;
+        MachineBucket evicted = null;
         synchronized (blockBuckets) {
-            BlockBucket bucket = blockBuckets.get(key);
+            MachineBucket bucket = blockBuckets.get(key);
             if (bucket == null) {
-                if (blockBuckets.size() >= cfg.getContainerCoalescingMaxActiveContainers()) {
-                    Iterator<Map.Entry<BlockBucketKey, BlockBucket>> it = blockBuckets.entrySet().iterator();
-                    if (it.hasNext()) {
-                        evicted = it.next().getValue();
-                        it.remove();
-                    }
-                }
-                bucket = new BlockBucket(actor, world.getUID(), world, world.getName(), bx, by, bz,
-                        containerType == null ? Material.CHEST : containerType, now);
-                bucket.sequence = blockSequence.getAndIncrement();
+                evicted = evictOldestIfFull(blockBuckets, cfg.getContainerCoalescingMaxActiveContainers());
+                bucket = MachineBucket.block(actor, containerType, world, bx, by, bz, now, blockSequence.getAndIncrement());
                 blockBuckets.put(key, bucket);
             }
             bucket.merge(deltas, now);
-            if (bucket.totalAbsDelta >= cfg.getContainerCoalescingMaxStackPerBatch()
-                    || (now - bucket.createdAtMillis) >= windowMillis(cfg)) {
+            if (shouldFlushImmediate(bucket.totalAbsDelta, bucket.createdAtMillis, now, cfg)) {
                 blockBuckets.remove(key);
                 toFlush = bucket;
             }
         }
 
         if (evicted != null) {
-            emitBlockBucket(evicted);
+            emit(evicted);
         }
         if (toFlush != null) {
-            emitBlockBucket(toFlush);
+            emit(toFlush);
         }
         return true;
     }
@@ -206,8 +209,7 @@ public final class MachineContainerCoalescer {
     public boolean recordEntityDelta(String actor, UUID entityUuid, EntityType entityType, Location location, ItemStack[] before, ItemStack[] after, boolean bypassActorSwitch) {
         FarmControlConfig cfg = engine.get().config();
         World world = safeWorld(location);
-        if (!isCoalescedMachineActor(actor)
-                || entityUuid == null || world == null || before == null || after == null) {
+        if (entityUuid == null || !isValidSnapshotPair(actor, world, before, after)) {
             return false;
         }
         if (!cfg.isContainerCoalescingEnabled()) {
@@ -227,39 +229,31 @@ public final class MachineContainerCoalescer {
         long now = clockMillis.getAsLong();
         EntityBucketKey key = new EntityBucketKey(entityUuid, actor);
 
-        EntityBucket toFlush = null;
-        EntityBucket evicted = null;
+        MachineBucket toFlush = null;
+        MachineBucket evicted = null;
         synchronized (entityBuckets) {
-            EntityBucket bucket = entityBuckets.get(key);
+            MachineBucket bucket = entityBuckets.get(key);
             if (bucket == null) {
                 int maxEntities = Math.max(512, cfg.getContainerCoalescingMaxActiveContainers() / 2);
-                if (entityBuckets.size() >= maxEntities) {
-                    Iterator<Map.Entry<EntityBucketKey, EntityBucket>> it = entityBuckets.entrySet().iterator();
-                    if (it.hasNext()) {
-                        evicted = it.next().getValue();
-                        it.remove();
-                    }
-                }
-                bucket = new EntityBucket(actor, entityUuid, entityType, location, world.getName(), now);
-                bucket.sequence = entitySequence.getAndIncrement();
+                evicted = evictOldestIfFull(entityBuckets, maxEntities);
+                bucket = MachineBucket.entity(actor, entityUuid, entityType, world, location, now, entitySequence.getAndIncrement());
                 entityBuckets.put(key, bucket);
             }
             else {
-                bucket.updateLocation(location);
+                bucket.move(world, location);
             }
             bucket.merge(deltas, now);
-            if (bucket.totalAbsDelta >= cfg.getContainerCoalescingMaxStackPerBatch()
-                    || (now - bucket.createdAtMillis) >= windowMillis(cfg)) {
+            if (shouldFlushImmediate(bucket.totalAbsDelta, bucket.createdAtMillis, now, cfg)) {
                 entityBuckets.remove(key);
                 toFlush = bucket;
             }
         }
 
         if (evicted != null) {
-            emitEntityBucket(evicted);
+            emit(evicted);
         }
         if (toFlush != null) {
-            emitEntityBucket(toFlush);
+            emit(toFlush);
         }
         return true;
     }
@@ -272,184 +266,80 @@ public final class MachineContainerCoalescer {
         FarmControlConfig cfg = engine.get().config();
         refreshAutoWindow(cfg, now);
         long windowMillis = windowMillis(cfg);
-        int[] flushed = { 0 };
-
-        Set<BlockCoord> expiredBlockCoords = new LinkedHashSet<>();
-        synchronized (blockBuckets) {
-            for (BlockBucket bucket : blockBuckets.values()) {
-                if ((now - bucket.createdAtMillis) >= windowMillis) {
-                    expiredBlockCoords.add(new BlockCoord(bucket.worldUid, bucket.x, bucket.y, bucket.z));
-                }
-                else {
-                    // Insertion order guarantees subsequent entries are newer
-                    break;
-                }
-            }
-        }
-        for (BlockCoord coord : expiredBlockCoords) {
-            try {
-                HopperTransactionUtils.synchronizeLocation(coord.worldUid(), coord.x(), coord.y(), coord.z(), () -> {
-                    List<BlockBucket> ready = takeExpiredBlocksAt(blockBuckets, coord, now, windowMillis);
-                    flushed[0] += ready.size();
-                    for (BlockBucket b : ready) {
-                        safeEmitBlockBucket(b, false);
-                    }
-                });
-            }
-            catch (Throwable t) {
-                ErrorReporter.report(t);
-            }
-        }
-
-        List<EntityBucket> readyEntities = new ArrayList<>();
-        synchronized (entityBuckets) {
-            Iterator<Map.Entry<EntityBucketKey, EntityBucket>> it = entityBuckets.entrySet().iterator();
-            while (it.hasNext()) {
-                EntityBucket bucket = it.next().getValue();
-                if ((now - bucket.createdAtMillis) >= windowMillis) {
-                    readyEntities.add(bucket);
-                    it.remove();
-                }
-                else {
-                    break;
-                }
-            }
-        }
-        flushed[0] += readyEntities.size();
-        for (EntityBucket b : readyEntities) {
-            safeEmitEntityBucket(b, false);
-        }
-
         long hotMaxWindowMillis = hotWindowMillis(cfg);
-        long hotIdleWindowMillis = windowMillis; // flush promptly once a farm truly stops (e.g. stopped at 7000)
-        Set<BlockCoord> expiredHotCoords = new LinkedHashSet<>();
-        synchronized (hotBulkBlockBuckets) {
-            for (Map.Entry<BlockBucketKey, BlockBucket> entry : hotBulkBlockBuckets.entrySet()) {
-                BlockBucket bucket = entry.getValue();
-                boolean maxAgeReached = (now - bucket.createdAtMillis) >= hotMaxWindowMillis;
-                boolean trulyIdle = (now - bucket.lastUpdatedMillis) >= hotIdleWindowMillis
-                        && !hasPendingNormalBlockBucket(entry.getKey());
-                if (maxAgeReached || trulyIdle) {
-                    expiredHotCoords.add(new BlockCoord(bucket.worldUid, bucket.x, bucket.y, bucket.z));
-                }
+
+        Expiry normal = new Expiry(now, windowMillis, 0L);
+        Expiry hot = new Expiry(now, hotMaxWindowMillis, windowMillis);
+        return flushExpiredBlocks(normal) + flushExpiredEntities(normal)
+                + flushExpiredBlocks(hot) + flushExpiredEntities(hot);
+    }
+
+    private record Expiry(long now, long maxAge, long idle) {
+        boolean hot() { return idle > 0L; }
+
+        <K> boolean due(K key, MachineBucket bucket, Map<K, MachineBucket> normal) {
+            if (now - bucket.createdAtMillis >= maxAge) return true;
+            if (!hot() || now - bucket.lastUpdatedMillis < idle) return false;
+            synchronized (normal) {
+                return !normal.containsKey(key);
             }
         }
-        for (BlockCoord coord : expiredHotCoords) {
+    }
+
+    private int flushExpiredBlocks(Expiry expiry) {
+        var buckets = expiry.hot() ? hotBulkBlockBuckets : blockBuckets;
+        Set<BlockCoord> coords = new LinkedHashSet<>();
+        synchronized (buckets) {
+            for (var entry : buckets.entrySet()) {
+                BlockBucketKey key = entry.getKey();
+                if (expiry.due(key, entry.getValue(), blockBuckets)) {
+                    coords.add(new BlockCoord(key.worldUid(), key.x(), key.y(), key.z()));
+                }
+                else if (!expiry.hot()) break;
+            }
+        }
+        int[] flushed = { 0 };
+        for (BlockCoord coord : coords) {
             try {
                 HopperTransactionUtils.synchronizeLocation(coord.worldUid(), coord.x(), coord.y(), coord.z(), () -> {
-                    List<BlockBucket> readyHot = takeExpiredHotBlocksAt(coord, now, hotMaxWindowMillis, hotIdleWindowMillis);
-                    flushed[0] += readyHot.size();
-                    for (BlockBucket b : readyHot) {
-                        safeEmitBlockBucket(b, true);
-                    }
+                    // Recheck under the location lock: a boundary may have replaced the bucket since the scan.
+                    var ready = takeBlocks(buckets, coord, expiry);
+                    flushed[0] += ready.size();
+                    for (MachineBucket bucket : ready) safeEmit(bucket, expiry.hot());
                 });
             }
             catch (Throwable t) {
                 ErrorReporter.report(t);
             }
         }
-
-        List<EntityBucket> readyHotEntities = new ArrayList<>();
-        synchronized (hotBulkEntityBuckets) {
-            Iterator<Map.Entry<EntityBucketKey, EntityBucket>> it = hotBulkEntityBuckets.entrySet().iterator();
-            while (it.hasNext()) {
-                Map.Entry<EntityBucketKey, EntityBucket> entry = it.next();
-                EntityBucket bucket = entry.getValue();
-                boolean maxAgeReached = (now - bucket.createdAtMillis) >= hotMaxWindowMillis;
-                boolean trulyIdle = (now - bucket.lastUpdatedMillis) >= hotIdleWindowMillis
-                        && !hasPendingNormalEntityBucket(entry.getKey());
-                if (maxAgeReached || trulyIdle) {
-                    readyHotEntities.add(bucket);
-                    it.remove();
-                }
-            }
-        }
-        flushed[0] += readyHotEntities.size();
-        for (EntityBucket b : readyHotEntities) {
-            safeEmitEntityBucket(b, true);
-        }
-
         return flushed[0];
     }
 
-    private static List<BlockBucket> takeExpiredBlocksAt(Map<BlockBucketKey, BlockBucket> buckets, BlockCoord coord, long now, long windowMillis) {
-        List<BlockBucket> matching;
+    private int flushExpiredEntities(Expiry expiry) {
+        var buckets = expiry.hot() ? hotBulkEntityBuckets : entityBuckets;
+        List<MachineBucket> ready = new ArrayList<>();
         synchronized (buckets) {
-            if (buckets.isEmpty()) return List.of();
-            matching = new ArrayList<>(2);
-            for (String actor : MACHINE_ACTORS) {
-                BlockBucketKey key = new BlockBucketKey(coord.worldUid(), coord.x(), coord.y(), coord.z(), actor);
-                BlockBucket bucket = buckets.get(key);
-                if (bucket != null && (now - bucket.createdAtMillis) >= windowMillis) {
-                    buckets.remove(key);
-                    matching.add(bucket);
+            var it = buckets.entrySet().iterator();
+            while (it.hasNext()) {
+                var entry = it.next();
+                if (expiry.due(entry.getKey(), entry.getValue(), entityBuckets)) {
+                    ready.add(entry.getValue());
+                    it.remove();
                 }
+                else if (!expiry.hot()) break;
             }
         }
-        matching.sort(Comparator.comparingLong(bucket -> bucket.sequence));
-        return matching;
+        for (MachineBucket bucket : ready) safeEmit(bucket, expiry.hot());
+        return ready.size();
     }
 
-    private List<BlockBucket> takeExpiredHotBlocksAt(BlockCoord coord, long now, long hotMaxWindowMillis, long hotIdleWindowMillis) {
-        List<BlockBucket> matching;
-        synchronized (hotBulkBlockBuckets) {
-            if (hotBulkBlockBuckets.isEmpty()) return List.of();
-            matching = new ArrayList<>(2);
-            for (String actor : MACHINE_ACTORS) {
-                BlockBucketKey key = new BlockBucketKey(coord.worldUid(), coord.x(), coord.y(), coord.z(), actor);
-                BlockBucket bucket = hotBulkBlockBuckets.get(key);
-                if (bucket != null) {
-                    boolean maxAgeReached = (now - bucket.createdAtMillis) >= hotMaxWindowMillis;
-                    boolean trulyIdle = (now - bucket.lastUpdatedMillis) >= hotIdleWindowMillis
-                            && !hasPendingNormalBlockBucket(key);
-                    if (maxAgeReached || trulyIdle) {
-                        hotBulkBlockBuckets.remove(key);
-                        matching.add(bucket);
-                    }
-                }
-            }
-        }
-        matching.sort(Comparator.comparingLong(bucket -> bucket.sequence));
-        return matching;
-    }
-
-    private void safeEmitBlockBucket(BlockBucket bucket, boolean consolidatedHot) {
+    private void safeEmit(MachineBucket bucket, boolean hot) {
         try {
-            if (consolidatedHot) {
-                emitConsolidatedBulkBlockBucket(bucket);
-            }
-            else {
-                emitBlockBucket(bucket);
-            }
+            if (hot) emitSummary(bucket);
+            else emit(bucket);
         }
         catch (Throwable t) {
             ErrorReporter.report(t);
-        }
-    }
-
-    private void safeEmitEntityBucket(EntityBucket bucket, boolean consolidatedHot) {
-        try {
-            if (consolidatedHot) {
-                emitConsolidatedBulkEntityBucket(bucket);
-            }
-            else {
-                emitEntityBucket(bucket);
-            }
-        }
-        catch (Throwable t) {
-            ErrorReporter.report(t);
-        }
-    }
-
-    private boolean hasPendingNormalBlockBucket(BlockBucketKey key) {
-        synchronized (blockBuckets) {
-            return blockBuckets.containsKey(key);
-        }
-    }
-
-    private boolean hasPendingNormalEntityBucket(EntityBucketKey key) {
-        synchronized (entityBuckets) {
-            return entityBuckets.containsKey(key);
         }
     }
 
@@ -496,21 +386,25 @@ public final class MachineContainerCoalescer {
         if (worldUid == null) {
             return;
         }
+        BlockCoord coord = new BlockCoord(worldUid, x, y, z);
         HopperTransactionUtils.synchronizeLocation(worldUid, x, y, z, () -> {
-            for (BlockBucket bucket : takeBlocks(blockBuckets, worldUid, x, y, z)) safeEmitBlockBucket(bucket, false);
-            // Normal flushes can feed the hot map; a timer may already have emptied the normal map.
-            for (BlockBucket bucket : takeBlocks(hotBulkBlockBuckets, worldUid, x, y, z)) safeEmitBlockBucket(bucket, true);
+            for (MachineBucket bucket : takeBlocks(blockBuckets, coord, null)) safeEmit(bucket, false);
+            // Normal flushes can feed the hot map; read it only after the normal emissions.
+            for (MachineBucket bucket : takeBlocks(hotBulkBlockBuckets, coord, null)) safeEmit(bucket, true);
         });
     }
 
-    private static List<BlockBucket> takeBlocks(Map<BlockBucketKey, BlockBucket> buckets, UUID world, int x, int y, int z) {
-        List<BlockBucket> matching;
+    private List<MachineBucket> takeBlocks(Map<BlockBucketKey, MachineBucket> buckets, BlockCoord coord, Expiry expiry) {
+        List<MachineBucket> matching;
         synchronized (buckets) {
             if (buckets.isEmpty()) return List.of();
             matching = new ArrayList<>(2);
             for (String actor : MACHINE_ACTORS) {
-                BlockBucket bucket = buckets.remove(new BlockBucketKey(world, x, y, z, actor));
-                if (bucket != null) matching.add(bucket);
+                BlockBucketKey key = new BlockBucketKey(coord.worldUid(), coord.x(), coord.y(), coord.z(), actor);
+                MachineBucket bucket = buckets.get(key);
+                if (bucket != null && (expiry == null || expiry.due(key, bucket, blockBuckets))) {
+                    matching.add(buckets.remove(key));
+                }
             }
         }
         matching.sort(Comparator.comparingLong(bucket -> bucket.sequence));
@@ -524,17 +418,17 @@ public final class MachineContainerCoalescer {
         if (entityUuid == null) {
             return;
         }
-        for (EntityBucket bucket : takeEntities(entityBuckets, entityUuid)) safeEmitEntityBucket(bucket, false);
-        for (EntityBucket bucket : takeEntities(hotBulkEntityBuckets, entityUuid)) safeEmitEntityBucket(bucket, true);
+        for (MachineBucket bucket : takeEntities(entityBuckets, entityUuid)) safeEmit(bucket, false);
+        for (MachineBucket bucket : takeEntities(hotBulkEntityBuckets, entityUuid)) safeEmit(bucket, true);
     }
 
-    private static List<EntityBucket> takeEntities(Map<EntityBucketKey, EntityBucket> buckets, UUID entityUuid) {
-        List<EntityBucket> matching;
+    private static List<MachineBucket> takeEntities(Map<EntityBucketKey, MachineBucket> buckets, UUID entityUuid) {
+        List<MachineBucket> matching;
         synchronized (buckets) {
             if (buckets.isEmpty()) return List.of();
             matching = new ArrayList<>(2);
             for (String actor : MACHINE_ACTORS) {
-                EntityBucket bucket = buckets.remove(new EntityBucketKey(entityUuid, actor));
+                MachineBucket bucket = buckets.remove(new EntityBucketKey(entityUuid, actor));
                 if (bucket != null) matching.add(bucket);
             }
         }
@@ -550,114 +444,64 @@ public final class MachineContainerCoalescer {
             return;
         }
         Set<BlockCoord> coords = new LinkedHashSet<>();
-        synchronized (blockBuckets) {
-            for (BlockBucket b : blockBuckets.values()) {
-                if (worldUid.equals(b.worldUid)) {
-                    coords.add(new BlockCoord(b.worldUid, b.x, b.y, b.z));
-                }
-            }
-        }
-        synchronized (hotBulkBlockBuckets) {
-            for (BlockBucket b : hotBulkBlockBuckets.values()) {
-                if (worldUid.equals(b.worldUid)) {
-                    coords.add(new BlockCoord(b.worldUid, b.x, b.y, b.z));
-                }
-            }
-        }
-        for (BlockCoord c : coords) {
-            flushBlockCoordinates(c.worldUid(), c.x(), c.y(), c.z());
-        }
+        collectWorldBlocks(blockBuckets, worldUid, coords);
+        collectWorldBlocks(hotBulkBlockBuckets, worldUid, coords);
+        for (BlockCoord c : coords) flushBlockCoordinates(c.worldUid(), c.x(), c.y(), c.z());
+        flushWorldEntities(entityBuckets, worldUid, false);
+        flushWorldEntities(hotBulkEntityBuckets, worldUid, true);
+    }
 
-        List<EntityBucket> worldEntities = new ArrayList<>();
-        synchronized (entityBuckets) {
-            Iterator<Map.Entry<EntityBucketKey, EntityBucket>> it = entityBuckets.entrySet().iterator();
-            while (it.hasNext()) {
-                EntityBucket b = it.next().getValue();
-                if (worldUid.equals(b.worldUid)) {
-                    worldEntities.add(b);
-                    it.remove();
-                }
+    private static void collectWorldBlocks(Map<BlockBucketKey, MachineBucket> buckets, UUID world, Set<BlockCoord> coords) {
+        synchronized (buckets) {
+            for (BlockBucketKey key : buckets.keySet()) {
+                if (world.equals(key.worldUid())) coords.add(new BlockCoord(world, key.x(), key.y(), key.z()));
             }
-        }
-        for (EntityBucket b : worldEntities) {
-            safeEmitEntityBucket(b, false);
-        }
-
-        List<EntityBucket> worldHotEntities = new ArrayList<>();
-        synchronized (hotBulkEntityBuckets) {
-            Iterator<Map.Entry<EntityBucketKey, EntityBucket>> it = hotBulkEntityBuckets.entrySet().iterator();
-            while (it.hasNext()) {
-                EntityBucket b = it.next().getValue();
-                if (worldUid.equals(b.worldUid)) {
-                    worldHotEntities.add(b);
-                    it.remove();
-                }
-            }
-        }
-        for (EntityBucket b : worldHotEntities) {
-            safeEmitEntityBucket(b, true);
         }
     }
 
-    /**
-     * Flushes all active coalesced buckets (used on shutdown).
-     */
+    private void flushWorldEntities(Map<EntityBucketKey, MachineBucket> buckets, UUID world, boolean hot) {
+        List<MachineBucket> ready = new ArrayList<>();
+        synchronized (buckets) {
+            var it = buckets.values().iterator();
+            while (it.hasNext()) {
+                MachineBucket bucket = it.next();
+                if (world.equals(bucket.worldUid)) {
+                    ready.add(bucket);
+                    it.remove();
+                }
+            }
+        }
+        for (MachineBucket bucket : ready) safeEmit(bucket, hot);
+    }
+
     public void flushAll() {
-        List<BlockBucket> allBlocks;
-        synchronized (blockBuckets) {
-            allBlocks = new ArrayList<>(blockBuckets.values());
-            blockBuckets.clear();
-        }
-        for (BlockBucket b : allBlocks) {
-            safeEmitBlockBucket(b, false);
-        }
+        drain(blockBuckets, false);
+        drain(entityBuckets, false);
+        drain(hotBulkBlockBuckets, true);
+        drain(hotBulkEntityBuckets, true);
+    }
 
-        List<EntityBucket> allEntities;
-        synchronized (entityBuckets) {
-            allEntities = new ArrayList<>(entityBuckets.values());
-            entityBuckets.clear();
+    private void drain(Map<?, MachineBucket> buckets, boolean hot) {
+        List<MachineBucket> ready;
+        synchronized (buckets) {
+            ready = new ArrayList<>(buckets.values());
+            buckets.clear();
         }
-        for (EntityBucket b : allEntities) {
-            safeEmitEntityBucket(b, false);
-        }
+        for (MachineBucket bucket : ready) safeEmit(bucket, hot);
+    }
 
-        List<BlockBucket> allHotBlocks;
-        synchronized (hotBulkBlockBuckets) {
-            allHotBlocks = new ArrayList<>(hotBulkBlockBuckets.values());
-            hotBulkBlockBuckets.clear();
-        }
-        for (BlockBucket b : allHotBlocks) {
-            safeEmitBlockBucket(b, true);
-        }
-
-        List<EntityBucket> allHotEntities;
-        synchronized (hotBulkEntityBuckets) {
-            allHotEntities = new ArrayList<>(hotBulkEntityBuckets.values());
-            hotBulkEntityBuckets.clear();
-        }
-        for (EntityBucket b : allHotEntities) {
-            safeEmitEntityBucket(b, true);
+    private static int size(Map<?, MachineBucket> buckets) {
+        synchronized (buckets) {
+            return buckets.size();
         }
     }
 
     public int activeBlockBucketCount() {
-        int hot;
-        synchronized (hotBulkBlockBuckets) {
-            hot = hotBulkBlockBuckets.size();
-        }
-        synchronized (blockBuckets) {
-            return blockBuckets.size() + hot;
-        }
+        return size(blockBuckets) + size(hotBulkBlockBuckets);
     }
 
     public int activeEntityBucketCount() {
-        int hot;
-        synchronized (hotBulkEntityBuckets) {
-            hot = hotBulkEntityBuckets.size();
-        }
-        synchronized (entityBuckets) {
-            return entityBuckets.size() + hot;
-        }
+        return size(entityBuckets) + size(hotBulkEntityBuckets);
     }
 
     public int totalActiveBuckets() {
@@ -720,382 +564,81 @@ public final class MachineContainerCoalescer {
         return totalHotCoalescedItems.get();
     }
 
-    private void emitBlockBucket(BlockBucket bucket) {
-        if (bucket.netDeltas.isEmpty()) {
-            return;
-        }
+    private void emit(MachineBucket bucket) {
+        if (bucket.netDeltas.isEmpty()) return;
         FarmControlEngine current = engine.get();
-        FarmControlConfig cfg = current.config();
-        Decision decision = current.evaluateMachineContainer(
-                bucket.actor, bucket.worldName,
-                bucket.x, bucket.y, bucket.z);
-        boolean valuableOnly = (decision == Decision.SUPPRESS_VALUABLE_ONLY);
-        boolean coalesceBulk = (decision == Decision.COALESCE_BULK);
-
-        List<ItemStack> removed = new ArrayList<>();
-        List<ItemStack> added = new ArrayList<>();
-        List<ItemDelta> hotBulkDeltas = null;
-        long suppressed = 0L;
-        long hotBulkCount = 0L;
-
-        for (Map.Entry<ItemKey, NetItemEntry> mapEntry : bucket.netDeltas.entrySet()) {
-            NetItemEntry entry = mapEntry.getValue();
-            long net = entry.netAmount;
-            if (net == 0L) {
-                continue;
+        FarmControlConfig config = current.config();
+        int x = bucket.blockX(), y = bucket.blockY(), z = bucket.blockZ();
+        Decision decision = current.evaluateMachineContainer(bucket.actor, bucket.worldName, x, y, z);
+        MachineDeltas deltas = MachineDeltas.partition(bucket, decision, config);
+        if (deltas.suppressed() > 0) {
+            totalSuppressedItems.addAndGet(deltas.suppressed());
+            current.recordContainerSuppression(bucket.worldName, x, y, z, bucket.actor);
+        }
+        if (deltas.bulkCount() > 0) {
+            totalHotCoalescedItems.addAndGet(deltas.bulkCount());
+            current.recordContainerCoalescing(bucket.worldName, x, y, z, bucket.actor);
+            if (bucket.entityUuid != null) {
+                var key = new EntityBucketKey(bucket.entityUuid, bucket.actor);
+                accumulateBulk(hotBulkEntityBuckets, key, bucket, deltas.bulk(), config, entitySequence);
             }
-            if ((valuableOnly || coalesceBulk) && !cfg.isValuableItem(entry.prototype)) {
-                if (valuableOnly) {
-                    suppressed += Math.abs(net);
-                }
-                else {
-                    if (hotBulkDeltas == null) {
-                        hotBulkDeltas = new ArrayList<>(4);
-                    }
-                    hotBulkDeltas.add(new ItemDelta(mapEntry.getKey(), entry.prototype, net));
-                    hotBulkCount += Math.abs(net);
-                }
-                continue;
-            }
-            if (net > 0L) {
-                appendExpandedStacks(added, entry.prototype, net);
-            }
-            else {
-                appendExpandedStacks(removed, entry.prototype, -net);
+            else if (bucket.worldUid != null) {
+                var key = new BlockBucketKey(bucket.worldUid, x, y, z, bucket.actor);
+                accumulateBulk(hotBulkBlockBuckets, key, bucket, deltas.bulk(), config, blockSequence);
             }
         }
-
-        if (suppressed > 0L) {
-            totalSuppressedItems.addAndGet(suppressed);
-            current.recordContainerSuppression(bucket.worldName,
-                    bucket.x, bucket.y, bucket.z,
-                    bucket.actor);
-        }
-
-        if (hotBulkDeltas != null && !hotBulkDeltas.isEmpty()) {
-            totalHotCoalescedItems.addAndGet(hotBulkCount);
-            current.recordContainerCoalescing(bucket.worldName,
-                    bucket.x, bucket.y, bucket.z,
-                    bucket.actor);
-            accumulateHotBulkBlock(bucket, hotBulkDeltas, cfg);
-        }
-
-        if (removed.isEmpty() && added.isEmpty()) {
-            return;
-        }
-
-        BlockContainerSink sink = this.blockSink;
-        if (sink != null) {
-            Location targetLocation = bucket.resolveLocation();
-            if (targetLocation != null) {
-                totalFlushedBatches.incrementAndGet();
-                ItemStack[][] pair = alignBeforeAfter(removed, added);
-                sink.emit(bucket.actor, targetLocation, bucket.containerType, pair[0], pair[1]);
-            }
-        }
+        publish(bucket, deltas);
     }
 
-    private void accumulateHotBulkBlock(BlockBucket source, List<ItemDelta> deltas, FarmControlConfig cfg) {
-        if (source.worldUid == null) {
-            return;
-        }
+    private <K> void accumulateBulk(LinkedHashMap<K, MachineBucket> buckets, K key, MachineBucket source,
+            List<ItemDelta> deltas, FarmControlConfig config, AtomicLong sequence) {
         long now = clockMillis.getAsLong();
-        int maxSummary = cfg.getContainerCoalescingHotSummaryMaxAmount();
-        long hotWindowMillis = hotWindowMillis(cfg);
-        BlockBucketKey key = new BlockBucketKey(source.worldUid, source.x, source.y, source.z, source.actor);
-
-        BlockBucket toFlush = null;
-        BlockBucket evicted = null;
-        synchronized (hotBulkBlockBuckets) {
-            BlockBucket hot = hotBulkBlockBuckets.get(key);
+        MachineBucket evicted = null;
+        MachineBucket ready = null;
+        synchronized (buckets) {
+            MachineBucket hot = buckets.get(key);
             if (hot == null) {
-                if (hotBulkBlockBuckets.size() >= cfg.getContainerCoalescingMaxActiveContainers()) {
-                    Iterator<Map.Entry<BlockBucketKey, BlockBucket>> it = hotBulkBlockBuckets.entrySet().iterator();
-                    if (it.hasNext()) {
-                        evicted = it.next().getValue();
-                        it.remove();
-                    }
-                }
-                hot = new BlockBucket(source.actor, source.worldUid, source.worldRef != null ? source.worldRef.get() : null,
-                        source.worldName, source.x, source.y, source.z, source.containerType, now);
-                hot.sequence = blockSequence.getAndIncrement();
-                hotBulkBlockBuckets.put(key, hot);
+                evicted = evictOldestIfFull(buckets, config.getContainerCoalescingMaxActiveContainers());
+                hot = source.nextWindow(now, sequence.getAndIncrement());
+                buckets.put(key, hot);
+            }
+            else if (source.entityUuid != null) {
+                hot.copyPosition(source);
             }
             hot.merge(deltas, now);
-            if (hasEntryAtOrAbove(hot.netDeltas, maxSummary) || (now - hot.createdAtMillis) >= hotWindowMillis) {
-                hotBulkBlockBuckets.remove(key);
-                toFlush = hot;
+            if (hot.reachedSummaryLimit(config.getContainerCoalescingHotSummaryMaxAmount())
+                    || now - hot.createdAtMillis >= hotWindowMillis(config)) {
+                ready = buckets.remove(key);
             }
         }
-        if (evicted != null) {
-            emitConsolidatedBulkBlockBucket(evicted);
-        }
-        if (toFlush != null) {
-            emitConsolidatedBulkBlockBucket(toFlush);
-        }
+        if (evicted != null) emitSummary(evicted);
+        if (ready != null) emitSummary(ready);
     }
 
-    private void emitConsolidatedBulkBlockBucket(BlockBucket bucket) {
-        if (bucket.netDeltas.isEmpty()) {
-            return;
-        }
-        int maxSummary = engine.get().config().getContainerCoalescingHotSummaryMaxAmount();
-        List<ItemStack> removed = new ArrayList<>();
-        List<ItemStack> added = new ArrayList<>();
-        for (NetItemEntry entry : bucket.netDeltas.values()) {
-            long net = entry.netAmount;
-            if (net == 0L) {
-                continue;
-            }
-            if (net > 0L) {
-                appendConsolidatedBulkStacks(added, entry.prototype, net, maxSummary);
-            }
-            else {
-                appendConsolidatedBulkStacks(removed, entry.prototype, -net, maxSummary);
-            }
-        }
-        if (removed.isEmpty() && added.isEmpty()) {
-            return;
-        }
-        BlockContainerSink sink = this.blockSink;
-        if (sink != null) {
-            Location targetLocation = bucket.resolveLocation();
-            if (targetLocation != null) {
-                totalFlushedBatches.incrementAndGet();
-                ItemStack[][] pair = alignBeforeAfter(removed, added);
-                sink.emit(bucket.actor, targetLocation, bucket.containerType, pair[0], pair[1]);
-            }
-        }
+    private void emitSummary(MachineBucket bucket) {
+        if (bucket.netDeltas.isEmpty()) return;
+        publish(bucket, MachineDeltas.summary(bucket, engine.get().config().getContainerCoalescingHotSummaryMaxAmount()));
     }
 
-    private void emitEntityBucket(EntityBucket bucket) {
-        if (bucket.netDeltas.isEmpty()) {
-            return;
+    private void publish(MachineBucket bucket, MachineDeltas deltas) {
+        if (deltas.isEmpty()) return;
+        Location location = bucket.resolveLocation();
+        if (location == null) return;
+        if (bucket.entityUuid == null) {
+            BlockContainerSink sink = blockSink;
+            if (sink == null) return;
+            sink.emit(bucket.actor, location, bucket.containerType, deltas.before(), deltas.after());
         }
-        FarmControlEngine current = engine.get();
-        FarmControlConfig cfg = current.config();
-        Decision decision = current.evaluateMachineContainer(
-                bucket.actor, bucket.worldName,
-                bucket.blockX(), bucket.blockY(), bucket.blockZ());
-        boolean valuableOnly = (decision == Decision.SUPPRESS_VALUABLE_ONLY);
-        boolean coalesceBulk = (decision == Decision.COALESCE_BULK);
-
-        List<ItemStack> removed = new ArrayList<>();
-        List<ItemStack> added = new ArrayList<>();
-        List<ItemDelta> hotBulkDeltas = null;
-        long suppressed = 0L;
-        long hotBulkCount = 0L;
-
-        for (Map.Entry<ItemKey, NetItemEntry> mapEntry : bucket.netDeltas.entrySet()) {
-            NetItemEntry entry = mapEntry.getValue();
-            long net = entry.netAmount;
-            if (net == 0L) {
-                continue;
-            }
-            if ((valuableOnly || coalesceBulk) && !cfg.isValuableItem(entry.prototype)) {
-                if (valuableOnly) {
-                    suppressed += Math.abs(net);
-                }
-                else {
-                    if (hotBulkDeltas == null) {
-                        hotBulkDeltas = new ArrayList<>(4);
-                    }
-                    hotBulkDeltas.add(new ItemDelta(mapEntry.getKey(), entry.prototype, net));
-                    hotBulkCount += Math.abs(net);
-                }
-                continue;
-            }
-            if (net > 0L) {
-                appendExpandedStacks(added, entry.prototype, net);
-            }
-            else {
-                appendExpandedStacks(removed, entry.prototype, -net);
-            }
+        else {
+            EntityContainerSink sink = entitySink;
+            if (sink == null) return;
+            sink.emit(bucket.actor, bucket.entityUuid, bucket.entityType, location, deltas.before(), deltas.after());
         }
-
-        if (suppressed > 0L) {
-            totalSuppressedItems.addAndGet(suppressed);
-            current.recordContainerSuppression(bucket.worldName,
-                    bucket.blockX(), bucket.blockY(), bucket.blockZ(),
-                    bucket.actor);
-        }
-
-        if (hotBulkDeltas != null && !hotBulkDeltas.isEmpty()) {
-            totalHotCoalescedItems.addAndGet(hotBulkCount);
-            current.recordContainerCoalescing(bucket.worldName,
-                    bucket.blockX(), bucket.blockY(), bucket.blockZ(),
-                    bucket.actor);
-            accumulateHotBulkEntity(bucket, hotBulkDeltas, cfg);
-        }
-
-        if (removed.isEmpty() && added.isEmpty()) {
-            return;
-        }
-
-        EntityContainerSink sink = this.entitySink;
-        if (sink != null) {
-            Location targetLocation = bucket.resolveLocation();
-            if (targetLocation != null) {
-                totalFlushedBatches.incrementAndGet();
-                ItemStack[][] pair = alignBeforeAfter(removed, added);
-                sink.emit(bucket.actor, bucket.entityUuid, bucket.entityType, targetLocation, pair[0], pair[1]);
-            }
-        }
-    }
-
-    private void accumulateHotBulkEntity(EntityBucket source, List<ItemDelta> deltas, FarmControlConfig cfg) {
-        long now = clockMillis.getAsLong();
-        int maxSummary = cfg.getContainerCoalescingHotSummaryMaxAmount();
-        long hotWindowMillis = hotWindowMillis(cfg);
-        EntityBucketKey key = new EntityBucketKey(source.entityUuid, source.actor);
-
-        EntityBucket toFlush = null;
-        EntityBucket evicted = null;
-        synchronized (hotBulkEntityBuckets) {
-            EntityBucket hot = hotBulkEntityBuckets.get(key);
-            if (hot == null) {
-                if (hotBulkEntityBuckets.size() >= cfg.getContainerCoalescingMaxActiveContainers()) {
-                    Iterator<Map.Entry<EntityBucketKey, EntityBucket>> it = hotBulkEntityBuckets.entrySet().iterator();
-                    if (it.hasNext()) {
-                        evicted = it.next().getValue();
-                        it.remove();
-                    }
-                }
-                hot = EntityBucket.copyCoordinates(source, now);
-                hot.sequence = entitySequence.getAndIncrement();
-                hotBulkEntityBuckets.put(key, hot);
-            }
-            else {
-                hot.copyCoordinatesFrom(source);
-            }
-            hot.merge(deltas, now);
-            if (hasEntryAtOrAbove(hot.netDeltas, maxSummary) || (now - hot.createdAtMillis) >= hotWindowMillis) {
-                hotBulkEntityBuckets.remove(key);
-                toFlush = hot;
-            }
-        }
-        if (evicted != null) {
-            emitConsolidatedBulkEntityBucket(evicted);
-        }
-        if (toFlush != null) {
-            emitConsolidatedBulkEntityBucket(toFlush);
-        }
-    }
-
-    private void emitConsolidatedBulkEntityBucket(EntityBucket bucket) {
-        if (bucket.netDeltas.isEmpty()) {
-            return;
-        }
-        int maxSummary = engine.get().config().getContainerCoalescingHotSummaryMaxAmount();
-        List<ItemStack> removed = new ArrayList<>();
-        List<ItemStack> added = new ArrayList<>();
-        for (NetItemEntry entry : bucket.netDeltas.values()) {
-            long net = entry.netAmount;
-            if (net == 0L) {
-                continue;
-            }
-            if (net > 0L) {
-                appendConsolidatedBulkStacks(added, entry.prototype, net, maxSummary);
-            }
-            else {
-                appendConsolidatedBulkStacks(removed, entry.prototype, -net, maxSummary);
-            }
-        }
-        if (removed.isEmpty() && added.isEmpty()) {
-            return;
-        }
-        EntityContainerSink sink = this.entitySink;
-        if (sink != null) {
-            Location targetLocation = bucket.resolveLocation();
-            if (targetLocation != null) {
-                totalFlushedBatches.incrementAndGet();
-                ItemStack[][] pair = alignBeforeAfter(removed, added);
-                sink.emit(bucket.actor, bucket.entityUuid, bucket.entityType, targetLocation, pair[0], pair[1]);
-            }
-        }
-    }
-
-    private static boolean hasEntryAtOrAbove(Map<ItemKey, NetItemEntry> map, int threshold) {
-        for (NetItemEntry entry : map.values()) {
-            if (Math.abs(entry.netAmount) >= threshold) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static void appendConsolidatedBulkStacks(List<ItemStack> target, ItemStack prototype, long totalAmount, int maxSummaryAmount) {
-        int cap = Math.max(64, maxSummaryAmount);
-        long remaining = totalAmount;
-        while (remaining > 0L) {
-            int chunk = (int) Math.min(remaining, cap);
-            ItemStack stack = prototype.clone();
-            stack.setAmount(chunk);
-            target.add(stack);
-            remaining -= chunk;
-        }
-    }
-
-    private static ItemStack[][] alignBeforeAfter(List<ItemStack> removed, List<ItemStack> added) {
-        int size = Math.max(removed.size(), added.size());
-        ItemStack[] before = new ItemStack[size];
-        ItemStack[] after = new ItemStack[size];
-        for (int i = 0; i < removed.size(); i++) {
-            before[i] = removed.get(i);
-        }
-        for (int i = 0; i < added.size(); i++) {
-            after[i] = added.get(i);
-        }
-        return new ItemStack[][] { before, after };
-    }
-
-    private static void appendExpandedStacks(List<ItemStack> target, ItemStack prototype, long totalAmount) {
-        int maxStack = Math.max(1, prototype.getMaxStackSize());
-        long remaining = totalAmount;
-        while (remaining > 0L) {
-            int chunk = (int) Math.min(remaining, maxStack);
-            ItemStack stack = prototype.clone();
-            stack.setAmount(chunk);
-            target.add(stack);
-            remaining -= chunk;
-        }
+        totalFlushedBatches.incrementAndGet();
     }
 
     public static List<ItemDelta> computeDeltas(ItemStack[] before, ItemStack[] after) {
-        LinkedHashMap<ItemKey, NetItemEntry> map = new LinkedHashMap<>();
-        accumulate(map, before, -1L);
-        accumulate(map, after, 1L);
-        List<ItemDelta> deltas = new ArrayList<>(map.size());
-        for (Map.Entry<ItemKey, NetItemEntry> e : map.entrySet()) {
-            if (e.getValue().netAmount != 0L) {
-                deltas.add(new ItemDelta(e.getKey(), unitCopy(e.getValue().prototype), e.getValue().netAmount));
-            }
-        }
-        return deltas;
-    }
-
-    private static ItemStack unitCopy(ItemStack item) {
-        ItemStack copy = item.clone();
-        copy.setAmount(1);
-        return copy;
-    }
-
-    private static void accumulate(Map<ItemKey, NetItemEntry> map, ItemStack[] contents, long sign) {
-        if (contents == null) {
-            return;
-        }
-        for (ItemStack item : contents) {
-            if (item == null || item.getType() == null || BlockUtils.isAir(item.getType()) || item.getAmount() <= 0) {
-                continue;
-            }
-            ItemKey key = ItemKey.of(item);
-            NetItemEntry entry = map.get(key);
-            if (entry == null) {
-                entry = new NetItemEntry(item, 0L);
-                map.put(key, entry);
-            }
-            entry.netAmount += sign * item.getAmount();
-        }
+        return MachineDeltas.compute(before, after);
     }
 
     public record ItemDelta(ItemKey key, ItemStack prototype, long delta) {
@@ -1156,16 +699,6 @@ public final class MachineContainerCoalescer {
         }
     }
 
-    private static final class NetItemEntry {
-        final ItemStack prototype;
-        long netAmount;
-
-        NetItemEntry(ItemStack prototype, long netAmount) {
-            this.prototype = prototype;
-            this.netAmount = netAmount;
-        }
-    }
-
     private record BlockCoord(UUID worldUid, int x, int y, int z) {
     }
 
@@ -1173,183 +706,5 @@ public final class MachineContainerCoalescer {
     }
 
     private record EntityBucketKey(UUID entityUuid, String actor) {
-    }
-
-    private static final class BlockBucket {
-        final String actor;
-        final UUID worldUid;
-        final WeakReference<World> worldRef;
-        final String worldName;
-        final int x;
-        final int y;
-        final int z;
-        final Material containerType;
-        final long createdAtMillis;
-        long lastUpdatedMillis;
-        long sequence;
-        long totalAbsDelta;
-        final LinkedHashMap<ItemKey, NetItemEntry> netDeltas = new LinkedHashMap<>();
-
-        BlockBucket(String actor, UUID worldUid, World world, String worldName, int x, int y, int z, Material containerType, long now) {
-            this.actor = actor;
-            this.worldUid = worldUid;
-            this.worldRef = world != null ? new WeakReference<>(world) : null;
-            this.worldName = worldName;
-            this.x = x;
-            this.y = y;
-            this.z = z;
-            this.containerType = containerType;
-            this.createdAtMillis = now;
-            this.lastUpdatedMillis = now;
-        }
-
-        Location resolveLocation() {
-            World world = worldRef != null ? worldRef.get() : null;
-            if (world == null && worldUid != null && Bukkit.getServer() != null) {
-                try {
-                    world = Bukkit.getWorld(worldUid);
-                }
-                catch (Throwable ignored) {
-                }
-            }
-            return world != null ? new Location(world, x, y, z) : null;
-        }
-
-        void merge(List<ItemDelta> deltas, long now) {
-            this.lastUpdatedMillis = now;
-            for (ItemDelta d : deltas) {
-                NetItemEntry entry = netDeltas.get(d.key());
-                if (entry == null) {
-                    netDeltas.put(d.key(), new NetItemEntry(d.prototype(), d.delta()));
-                }
-                else {
-                    entry.netAmount += d.delta();
-                    if (entry.netAmount == 0L) {
-                        netDeltas.remove(d.key());
-                    }
-                }
-                totalAbsDelta += Math.abs(d.delta());
-            }
-        }
-    }
-
-    private static final class EntityBucket {
-        final String actor;
-        final UUID entityUuid;
-        final EntityType entityType;
-        UUID worldUid;
-        WeakReference<World> worldRef;
-        String worldName;
-        double x;
-        double y;
-        double z;
-        float yaw;
-        float pitch;
-        final long createdAtMillis;
-        long lastUpdatedMillis;
-        long sequence;
-        long totalAbsDelta;
-        final LinkedHashMap<ItemKey, NetItemEntry> netDeltas = new LinkedHashMap<>();
-
-        EntityBucket(String actor, UUID entityUuid, EntityType entityType, Location location, String worldName, long now) {
-            this.actor = actor;
-            this.entityUuid = entityUuid;
-            this.entityType = entityType;
-            this.worldName = worldName;
-            this.createdAtMillis = now;
-            this.lastUpdatedMillis = now;
-            updateLocation(location);
-        }
-
-        static EntityBucket copyCoordinates(EntityBucket source, long now) {
-            EntityBucket copy = new EntityBucket(source.actor, source.entityUuid, source.entityType, now, source.worldName);
-            copy.copyCoordinatesFrom(source);
-            return copy;
-        }
-
-        private EntityBucket(String actor, UUID entityUuid, EntityType entityType, long now, String worldName) {
-            this.actor = actor;
-            this.entityUuid = entityUuid;
-            this.entityType = entityType;
-            this.worldName = worldName;
-            this.createdAtMillis = now;
-            this.lastUpdatedMillis = now;
-        }
-
-        void copyCoordinatesFrom(EntityBucket source) {
-            this.worldUid = source.worldUid;
-            this.worldRef = source.worldRef;
-            this.worldName = source.worldName;
-            this.x = source.x;
-            this.y = source.y;
-            this.z = source.z;
-            this.yaw = source.yaw;
-            this.pitch = source.pitch;
-        }
-
-        void updateLocation(Location location) {
-            if (location == null) {
-                return;
-            }
-            World world = null;
-            try {
-                world = location.getWorld();
-            }
-            catch (IllegalArgumentException ignored) {
-            }
-            if (world != null) {
-                this.worldUid = world.getUID();
-                this.worldRef = new WeakReference<>(world);
-                if (world.getName() != null) {
-                    this.worldName = world.getName();
-                }
-            }
-            this.x = location.getX();
-            this.y = location.getY();
-            this.z = location.getZ();
-            this.yaw = location.getYaw();
-            this.pitch = location.getPitch();
-        }
-
-        int blockX() {
-            return Location.locToBlock(x);
-        }
-
-        int blockY() {
-            return Location.locToBlock(y);
-        }
-
-        int blockZ() {
-            return Location.locToBlock(z);
-        }
-
-        Location resolveLocation() {
-            World world = worldRef != null ? worldRef.get() : null;
-            if (world == null && worldUid != null && Bukkit.getServer() != null) {
-                try {
-                    world = Bukkit.getWorld(worldUid);
-                }
-                catch (Throwable ignored) {
-                }
-            }
-            return world != null ? new Location(world, x, y, z, yaw, pitch) : null;
-        }
-
-        void merge(List<ItemDelta> deltas, long now) {
-            this.lastUpdatedMillis = now;
-            for (ItemDelta d : deltas) {
-                NetItemEntry entry = netDeltas.get(d.key());
-                if (entry == null) {
-                    netDeltas.put(d.key(), new NetItemEntry(d.prototype(), d.delta()));
-                }
-                else {
-                    entry.netAmount += d.delta();
-                    if (entry.netAmount == 0L) {
-                        netDeltas.remove(d.key());
-                    }
-                }
-                totalAbsDelta += Math.abs(d.delta());
-            }
-        }
     }
 }

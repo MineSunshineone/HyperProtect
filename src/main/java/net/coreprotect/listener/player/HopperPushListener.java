@@ -31,54 +31,38 @@ public final class HopperPushListener {
     }
 
     static void processHopperPush(Location location, String user, InventoryHolder sourceHolder, InventoryHolder destinationHolder, ItemStack item) {
-        if (location == null || location.getWorld() == null || sourceHolder == null || destinationHolder == null || item == null || item.getAmount() <= 0) {
+        if (location == null || location.getWorld() == null || sourceHolder == null || destinationHolder == null
+                || item == null || item.getAmount() <= 0) {
             return;
         }
-
+        // Resolve the location and contents from the same inventory, including virtual holders.
         Inventory destinationInventory = destinationHolder.getInventory();
-        Location destinationLocation = destinationInventory.getLocation();
+        Location destinationLocation = resolvePushDestinationLocation(destinationInventory);
         if (destinationLocation == null) {
-            destinationLocation = CraftEngineBridge.resolveContainerLocation(destinationInventory);
-        }
-        if (destinationLocation == null || destinationLocation.getWorld() == null) {
             return;
         }
 
         // Fix B12: check destination world config rather than source world config
         Config destConfig = Config.getConfig(destinationLocation.getWorld());
         boolean willLog = shouldLogTransfer(user, destConfig, FarmControlConfig.active(), item);
-
         if (!willLog && !HopperTransactionUtils.hasAnyTransaction()) {
             return;
         }
 
-        String sourceTxId = (Validate.isContainer(sourceHolder) && Validate.isHopper(sourceHolder))
-                ? HopperTransactionUtils.getTransactionId(location) : null;
+        String sourceTxId = resolvePushSourceTransactionId(location, sourceHolder);
         String destTxId = HopperTransactionUtils.getTransactionId(destinationLocation);
 
         // Fast short-circuit BEFORE cloning destination inventory while preserving active hasTransaction guards
-        if (!willLog && (sourceTxId == null || !HopperTransactionUtils.hasTransaction(sourceTxId))
-                && !HopperTransactionUtils.hasTransaction(destTxId)) {
+        if (!willLog && !hasTrackedPushTransaction(sourceTxId, destTxId)) {
             return;
         }
 
-        String loggingChestId = HopperTransactionUtils.getHopperPushId(destinationLocation);
-        Object[] lastAbort = ConfigHandler.hopperAbort.get(loggingChestId);
-        ItemStack[] destinationContents = destinationInventory.getContents();
-        if (lastAbort != null && ((Set<?>) lastAbort[0]).contains(item) && Arrays.equals(destinationContents, (ItemStack[]) lastAbort[1])) {
+        ItemStack[] destinationContents = acquirePushDestinationContents(destinationLocation, destinationInventory, item);
+        if (destinationContents == null) {
             return;
         }
 
-        // Zero-clone canAdd check directly on destinationContents (eliminates full-box ItemStack.clone() per hopper push!)
-        if (!ItemUtils.canAddContainer(destinationContents, item, destinationInventory.getMaxStackSize())) {
-            ItemStack[] destinationSnapshot = ItemUtils.getContainerState(destinationContents);
-            ConfigHandler.hopperAbort.put(loggingChestId, HopperTransactionUtils.createAbortState(lastAbort, destinationSnapshot, item.clone()));
-            return;
-        }
-
-        ConfigHandler.hopperAbort.remove(loggingChestId);
         ItemStack movedItem = item.clone();
-
         if (sourceTxId != null) {
             HopperTransactionUtils.recordItemRemoved(sourceTxId, movedItem);
         }
@@ -89,6 +73,49 @@ public final class HopperPushListener {
             return;
         }
 
+        beginPushCapture(user, destinationHolder, destinationInventory, destinationLocation, destinationContents);
+    }
+
+    private static Location resolvePushDestinationLocation(Inventory destinationInventory) {
+        Location destinationLocation = destinationInventory.getLocation();
+        if (destinationLocation == null) {
+            destinationLocation = CraftEngineBridge.resolveContainerLocation(destinationInventory);
+        }
+        return (destinationLocation != null && destinationLocation.getWorld() != null) ? destinationLocation : null;
+    }
+
+    private static String resolvePushSourceTransactionId(Location sourceLocation, InventoryHolder sourceHolder) {
+        if (Validate.isContainer(sourceHolder) && Validate.isHopper(sourceHolder)) {
+            return HopperTransactionUtils.getTransactionId(sourceLocation);
+        }
+        return null;
+    }
+
+    private static boolean hasTrackedPushTransaction(String sourceTxId, String destTxId) {
+        return (sourceTxId != null && HopperTransactionUtils.hasTransaction(sourceTxId))
+                || HopperTransactionUtils.hasTransaction(destTxId);
+    }
+
+    private static ItemStack[] acquirePushDestinationContents(Location destinationLocation, Inventory destinationInventory, ItemStack item) {
+        String pushAbortKey = HopperTransactionUtils.getHopperPushId(destinationLocation);
+        Object[] cachedAbort = ConfigHandler.hopperAbort.get(pushAbortKey);
+        ItemStack[] rawContents = destinationInventory.getContents();
+        if (cachedAbort != null && ((Set<?>) cachedAbort[0]).contains(item)
+                && Arrays.equals(rawContents, (ItemStack[]) cachedAbort[1])) {
+            return null;
+        }
+        // Zero-clone canAdd check directly on destinationContents (eliminates full-box ItemStack.clone() per hopper push!)
+        if (!ItemUtils.canAddContainer(rawContents, item, destinationInventory.getMaxStackSize())) {
+            ItemStack[] snapshot = ItemUtils.getContainerState(rawContents);
+            ConfigHandler.hopperAbort.put(pushAbortKey, HopperTransactionUtils.createAbortState(cachedAbort, snapshot, item.clone()));
+            return null;
+        }
+        ConfigHandler.hopperAbort.remove(pushAbortKey);
+        return rawContents;
+    }
+
+    private static void beginPushCapture(String user, InventoryHolder destinationHolder, Inventory destinationInventory,
+            Location destinationLocation, ItemStack[] destinationContents) {
         Material destinationType = InventoryChangeListener.resolveContainerType(destinationHolder);
         // C2a: skip full container deep-clone + Location clone when an identical capture is already pending
         // on this tick and no pending hopper-pull needs checkpoint reconciliation at this location.
@@ -99,7 +126,6 @@ public final class HopperPushListener {
 
         ItemStack[] destinationContainer = ItemUtils.getContainerState(destinationContents);
         HopperPullListener.flushPendingPull(destinationLocation, destinationContainer);
-
         ContainerCapture.begin(user, destinationType, destinationLocation.clone(), destinationInventory, destinationContainer, null);
     }
 }

@@ -32,7 +32,7 @@ public final class HopperPullListener {
     }
 
     static void processHopperPull(Location location, String user, InventoryHolder sourceHolder, InventoryHolder destinationHolder, ItemStack item) {
-        if (location == null || location.getWorld() == null || sourceHolder == null || destinationHolder == null || item == null || item.getAmount() <= 0) {
+        if (!isValidPullArgs(location, sourceHolder, destinationHolder, item)) {
             return;
         }
 
@@ -40,60 +40,101 @@ public final class HopperPullListener {
         Inventory destinationInventory = destinationHolder.getInventory();
         Config sourceConfig = Config.getConfig(location.getWorld());
         boolean hopperTransactions = sourceConfig.HOPPER_TRANSACTIONS && FarmControlConfig.active().isHopperContainerTransfer();
-        boolean willLog = hopperTransactions && sourceConfig.CONTAINER_TRANSACTIONS
-                && (!sourceConfig.HOPPER_FILTER_META || item.hasItemMeta());
+        boolean willLog = shouldLogPull(sourceConfig, hopperTransactions, item);
         if (!willLog && !HopperTransactionUtils.hasAnyTransaction()) {
             return;
         }
 
         String transactionId = HopperTransactionUtils.getTransactionId(location);
-        boolean destIsHopper = Validate.isContainer(destinationHolder) && Validate.isHopper(destinationHolder);
-        Location destinationLocation = destIsHopper ? destinationInventory.getLocation() : null;
-        String destTransactionId = destinationLocation != null ? HopperTransactionUtils.getTransactionId(destinationLocation) : null;
+        PullDestination destination = resolvePullDestination(destinationHolder, destinationInventory);
 
         // Fast short-circuit BEFORE cloning destination inventory, while preserving hasTransaction guard!
-        if (!willLog && !HopperTransactionUtils.hasTransaction(transactionId)
-                && (destTransactionId == null || !HopperTransactionUtils.hasTransaction(destTransactionId))) {
+        if (!willLog && !hasTrackedPullEndpoint(transactionId, destination.transactionId())) {
             return;
         }
 
-        String loggingChestId = HopperTransactionUtils.getHopperPullId(location);
-        Object[] lastAbort = ConfigHandler.hopperAbort.get(loggingChestId);
-        ItemStack[] destinationContents = destinationInventory.getContents();
-        if (lastAbort != null && ((Set<?>) lastAbort[0]).contains(item) && Arrays.equals(destinationContents, (ItemStack[]) lastAbort[1])) {
+        if (!checkPullCapacityOrAbort(location, destinationInventory, item)) {
             return;
         }
 
-        // Zero-clone canAdd check directly on destinationContents (eliminates full-box ItemStack.clone() per hopper tick!)
-        if (!ItemUtils.canAddContainer(destinationContents, item, destinationInventory.getMaxStackSize())) {
-            ItemStack[] destinationSnapshot = ItemUtils.getContainerState(destinationContents);
-            ConfigHandler.hopperAbort.put(loggingChestId, HopperTransactionUtils.createAbortState(lastAbort, destinationSnapshot, item.clone()));
-            return;
-        }
-
-        ConfigHandler.hopperAbort.remove(loggingChestId);
         ItemStack movedItem = item.clone();
         HopperTransactionUtils.recordItemRemoved(transactionId, movedItem);
         if (!hopperTransactions) {
             return;
         }
 
-        if (destIsHopper) {
-            if (destinationLocation == null) {
+        if (destination.hopper()) {
+            if (destination.location() == null) {
                 return;
             }
-            HopperTransactionUtils.recordItemAdded(destTransactionId, movedItem);
+            HopperTransactionUtils.recordItemAdded(destination.transactionId(), movedItem);
         }
-        if (!willLog) {
-            return;
+        if (willLog) {
+            enqueuePendingPull(transactionId, location, user, sourceHolder, sourceInventory, movedItem);
         }
+    }
 
+    private static boolean isValidPullArgs(Location location, InventoryHolder sourceHolder,
+            InventoryHolder destinationHolder, ItemStack item) {
+        return location != null
+                && location.getWorld() != null
+                && sourceHolder != null
+                && destinationHolder != null
+                && item != null
+                && item.getAmount() > 0;
+    }
+
+    private static boolean shouldLogPull(Config sourceConfig, boolean hopperTransactions, ItemStack item) {
+        return hopperTransactions
+                && sourceConfig.CONTAINER_TRANSACTIONS
+                && (!sourceConfig.HOPPER_FILTER_META || item.hasItemMeta());
+    }
+
+    private static PullDestination resolvePullDestination(InventoryHolder destinationHolder, Inventory destinationInventory) {
+        if (!Validate.isContainer(destinationHolder) || !Validate.isHopper(destinationHolder)) {
+            return new PullDestination(false, null, null);
+        }
+        Location destinationLocation = destinationInventory.getLocation();
+        String destTransactionId = destinationLocation != null ? HopperTransactionUtils.getTransactionId(destinationLocation) : null;
+        return new PullDestination(true, destinationLocation, destTransactionId);
+    }
+
+    private static boolean hasTrackedPullEndpoint(String sourceTxId, String destTxId) {
+        return HopperTransactionUtils.hasTransaction(sourceTxId)
+                || (destTxId != null && HopperTransactionUtils.hasTransaction(destTxId));
+    }
+
+    private static boolean checkPullCapacityOrAbort(Location pullLocation, Inventory destInv, ItemStack pulledItem) {
+        String pullId = HopperTransactionUtils.getHopperPullId(pullLocation);
+        Object[] previousAbort = ConfigHandler.hopperAbort.get(pullId);
+        ItemStack[] currentDest = destInv.getContents();
+        if (isRepeatedPullAbort(previousAbort, pulledItem, currentDest)) {
+            return false;
+        }
+        // Zero-clone canAdd check directly on destinationContents (eliminates full-box ItemStack.clone() per hopper tick!)
+        if (!ItemUtils.canAddContainer(currentDest, pulledItem, destInv.getMaxStackSize())) {
+            Object[] nextAbort = HopperTransactionUtils.createAbortState(
+                    previousAbort, ItemUtils.getContainerState(currentDest), pulledItem.clone());
+            ConfigHandler.hopperAbort.put(pullId, nextAbort);
+            return false;
+        }
+        ConfigHandler.hopperAbort.remove(pullId);
+        return true;
+    }
+
+    private static boolean isRepeatedPullAbort(Object[] abortEntry, ItemStack candidate, ItemStack[] currentContents) {
+        return abortEntry != null
+                && ((Set<?>) abortEntry[0]).contains(candidate)
+                && Arrays.equals(currentContents, (ItemStack[]) abortEntry[1]);
+    }
+
+    private static void enqueuePendingPull(String transactionId, Location location, String user,
+            InventoryHolder sourceHolder, Inventory sourceInventory, ItemStack movedItem) {
         Material sourceType = InventoryChangeListener.resolveContainerType(sourceHolder);
         PendingPull pending = pendingPulls.compute(transactionId, (key, current) -> {
-            PendingPull value = current;
-            if (value == null) {
-                value = new PendingPull(sourceInventory, location.clone(), sourceType, sourceInventory.getMaxStackSize());
-            }
+            PendingPull value = current != null
+                    ? current
+                    : new PendingPull(sourceInventory, location.clone(), sourceType, sourceInventory.getMaxStackSize());
             value.accumulator.add(user, movedItem);
             return value;
         });
@@ -101,6 +142,9 @@ public final class HopperPullListener {
         if (pending.scheduled.compareAndSet(false, true)) {
             Scheduler.runTask(CoreProtect.getInstance(), () -> capturePendingPull(transactionId, pending), pending.location);
         }
+    }
+
+    private record PullDestination(boolean hopper, Location location, String transactionId) {
     }
 
     static boolean hasPendingPull(Location location) {

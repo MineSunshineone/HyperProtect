@@ -147,8 +147,6 @@ public final class FarmControlConfig {
         }
     }
 
-    private static volatile FarmControlConfig ACTIVE = defaults();
-
     // Layer 1: Fine-grained machine & entity logging switches
     private final boolean hopperContainerTransfer;
     private final boolean hopperPickup;
@@ -327,11 +325,11 @@ public final class FarmControlConfig {
     }
 
     public static FarmControlConfig active() {
-        return ACTIVE;
+        return RuntimeFarmControl.active().engine().config();
     }
 
     public static void setActive(FarmControlConfig config) {
-        ACTIVE = Objects.requireNonNull(config, "config");
+        RuntimeFarmControl.active().engine().updateConfig(config);
     }
 
     public static FarmControlConfig defaults() {
@@ -350,269 +348,303 @@ public final class FarmControlConfig {
             return defaults();
         }
         Builder b = new Builder();
-
-        ConfigurationSection logging = root.getConfigurationSection("logging");
-        if (logging != null) {
-            b.hopperContainerTransfer = logging.getBoolean("hopper-container-transfer", b.hopperContainerTransfer);
-            b.hopperPickup = logging.getBoolean("hopper-pickup", b.hopperPickup);
-            b.hopperPickupKeepPlayerDrops = logging.getBoolean("hopper-pickup-keep-player-drops", b.hopperPickupKeepPlayerDrops);
-            b.hopperPickupKeepValuableMeta = logging.getBoolean("hopper-pickup-keep-valuable-meta", b.hopperPickupKeepValuableMeta);
-            b.dispenserContainer = logging.getBoolean("dispenser-container", b.dispenserContainer);
-            b.dispenserBlockPlace = logging.getBoolean("dispenser-block-place", b.dispenserBlockPlace);
-            b.dispenserBonemeal = logging.getBoolean("dispenser-bonemeal", b.dispenserBonemeal);
-            b.dispenserLiquid = logging.getBoolean("dispenser-liquid", b.dispenserLiquid);
-            b.dispenserShear = logging.getBoolean("dispenser-shear", b.dispenserShear);
-            b.copperGolemTransactions = logging.getBoolean("copper-golem-transactions", b.copperGolemTransactions);
-            b.crafterTransactions = logging.getBoolean("crafter-transactions", b.crafterTransactions);
-            b.furnaceTransactions = logging.getBoolean("furnace-transactions", b.furnaceTransactions);
-            b.cobbleGenerator = logging.getBoolean("cobble-generator", b.cobbleGenerator);
-            b.frostWalker = logging.getBoolean("frost-walker", b.frostWalker);
-            b.spongeAbsorb = logging.getBoolean("sponge-absorb", b.spongeAbsorb);
-            b.cauldronChange = logging.getBoolean("cauldron-change", b.cauldronChange);
-            b.cauldronNaturalChange = logging.getBoolean("cauldron-natural-change", b.cauldronNaturalChange);
-            b.playerBlockModify = logging.getBoolean("player-block-modify", b.playerBlockModify);
-            b.bucketEntity = logging.getBoolean("bucket-entity", b.bucketEntity);
-            b.indirectPlayerAttribution = logging.getBoolean("indirect-player-attribution", b.indirectPlayerAttribution);
-            b.explosionPlayerAttribution = logging.getBoolean("explosion-player-attribution", b.explosionPlayerAttribution);
-            b.liquidTrackingMaxAgeSeconds = logging.getInt("liquid-tracking-max-age-seconds", b.liquidTrackingMaxAgeSeconds);
-            b.fireTrackingMaxAgeSeconds = logging.getInt("fire-tracking-max-age-seconds", b.fireTrackingMaxAgeSeconds);
-            if (logging.contains("vehicle-destroy-environmental")) {
-                b.vehicleDestroyEnvironmental = logging.getBoolean("vehicle-destroy-environmental", b.vehicleDestroyEnvironmental);
-            }
-
-            ConfigurationSection entityChange = logging.getConfigurationSection("entity-change");
-            if (entityChange != null) {
-                b.witherBlockChange = entityChange.getBoolean("wither-block-change", b.witherBlockChange);
-                b.enderdragonBlockChange = entityChange.getBoolean("enderdragon", b.enderdragonBlockChange);
-                b.endermanBlockChange = entityChange.getBoolean("enderman", b.endermanBlockChange);
-                b.villagerFarming = entityChange.getBoolean("villager-farming", b.villagerFarming);
-                b.sheepGrazing = entityChange.getBoolean("sheep-grazing", b.sheepGrazing);
-                b.foxBerries = entityChange.getBoolean("fox-berries", b.foxBerries);
-                b.snowmanSnow = entityChange.getBoolean("snowman-snow", b.snowmanSnow);
-                b.ravagerZombieSilverfish = entityChange.getBoolean("ravager-zombie-silverfish", b.ravagerZombieSilverfish);
-                b.boatLilyPad = entityChange.getBoolean("boat-lily-pad", b.boatLilyPad);
-            }
-
-            ConfigurationSection mobFarms = logging.getConfigurationSection("mob-farms");
-            if (mobFarms != null) {
-                b.entityKillsEnvironmental = mobFarms.getBoolean("entity-kills-environmental", b.entityKillsEnvironmental);
-                if (mobFarms.contains("vehicle-destroy-environmental")) {
-                    b.vehicleDestroyEnvironmental = mobFarms.getBoolean("vehicle-destroy-environmental", b.vehicleDestroyEnvironmental);
-                }
-                b.mobFarmKills = mobFarms.getBoolean("mob-farm-kills", b.mobFarmKills);
-                b.mobFarmSpawns = mobFarms.getBoolean("mob-farm-spawns", b.mobFarmSpawns);
-                b.mobFarmDropsPickup = mobFarms.getBoolean("mob-farm-drops-pickup", b.mobFarmDropsPickup);
-                b.protectEquippedMobs = mobFarms.getBoolean("protect-equipped-mobs", b.protectEquippedMobs);
-                b.throttlePlayerAfkKills = mobFarms.getBoolean("throttle-player-afk-kills", b.throttlePlayerAfkKills);
-                ConfigurationSection typesSec = mobFarms.getConfigurationSection("types");
-                if (typesSec != null) {
-                    for (String rawKey : typesSec.getKeys(false)) {
-                        MobFarmCategory cat = MobFarmCategory.fromConfigKey(rawKey);
-                        if (cat != null) {
-                            b.mobFarmTypes.put(cat, typesSec.getBoolean(rawKey, true));
-                        }
-                    }
-                }
-                if (mobFarms.isList("bulk-drop-materials")) {
-                    b.mobFarmBulkDropMaterials.clear();
-                    for (String name : mobFarms.getStringList("bulk-drop-materials")) {
-                        Material mat = parseMaterial(name);
-                        if (mat != null) {
-                            b.mobFarmBulkDropMaterials.add(mat);
-                        }
-                    }
-                }
-            }
-        }
-
-        ConfigurationSection memory = root.getConfigurationSection("memory");
-        if (memory != null) {
-            String rawTracker = null;
-            if (memory.contains("farm-tracker")) {
-                rawTracker = String.valueOf(memory.get("farm-tracker", "auto")).trim();
-            }
-            else if (memory.contains("farm-control-scale")) {
-                rawTracker = String.valueOf(memory.get("farm-control-scale", "auto")).trim();
-            }
-            if (rawTracker != null && !rawTracker.isEmpty() && !"auto".equalsIgnoreCase(rawTracker)) {
-                b.farmControlScaleSpec = rawTracker;
-            }
-            else if (memory.contains("profile")) {
-                String profileSpec = String.valueOf(memory.get("profile", "auto")).trim().toLowerCase(Locale.ROOT);
-                if (!profileSpec.isEmpty() && !"auto".equals(profileSpec)) {
-                    b.farmControlScaleSpec = profileSpec;
-                }
-            }
-        }
-
-        ConfigurationSection fc = root.getConfigurationSection("farm-control");
-        if (fc != null) {
-            b.enabled = fc.getBoolean("enabled", b.enabled);
-            b.mode = Mode.parse(fc.getString("mode"), b.mode);
-            b.neverSuppressPlayers = fc.getBoolean("never-suppress-players", b.neverSuppressPlayers);
-            if (fc.contains("scale")) {
-                b.farmControlScaleSpec = String.valueOf(fc.get("scale", b.farmControlScaleSpec));
-            }
-            if (fc.isList("never-suppress-blocks")) {
-                List<String> list = fc.getStringList("never-suppress-blocks");
-                b.neverSuppressBlocks.clear();
-                b.neverSuppressCustomBlocks.clear();
-                b.protectContainers = false;
-                b.protectSigns = false;
-                b.protectBeds = false;
-                b.protectDoors = false;
-                for (String entry : list) {
-                    if (entry == null) {
-                        continue;
-                    }
-                    String trimmed = entry.trim();
-                    if (trimmed.isEmpty()) {
-                        continue;
-                    }
-                    if ("#containers".equalsIgnoreCase(trimmed)) {
-                        b.protectContainers = true;
-                    }
-                    else if ("#signs".equalsIgnoreCase(trimmed)) {
-                        b.protectSigns = true;
-                    }
-                    else if ("#beds".equalsIgnoreCase(trimmed) || "#bed".equalsIgnoreCase(trimmed)) {
-                        b.protectBeds = true;
-                    }
-                    else if ("#doors".equalsIgnoreCase(trimmed) || "#door".equalsIgnoreCase(trimmed)) {
-                        b.protectDoors = true;
-                    }
-                    else if (trimmed.contains(":")) {
-                        String normalized = normalizeCustomBlockId(trimmed);
-                        if (normalized != null) {
-                            if (normalized.startsWith("minecraft:")) {
-                                Material mat = parseMaterial(normalized.substring("minecraft:".length()));
-                                if (mat != null) {
-                                    b.neverSuppressBlocks.add(mat);
-                                }
-                            }
-                            else {
-                                b.neverSuppressCustomBlocks.add(normalized);
-                            }
-                        }
-                    }
-                    else {
-                        Material mat = parseMaterial(trimmed);
-                        if (mat != null) {
-                            b.neverSuppressBlocks.add(mat);
-                        }
-                    }
-                }
-            }
-
-            ConfigurationSection valuable = fc.getConfigurationSection("never-suppress-valuable-items");
-            if (valuable != null) {
-                b.keepItemMetaValuable = valuable.getBoolean("keep-item-meta", b.keepItemMetaValuable);
-                if (valuable.isList("materials")) {
-                    b.valuableItemMaterials.clear();
-                    b.valuableCustomItems.clear();
-                    b.protectShulkerBoxes = false;
-                    b.protectBundles = false;
-                    b.protectNetheriteGear = false;
-                    b.protectDiamondGear = false;
-                    b.protectSmithingTemplates = false;
-                    b.protectHeads = false;
-                    b.protectMusicDiscs = false;
-                    for (String raw : valuable.getStringList("materials")) {
-                        if (raw == null) {
-                            continue;
-                        }
-                        String trimmed = raw.trim();
-                        if (trimmed.isEmpty()) {
-                            continue;
-                        }
-                        if ("#shulker_boxes".equalsIgnoreCase(trimmed) || "#shulker_box".equalsIgnoreCase(trimmed)) {
-                            b.protectShulkerBoxes = true;
-                        }
-                        else if ("#bundles".equalsIgnoreCase(trimmed) || "#bundle".equalsIgnoreCase(trimmed)) {
-                            b.protectBundles = true;
-                        }
-                        else if ("#netherite_gear".equalsIgnoreCase(trimmed)) {
-                            b.protectNetheriteGear = true;
-                        }
-                        else if ("#diamond_gear".equalsIgnoreCase(trimmed)) {
-                            b.protectDiamondGear = true;
-                        }
-                        else if ("#smithing_templates".equalsIgnoreCase(trimmed)) {
-                            b.protectSmithingTemplates = true;
-                        }
-                        else if ("#heads".equalsIgnoreCase(trimmed) || "#skulls".equalsIgnoreCase(trimmed)) {
-                            b.protectHeads = true;
-                        }
-                        else if ("#music_discs".equalsIgnoreCase(trimmed)) {
-                            b.protectMusicDiscs = true;
-                        }
-                        else if (trimmed.contains(":")) {
-                            String normalized = normalizeCustomBlockId(trimmed);
-                            if (normalized != null) {
-                                if (normalized.startsWith("minecraft:")) {
-                                    Material mat = parseMaterial(normalized.substring("minecraft:".length()));
-                                    if (mat != null) {
-                                        b.valuableItemMaterials.add(mat);
-                                    }
-                                }
-                                else {
-                                    b.valuableCustomItems.add(normalized);
-                                }
-                            }
-                        }
-                        else {
-                            Material mat = parseMaterial(trimmed);
-                            if (mat != null) {
-                                b.valuableItemMaterials.add(mat);
-                            }
-                        }
-                    }
-                }
-            }
-
-            ConfigurationSection coalescing = fc.getConfigurationSection("container-coalescing");
-            if (coalescing != null) {
-                b.containerCoalescingEnabled = coalescing.getBoolean("enabled", b.containerCoalescingEnabled);
-                b.containerCoalescingWindowSeconds = WindowSetting.parse("farm-control.container-coalescing.window-seconds",
-                        coalescing.getString("window-seconds", "auto"), 1, 86400);
-                b.containerCoalescingMaxStackPerBatch = coalescing.getInt("max-stack-per-batch", b.containerCoalescingMaxStackPerBatch);
-                b.containerCoalescingMaxActiveContainers = coalescing.getInt("max-active-containers", b.containerCoalescingMaxActiveContainers);
-                b.containerCoalescingHotSummaryMaxAmount = coalescing.getInt("hot-summary-max-amount", b.containerCoalescingHotSummaryMaxAmount);
-            }
-
-            ConfigurationSection rulesSec = fc.getConfigurationSection("rules");
-            if (rulesSec != null) {
-                for (RuleId id : RuleId.values()) {
-                    ConfigurationSection rs = rulesSec.getConfigurationSection(id.configKey());
-                    if (rs != null) {
-                        RuleConfig def = b.rules.get(id);
-                        Scope scope = parseScope(rs.getString("scope"), def.scope());
-                        Action action = parseAction(rs.getString("action"), def.action());
-                        Mode modeOverride = Mode.parseOverride(rs.getString("mode"), def.modeOverride());
-                        b.rules.put(id, new RuleConfig(
-                                scope,
-                                rs.getInt("window-seconds", def.windowSeconds()),
-                                rs.getInt("burst-allow", def.burstAllow()),
-                                action,
-                                rs.getInt("sample-interval-seconds", def.sampleIntervalSeconds()),
-                                rs.getInt("cooldown-seconds", def.cooldownSeconds()),
-                                rs.getBoolean("enable-entity-cage-detector", def.enableEntityCageDetector()),
-                                rs.getBoolean("farmable-materials-only", def.farmableMaterialsOnly()),
-                                modeOverride));
-                    }
-                }
-            }
-
-            ConfigurationSection dedup = fc.getConfigurationSection("player-interaction-dedup");
-            if (dedup != null) {
-                b.playerInteractionDedupEnabled = dedup.getBoolean("enabled", b.playerInteractionDedupEnabled);
-                b.playerContainerCooldownSeconds = dedup.getInt("container-cooldown-seconds", b.playerContainerCooldownSeconds);
-                b.playerRedstoneDoorCooldownSeconds = dedup.getInt("redstone-door-cooldown-seconds", b.playerRedstoneDoorCooldownSeconds);
-                b.playerEntityCooldownSeconds = dedup.getInt("entity-cooldown-seconds", b.playerEntityCooldownSeconds);
-            }
-        }
-
+        applyLoggingYaml(root.getConfigurationSection("logging"), b);
+        applyMemoryYaml(root.getConfigurationSection("memory"), b);
+        applyFarmControlYaml(root.getConfigurationSection("farm-control"), b);
         return b.build();
+    }
+
+    private static void applyLoggingYaml(ConfigurationSection logging, Builder b) {
+        if (logging == null) {
+            return;
+        }
+        b.hopperContainerTransfer = logging.getBoolean("hopper-container-transfer", b.hopperContainerTransfer);
+        b.hopperPickup = logging.getBoolean("hopper-pickup", b.hopperPickup);
+        b.hopperPickupKeepPlayerDrops = logging.getBoolean("hopper-pickup-keep-player-drops", b.hopperPickupKeepPlayerDrops);
+        b.hopperPickupKeepValuableMeta = logging.getBoolean("hopper-pickup-keep-valuable-meta", b.hopperPickupKeepValuableMeta);
+        b.dispenserContainer = logging.getBoolean("dispenser-container", b.dispenserContainer);
+        b.dispenserBlockPlace = logging.getBoolean("dispenser-block-place", b.dispenserBlockPlace);
+        b.dispenserBonemeal = logging.getBoolean("dispenser-bonemeal", b.dispenserBonemeal);
+        b.dispenserLiquid = logging.getBoolean("dispenser-liquid", b.dispenserLiquid);
+        b.dispenserShear = logging.getBoolean("dispenser-shear", b.dispenserShear);
+        b.copperGolemTransactions = logging.getBoolean("copper-golem-transactions", b.copperGolemTransactions);
+        b.crafterTransactions = logging.getBoolean("crafter-transactions", b.crafterTransactions);
+        b.furnaceTransactions = logging.getBoolean("furnace-transactions", b.furnaceTransactions);
+        b.cobbleGenerator = logging.getBoolean("cobble-generator", b.cobbleGenerator);
+        b.frostWalker = logging.getBoolean("frost-walker", b.frostWalker);
+        b.spongeAbsorb = logging.getBoolean("sponge-absorb", b.spongeAbsorb);
+        b.cauldronChange = logging.getBoolean("cauldron-change", b.cauldronChange);
+        b.cauldronNaturalChange = logging.getBoolean("cauldron-natural-change", b.cauldronNaturalChange);
+        b.playerBlockModify = logging.getBoolean("player-block-modify", b.playerBlockModify);
+        b.bucketEntity = logging.getBoolean("bucket-entity", b.bucketEntity);
+        b.indirectPlayerAttribution = logging.getBoolean("indirect-player-attribution", b.indirectPlayerAttribution);
+        b.explosionPlayerAttribution = logging.getBoolean("explosion-player-attribution", b.explosionPlayerAttribution);
+        b.liquidTrackingMaxAgeSeconds = logging.getInt("liquid-tracking-max-age-seconds", b.liquidTrackingMaxAgeSeconds);
+        b.fireTrackingMaxAgeSeconds = logging.getInt("fire-tracking-max-age-seconds", b.fireTrackingMaxAgeSeconds);
+        if (logging.contains("vehicle-destroy-environmental")) {
+            b.vehicleDestroyEnvironmental = logging.getBoolean("vehicle-destroy-environmental", b.vehicleDestroyEnvironmental);
+        }
+        applyEntityChangeYaml(logging.getConfigurationSection("entity-change"), b);
+        applyMobFarmsYaml(logging.getConfigurationSection("mob-farms"), b);
+    }
+
+    private static void applyEntityChangeYaml(ConfigurationSection entityChange, Builder b) {
+        if (entityChange == null) {
+            return;
+        }
+        b.witherBlockChange = entityChange.getBoolean("wither-block-change", b.witherBlockChange);
+        b.enderdragonBlockChange = entityChange.getBoolean("enderdragon", b.enderdragonBlockChange);
+        b.endermanBlockChange = entityChange.getBoolean("enderman", b.endermanBlockChange);
+        b.villagerFarming = entityChange.getBoolean("villager-farming", b.villagerFarming);
+        b.sheepGrazing = entityChange.getBoolean("sheep-grazing", b.sheepGrazing);
+        b.foxBerries = entityChange.getBoolean("fox-berries", b.foxBerries);
+        b.snowmanSnow = entityChange.getBoolean("snowman-snow", b.snowmanSnow);
+        b.ravagerZombieSilverfish = entityChange.getBoolean("ravager-zombie-silverfish", b.ravagerZombieSilverfish);
+        b.boatLilyPad = entityChange.getBoolean("boat-lily-pad", b.boatLilyPad);
+    }
+
+    private static void applyMobFarmsYaml(ConfigurationSection mobFarms, Builder b) {
+        if (mobFarms == null) {
+            return;
+        }
+        b.entityKillsEnvironmental = mobFarms.getBoolean("entity-kills-environmental", b.entityKillsEnvironmental);
+        if (mobFarms.contains("vehicle-destroy-environmental")) {
+            b.vehicleDestroyEnvironmental = mobFarms.getBoolean("vehicle-destroy-environmental", b.vehicleDestroyEnvironmental);
+        }
+        b.mobFarmKills = mobFarms.getBoolean("mob-farm-kills", b.mobFarmKills);
+        b.mobFarmSpawns = mobFarms.getBoolean("mob-farm-spawns", b.mobFarmSpawns);
+        b.mobFarmDropsPickup = mobFarms.getBoolean("mob-farm-drops-pickup", b.mobFarmDropsPickup);
+        b.protectEquippedMobs = mobFarms.getBoolean("protect-equipped-mobs", b.protectEquippedMobs);
+        b.throttlePlayerAfkKills = mobFarms.getBoolean("throttle-player-afk-kills", b.throttlePlayerAfkKills);
+        applyMobFarmTypesYaml(mobFarms.getConfigurationSection("types"), b);
+        if (mobFarms.isList("bulk-drop-materials")) {
+            b.mobFarmBulkDropMaterials.clear();
+            for (String name : mobFarms.getStringList("bulk-drop-materials")) {
+                Material mat = parseMaterial(name);
+                if (mat != null) {
+                    b.mobFarmBulkDropMaterials.add(mat);
+                }
+            }
+        }
+    }
+
+    private static void applyMobFarmTypesYaml(ConfigurationSection typesSec, Builder b) {
+        if (typesSec == null) {
+            return;
+        }
+        for (String rawKey : typesSec.getKeys(false)) {
+            MobFarmCategory cat = MobFarmCategory.fromConfigKey(rawKey);
+            if (cat != null) {
+                b.mobFarmTypes.put(cat, typesSec.getBoolean(rawKey, true));
+            }
+        }
+    }
+
+    private static void applyMemoryYaml(ConfigurationSection memory, Builder b) {
+        if (memory == null) {
+            return;
+        }
+        String rawTracker = readMemoryTrackerSpec(memory);
+        if (rawTracker != null && !rawTracker.isEmpty() && !"auto".equalsIgnoreCase(rawTracker)) {
+            b.farmControlScaleSpec = rawTracker;
+        }
+        else if (memory.contains("profile")) {
+            String profileSpec = String.valueOf(memory.get("profile", "auto")).trim().toLowerCase(Locale.ROOT);
+            if (!profileSpec.isEmpty() && !"auto".equals(profileSpec)) {
+                b.farmControlScaleSpec = profileSpec;
+            }
+        }
+    }
+
+    private static String readMemoryTrackerSpec(ConfigurationSection memory) {
+        if (memory.contains("farm-tracker")) {
+            return String.valueOf(memory.get("farm-tracker", "auto")).trim();
+        }
+        if (memory.contains("farm-control-scale")) {
+            return String.valueOf(memory.get("farm-control-scale", "auto")).trim();
+        }
+        return null;
+    }
+
+    private static void applyFarmControlYaml(ConfigurationSection fc, Builder b) {
+        if (fc == null) {
+            return;
+        }
+        b.enabled = fc.getBoolean("enabled", b.enabled);
+        b.mode = Mode.parse(fc.getString("mode"), b.mode);
+        b.neverSuppressPlayers = fc.getBoolean("never-suppress-players", b.neverSuppressPlayers);
+        if (fc.contains("scale")) {
+            b.farmControlScaleSpec = String.valueOf(fc.get("scale", b.farmControlScaleSpec));
+        }
+        if (fc.isList("never-suppress-blocks")) {
+            applyNeverSuppressBlocksYaml(fc.getStringList("never-suppress-blocks"), b);
+        }
+        applyValuableItemsYaml(fc.getConfigurationSection("never-suppress-valuable-items"), b);
+        applyContainerCoalescingYaml(fc.getConfigurationSection("container-coalescing"), b);
+        applyRulesYaml(fc.getConfigurationSection("rules"), b);
+        applyPlayerDedupYaml(fc.getConfigurationSection("player-interaction-dedup"), b);
+    }
+
+    private static void applyNeverSuppressBlocksYaml(List<String> list, Builder b) {
+        b.neverSuppressBlocks.clear();
+        b.neverSuppressCustomBlocks.clear();
+        b.protectContainers = false;
+        b.protectSigns = false;
+        b.protectBeds = false;
+        b.protectDoors = false;
+        for (String entry : list) {
+            String trimmed = entry == null ? "" : entry.trim();
+            if (!trimmed.isEmpty() && !applyBlockGroupTag(trimmed, b)) {
+                addMaterialOrCustomId(trimmed, b.neverSuppressBlocks, b.neverSuppressCustomBlocks);
+            }
+        }
+    }
+
+    private static boolean applyBlockGroupTag(String tag, Builder b) {
+        switch (tag.toLowerCase(Locale.ROOT)) {
+            case "#containers":
+                b.protectContainers = true;
+                return true;
+            case "#signs":
+                b.protectSigns = true;
+                return true;
+            case "#beds":
+            case "#bed":
+                b.protectBeds = true;
+                return true;
+            case "#doors":
+            case "#door":
+                b.protectDoors = true;
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static void applyValuableItemsYaml(ConfigurationSection valuable, Builder b) {
+        if (valuable == null) {
+            return;
+        }
+        b.keepItemMetaValuable = valuable.getBoolean("keep-item-meta", b.keepItemMetaValuable);
+        if (!valuable.isList("materials")) {
+            return;
+        }
+        b.valuableItemMaterials.clear();
+        b.valuableCustomItems.clear();
+        b.protectShulkerBoxes = false;
+        b.protectBundles = false;
+        b.protectNetheriteGear = false;
+        b.protectDiamondGear = false;
+        b.protectSmithingTemplates = false;
+        b.protectHeads = false;
+        b.protectMusicDiscs = false;
+        for (String raw : valuable.getStringList("materials")) {
+            String trimmed = raw == null ? "" : raw.trim();
+            if (!trimmed.isEmpty() && !applyValuableItemGroupTag(trimmed, b)) {
+                addMaterialOrCustomId(trimmed, b.valuableItemMaterials, b.valuableCustomItems);
+            }
+        }
+    }
+
+    private static boolean applyValuableItemGroupTag(String tag, Builder b) {
+        switch (tag.toLowerCase(Locale.ROOT)) {
+            case "#shulker_boxes":
+            case "#shulker_box":
+                b.protectShulkerBoxes = true;
+                return true;
+            case "#bundles":
+            case "#bundle":
+                b.protectBundles = true;
+                return true;
+            case "#netherite_gear":
+                b.protectNetheriteGear = true;
+                return true;
+            case "#diamond_gear":
+                b.protectDiamondGear = true;
+                return true;
+            case "#smithing_templates":
+                b.protectSmithingTemplates = true;
+                return true;
+            case "#heads":
+            case "#skulls":
+                b.protectHeads = true;
+                return true;
+            case "#music_discs":
+                b.protectMusicDiscs = true;
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static void addMaterialOrCustomId(String trimmed, Set<Material> materials, Set<String> customIds) {
+        if (!trimmed.contains(":")) {
+            Material mat = parseMaterial(trimmed);
+            if (mat != null) {
+                materials.add(mat);
+            }
+            return;
+        }
+        String normalized = normalizeCustomBlockId(trimmed);
+        if (normalized == null) {
+            return;
+        }
+        if (normalized.startsWith("minecraft:")) {
+            Material mat = parseMaterial(normalized.substring("minecraft:".length()));
+            if (mat != null) {
+                materials.add(mat);
+            }
+        }
+        else {
+            customIds.add(normalized);
+        }
+    }
+
+    private static void applyContainerCoalescingYaml(ConfigurationSection coalescing, Builder b) {
+        if (coalescing == null) {
+            return;
+        }
+        b.containerCoalescingEnabled = coalescing.getBoolean("enabled", b.containerCoalescingEnabled);
+        b.containerCoalescingWindowSeconds = WindowSetting.parse("farm-control.container-coalescing.window-seconds",
+                coalescing.getString("window-seconds", "auto"), 1, 86400);
+        b.containerCoalescingMaxStackPerBatch = coalescing.getInt("max-stack-per-batch", b.containerCoalescingMaxStackPerBatch);
+        b.containerCoalescingMaxActiveContainers = coalescing.getInt("max-active-containers", b.containerCoalescingMaxActiveContainers);
+        b.containerCoalescingHotSummaryMaxAmount = coalescing.getInt("hot-summary-max-amount", b.containerCoalescingHotSummaryMaxAmount);
+    }
+
+    private static void applyRulesYaml(ConfigurationSection rulesSec, Builder b) {
+        if (rulesSec == null) {
+            return;
+        }
+        for (RuleId id : RuleId.values()) {
+            ConfigurationSection rs = rulesSec.getConfigurationSection(id.configKey());
+            if (rs != null) {
+                RuleConfig def = b.rules.get(id);
+                Scope scope = parseScope(rs.getString("scope"), def.scope());
+                Action action = parseAction(rs.getString("action"), def.action());
+                Mode modeOverride = Mode.parseOverride(rs.getString("mode"), def.modeOverride());
+                b.rules.put(id, new RuleConfig(
+                        scope,
+                        rs.getInt("window-seconds", def.windowSeconds()),
+                        rs.getInt("burst-allow", def.burstAllow()),
+                        action,
+                        rs.getInt("sample-interval-seconds", def.sampleIntervalSeconds()),
+                        rs.getInt("cooldown-seconds", def.cooldownSeconds()),
+                        rs.getBoolean("enable-entity-cage-detector", def.enableEntityCageDetector()),
+                        rs.getBoolean("farmable-materials-only", def.farmableMaterialsOnly()),
+                        modeOverride));
+            }
+        }
+    }
+
+    private static void applyPlayerDedupYaml(ConfigurationSection dedup, Builder b) {
+        if (dedup == null) {
+            return;
+        }
+        b.playerInteractionDedupEnabled = dedup.getBoolean("enabled", b.playerInteractionDedupEnabled);
+        b.playerContainerCooldownSeconds = dedup.getInt("container-cooldown-seconds", b.playerContainerCooldownSeconds);
+        b.playerRedstoneDoorCooldownSeconds = dedup.getInt("redstone-door-cooldown-seconds", b.playerRedstoneDoorCooldownSeconds);
+        b.playerEntityCooldownSeconds = dedup.getInt("entity-cooldown-seconds", b.playerEntityCooldownSeconds);
     }
 
     public static double resolveScaleFactor(String spec, long maxHeapBytes) {
@@ -641,6 +673,7 @@ public final class FarmControlConfig {
                         }
                     }
                     catch (NumberFormatException ignored) {
+                        // Fall back to heap-proportional scaling
                     }
                     break;
             }
@@ -667,11 +700,8 @@ public final class FarmControlConfig {
     }
 
     public boolean isProtectedBlock(Material material, String customBlockId) {
-        if (customBlockId != null && !customBlockId.isEmpty() && !neverSuppressCustomBlocks.isEmpty()) {
-            String normalized = normalizeCustomBlockId(customBlockId);
-            if (normalized != null && neverSuppressCustomBlocks.contains(normalized)) {
-                return true;
-            }
+        if (isProtectedCustomBlock(customBlockId)) {
+            return true;
         }
         if (material == null) {
             return false;
@@ -679,19 +709,22 @@ public final class FarmControlConfig {
         if (neverSuppressBlocks.contains(material)) {
             return true;
         }
-        if (protectContainers && isContainerMaterial(material)) {
-            return true;
+        return isProtectedBlockCategory(material);
+    }
+
+    private boolean isProtectedCustomBlock(String customBlockId) {
+        if (customBlockId == null || customBlockId.isEmpty() || neverSuppressCustomBlocks.isEmpty()) {
+            return false;
         }
-        if (protectSigns && isSignMaterial(material)) {
-            return true;
-        }
-        if (protectBeds && isBedMaterial(material)) {
-            return true;
-        }
-        if (protectDoors && isDoorMaterial(material)) {
-            return true;
-        }
-        return false;
+        String normalized = normalizeCustomBlockId(customBlockId);
+        return normalized != null && neverSuppressCustomBlocks.contains(normalized);
+    }
+
+    private boolean isProtectedBlockCategory(Material material) {
+        return (protectContainers && isContainerMaterial(material))
+                || (protectSigns && isSignMaterial(material))
+                || (protectBeds && isBedMaterial(material))
+                || (protectDoors && isDoorMaterial(material));
     }
 
     public boolean isValuableItem(ItemStack item) {
@@ -721,29 +754,27 @@ public final class FarmControlConfig {
         if (valuableItemMaterials.contains(type)) {
             return true;
         }
-        if (protectShulkerBoxes && isShulkerBox(type)) {
+        if ((protectShulkerBoxes && isShulkerBox(type)) || (protectBundles && isBundle(type))) {
             return true;
         }
-        if (protectBundles && isBundle(type)) {
-            return true;
-        }
-        String name = type.name();
-        if (protectNetheriteGear && isNetheriteGearName(name)) {
-            return true;
-        }
-        if (protectDiamondGear && isDiamondGearName(name)) {
+        return isValuableNamedMaterial(type.name());
+    }
+
+    private boolean isValuableNamedMaterial(String name) {
+        if ((protectNetheriteGear && isNetheriteGearName(name)) || (protectDiamondGear && isDiamondGearName(name))) {
             return true;
         }
         if (protectSmithingTemplates && name.endsWith("_SMITHING_TEMPLATE")) {
             return true;
         }
-        if (protectHeads && (name.endsWith("_HEAD") || name.endsWith("_SKULL"))) {
+        if (protectHeads && isHeadOrSkullName(name)) {
             return true;
         }
-        if (protectMusicDiscs && name.startsWith("MUSIC_DISC_")) {
-            return true;
-        }
-        return false;
+        return protectMusicDiscs && name.startsWith("MUSIC_DISC_");
+    }
+
+    private static boolean isHeadOrSkullName(String name) {
+        return name.endsWith("_HEAD") || name.endsWith("_SKULL");
     }
 
     private static boolean isNetheriteGearName(String name) {
