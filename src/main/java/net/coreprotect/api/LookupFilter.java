@@ -444,12 +444,21 @@ final class LookupFilter {
         if (isDrivenByRollbackState(baseTable, type) || worldId == null || location == null || radius <= 0) {
             return false;
         }
-        if (effectiveLimitCount() <= 0 || armLimit() <= 0L) {
+        if (!hasPositivePagedLimit() || hasGridLateralDisqualifyingFilter(extraTypeFilter, hasRareActionFilter)) {
             return false;
         }
-        if (hasIncludedUserFilter() || !includeMaterials.isEmpty() || extraTypeFilter || hasRareActionFilter) {
-            return false;
-        }
+        return isMultiCellGridSpanWithinLimit();
+    }
+
+    private boolean hasPositivePagedLimit() {
+        return effectiveLimitCount() > 0 && armLimit() > 0L;
+    }
+
+    private boolean hasGridLateralDisqualifyingFilter(boolean extraTypeFilter, boolean hasRareActionFilter) {
+        return hasIncludedUserFilter() || !includeMaterials.isEmpty() || extraTypeFilter || hasRareActionFilter;
+    }
+
+    private boolean isMultiCellGridSpanWithinLimit() {
         int minX = clampToInt((long) location.getBlockX() - radius);
         int maxX = clampToInt((long) location.getBlockX() + radius);
         int minZ = clampToInt((long) location.getBlockZ() - radius);
@@ -466,44 +475,49 @@ final class LookupFilter {
      */
     KeyLateralSpec resolveKeyLateral(String baseTable, DatabaseType type, boolean blockMaterialMode,
             boolean inventoryBlock, int[] extraTypeIds, boolean hasExtraTypeFilter) {
-        if (type == null || !type.isPostgreSQL() || hasLocation() || effectiveLimitCount() <= 0 || armLimit() <= 0L) {
-            return null;
-        }
-        if (isDrivenByRollbackState(baseTable, type)) {
+        if (type == null || !type.isPostgreSQL() || hasLocation() || !hasPositivePagedLimit()
+                || isDrivenByRollbackState(baseTable, type)) {
             return null;
         }
         boolean hasUserFilter = hasIncludedUserFilter();
         boolean hasTypeFilter = !includeMaterials.isEmpty() || hasExtraTypeFilter;
-
-        if (!hasTypeFilter && userId == null && includeUserIds != null && !includeUserIds.isEmpty()) {
-            int[] ids = parseDistinctIntIds(includeUserIds);
-            if (ids.length >= MIN_KEY_LATERAL_IDS && ids.length <= MAX_KEY_LATERAL_IDS) {
-                return new KeyLateralSpec(type.getUserColumn(), ids, true);
+        if (!hasTypeFilter) {
+            KeyLateralSpec userSpec = resolveUserKeyLateral(type);
+            if (userSpec != null) {
+                return userSpec;
             }
         }
         if (!hasUserFilter && supportsTypeIndex(baseTable)) {
-            if (extraTypeIds != null) {
-                int[] ids = distinctIntArray(extraTypeIds);
-                if (ids.length >= MIN_KEY_LATERAL_IDS && ids.length <= MAX_KEY_LATERAL_IDS) {
-                    return new KeyLateralSpec("type", ids, false);
-                }
-            }
-            else if (!includeMaterials.isEmpty()) {
-                if (blockMaterialMode) {
-                    if (buildLegacyStonePredicate(includeMaterials, type, "") == null) {
-                        int[] ids = materialIdArray(includeMaterials, false);
-                        if (ids.length >= MIN_KEY_LATERAL_IDS && ids.length <= MAX_KEY_LATERAL_IDS) {
-                            return new KeyLateralSpec("type", ids, false);
-                        }
-                    }
-                }
-                else {
-                    int[] ids = materialIdArray(includeMaterials, inventoryBlock);
-                    if (ids.length >= MIN_KEY_LATERAL_IDS && ids.length <= MAX_KEY_LATERAL_IDS) {
-                        return new KeyLateralSpec("type", ids, false);
-                    }
-                }
-            }
+            return resolveTypeKeyLateral(type, blockMaterialMode, inventoryBlock, extraTypeIds);
+        }
+        return null;
+    }
+
+    private KeyLateralSpec resolveUserKeyLateral(DatabaseType type) {
+        if (userId != null || includeUserIds == null || includeUserIds.isEmpty()) {
+            return null;
+        }
+        return buildBoundedKeyLateral(type.getUserColumn(), parseDistinctIntIds(includeUserIds), true);
+    }
+
+    private KeyLateralSpec resolveTypeKeyLateral(DatabaseType type, boolean blockMaterialMode,
+            boolean inventoryBlock, int[] extraTypeIds) {
+        if (extraTypeIds != null) {
+            return buildBoundedKeyLateral("type", distinctIntArray(extraTypeIds), false);
+        }
+        if (includeMaterials.isEmpty()) {
+            return null;
+        }
+        if (blockMaterialMode && buildLegacyStonePredicate(includeMaterials, type, "") != null) {
+            return null;
+        }
+        int[] ids = materialIdArray(includeMaterials, !blockMaterialMode && inventoryBlock);
+        return buildBoundedKeyLateral("type", ids, false);
+    }
+
+    private static KeyLateralSpec buildBoundedKeyLateral(String column, int[] ids, boolean isUserKey) {
+        if (ids.length >= MIN_KEY_LATERAL_IDS && ids.length <= MAX_KEY_LATERAL_IDS) {
+            return new KeyLateralSpec(column, ids, isUserKey);
         }
         return null;
     }
@@ -1042,8 +1056,7 @@ final class LookupFilter {
         if (type == null || !type.isPostgreSQL()) {
             return innerLimitedQuery;
         }
-        boolean joinRollback = LookupRaw.useRollbackStateTable(type)
-                && (rollbackTableId >= 0 || rollbackTableId == MULTI_TABLE_RS_ID);
+        boolean joinRollback = shouldJoinDeferredRollback(rollbackTableId, type);
         if (!resolveMeta && !joinRollback) {
             return innerLimitedQuery;
         }
@@ -1057,6 +1070,20 @@ final class LookupFilter {
             wrapped.append(", COALESCE(rs.rolled_back, 0) AS effective_rolled_back");
         }
         wrapped.append(" FROM (").append(innerLimitedQuery).append(") AS q");
+        appendDeferredPgLeftJoins(wrapped, rollbackTableId, resolveMeta, joinRollback, prefix);
+        if (outerOrderBy != null && !outerOrderBy.isEmpty()) {
+            wrapped.append(" ORDER BY ").append(outerOrderBy);
+        }
+        return wrapped.build();
+    }
+
+    private static boolean shouldJoinDeferredRollback(short rollbackTableId, DatabaseType type) {
+        return LookupRaw.useRollbackStateTable(type)
+                && (rollbackTableId >= 0 || rollbackTableId == MULTI_TABLE_RS_ID);
+    }
+
+    private static void appendDeferredPgLeftJoins(LookupRaw.SqlBuilder wrapped, short rollbackTableId,
+            boolean resolveMeta, boolean joinRollback, TablePrefix prefix) {
         if (resolveMeta) {
             wrapped.append(" LEFT JOIN ").append(prefix.table("item_meta_map"))
                     .append(" m ON m.id = q.meta_id");
@@ -1070,10 +1097,6 @@ final class LookupFilter {
                 wrapped.append("rs.table_id = q.rs_table_id AND rs.event_rowid = q.id");
             }
         }
-        if (outerOrderBy != null && !outerOrderBy.isEmpty()) {
-            wrapped.append(" ORDER BY ").append(outerOrderBy);
-        }
-        return wrapped.build();
     }
 
     static int readRolledBack(ResultSet results, DatabaseType type) throws SQLException {
@@ -1105,15 +1128,9 @@ final class LookupFilter {
 
     private LookupRaw.BoundSql buildLegacyStonePredicate(List<Material> materials, DatabaseType type, String qualifier) {
         boolean isPg = type != null && type.isPostgreSQL();
-        List<Integer> stoneDataList = new ArrayList<>();
-        for (int data = 1; data <= 6; data++) {
-            Material material = Material.getMaterial(StringUtils.nameFilter("stone", data).toUpperCase(Locale.ROOT));
-            if (material != null && materials.contains(material)) {
-                stoneDataList.add(Integer.valueOf(data));
-            }
-        }
+        int[] stoneDataValues = collectLegacyStoneDataValues(materials);
         boolean includeBaseStone = materials.contains(Material.STONE);
-        if (!includeBaseStone && stoneDataList.isEmpty()) {
+        if (!includeBaseStone && stoneDataValues.length == 0) {
             return null;
         }
         int[] stoneIds = materialIdArray(List.of(Material.STONE), false);
@@ -1130,7 +1147,24 @@ final class LookupFilter {
             sb.append(qualifier).append("type IN (").append(joinIntIds(stoneIds)).append(')');
         }
         sb.append(" AND (");
-        boolean added = false;
+        appendLegacyStoneDataClause(sb, includeBaseStone, stoneDataValues, isPg, type, qualifier);
+        sb.append("))");
+        return sb.build();
+    }
+
+    private static int[] collectLegacyStoneDataValues(List<Material> materials) {
+        List<Integer> stoneDataList = new ArrayList<>();
+        for (int data = 1; data <= 6; data++) {
+            Material material = Material.getMaterial(StringUtils.nameFilter("stone", data).toUpperCase(Locale.ROOT));
+            if (material != null && materials.contains(material)) {
+                stoneDataList.add(Integer.valueOf(data));
+            }
+        }
+        return stoneDataList.stream().mapToInt(Integer::intValue).toArray();
+    }
+
+    private static void appendLegacyStoneDataClause(LookupRaw.SqlBuilder sb, boolean includeBaseStone,
+            int[] stoneDataValues, boolean isPg, DatabaseType type, String qualifier) {
         if (includeBaseStone) {
             // On PG, hp_block.data is INTEGER NOT NULL DEFAULT 0; avoid non-sargable COALESCE(data, 0).
             if (isPg) {
@@ -1139,22 +1173,18 @@ final class LookupFilter {
             else {
                 sb.append("COALESCE(").append(qualifier).append("data,0) NOT BETWEEN 1 AND 6");
             }
-            added = true;
         }
-        if (!stoneDataList.isEmpty()) {
-            if (added) {
+        if (stoneDataValues.length > 0) {
+            if (includeBaseStone) {
                 sb.append(" OR ");
             }
-            int[] dataArr = stoneDataList.stream().mapToInt(Integer::intValue).toArray();
             if (isPg) {
-                sb.appendIntList(qualifier + "data", dataArr, false, type);
+                sb.appendIntList(qualifier + "data", stoneDataValues, false, type);
             }
             else {
-                sb.append("COALESCE(").append(qualifier).append("data,0) IN (").append(joinIntIds(dataArr)).append(')');
+                sb.append("COALESCE(").append(qualifier).append("data,0) IN (").append(joinIntIds(stoneDataValues)).append(')');
             }
         }
-        sb.append("))");
-        return sb.build();
     }
 
     static String userIds(Connection connection, List<String> users) throws Exception {

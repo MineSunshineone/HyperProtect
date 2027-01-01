@@ -100,15 +100,16 @@ public class QueueLookup {
     private static List<PendingAction> snapshotBlockActions() {
         List<PendingAction> actions = new ArrayList<>();
         synchronized (Queue.class) {
-            synchronized (Consumer.consumer_id) {
-                int active = Consumer.currentConsumer;
+            var buffers = Consumer.buffers();
+            synchronized (buffers.reservations) {
+                int active = buffers.active;
                 for (int buffer : new int[] { 1 - active, active }) {
-                    List<Object[]> rows = Consumer.consumer.get(buffer);
+                    List<Object[]> rows = buffers.rows.get(buffer);
                     if (rows == null || rows.isEmpty()) {
                         continue;
                     }
-                    Map<Integer, String[]> users = Consumer.consumerUsers.get(buffer);
-                    Map<Integer, Object> objects = Consumer.consumerObjects.get(buffer);
+                    Map<Integer, String[]> users = buffers.users.get(buffer);
+                    Map<Integer, Object> objects = buffers.objects.get(buffer);
                     for (Object[] row : rows) {
                         if (row == null || row.length < 2 || !(row[0] instanceof Integer) || !(row[1] instanceof Integer)) {
                             continue;

@@ -528,35 +528,42 @@ public class CoreProtectAPI extends Queue {
         }
 
         String content = command.trim();
-        if (!content.startsWith("/")) {
-            return false;
-        }
-
-        String actor = player.getName();
-        if (actor == null || actor.isBlank() || ConfigHandler.isCommandBlacklisted(actor, content) || Consumer.isPersistenceHalted()) {
+        if (!content.startsWith("/") || !isLoggableCommandActor(player, content)) {
             return false;
         }
 
         long commandTime = System.currentTimeMillis() / 1000L;
-        if (ConfigHandler.isFolia && PaperAdapter.ADAPTER != null && !PaperAdapter.ADAPTER.isOwnedByCurrentRegion(player)) {
-            CoreProtect activePlugin = this.plugin != null ? this.plugin : CoreProtect.getInstance();
-            if (activePlugin == null || !activePlugin.isEnabled()) {
-                return false;
-            }
-            return Scheduler.executeEntityTask(activePlugin, player, () -> {
-                if (isEnabledForPlayer(player) && !Consumer.isPersistenceHalted()) {
-                    Location loc = player.getLocation();
-                    World w = loc == null ? null : loc.getWorld();
-                    if (w != null) {
-                        Config cfg = Config.getConfig(w);
-                        if (cfg != null && cfg.PLAYER_COMMANDS) {
-                            queuePlayerCommand(player, content, commandTime, loc);
-                        }
-                    }
-                }
-            }, null);
+        if (isForeignFoliaEntity(player)) {
+            return dispatchFoliaPlayerCommand(player, content, commandTime);
         }
 
+        return queueCommandAtPlayerLocation(player, content, commandTime);
+    }
+
+    private static boolean isLoggableCommandActor(Player player, String content) {
+        String actor = player.getName();
+        return actor != null && !actor.isBlank()
+                && !ConfigHandler.isCommandBlacklisted(actor, content)
+                && !Consumer.isPersistenceHalted();
+    }
+
+    private static boolean isForeignFoliaEntity(Player player) {
+        return ConfigHandler.isFolia && PaperAdapter.ADAPTER != null && !PaperAdapter.ADAPTER.isOwnedByCurrentRegion(player);
+    }
+
+    private boolean dispatchFoliaPlayerCommand(Player player, String content, long commandTime) {
+        CoreProtect activePlugin = this.plugin != null ? this.plugin : CoreProtect.getInstance();
+        if (activePlugin == null || !activePlugin.isEnabled()) {
+            return false;
+        }
+        return Scheduler.executeEntityTask(activePlugin, player, () -> {
+            if (isEnabledForPlayer(player) && !Consumer.isPersistenceHalted()) {
+                queueCommandAtPlayerLocation(player, content, commandTime);
+            }
+        }, null);
+    }
+
+    private static boolean queueCommandAtPlayerLocation(Player player, String content, long commandTime) {
         Location location = player.getLocation();
         World world = location == null ? null : location.getWorld();
         if (world == null) {
@@ -637,12 +644,7 @@ public class CoreProtectAPI extends Queue {
      * @return True if the transaction was logged
      */
     public boolean logContainerTransaction(String user, Location location, ItemStack item, String action) {
-        if (!isEnabled() || !isValidUserAndLocation(user, location) || !isValidTransactionItem(item) || Consumer.isPersistenceHalted()) {
-            return false;
-        }
-
-        Material itemType = item.getType();
-        if (ConfigHandler.isBlacklisted(user) || ConfigHandler.isFilterBlacklisted(user, getMaterialKey(itemType))) {
+        if (!canLogItemOrContainerTransaction(user, location, item)) {
             return false;
         }
 
@@ -654,19 +656,32 @@ public class CoreProtectAPI extends Queue {
         World world = capturedLocation.getWorld();
         if (ConfigHandler.isFolia && PaperAdapter.ADAPTER != null
                 && !PaperAdapter.ADAPTER.isOwnedByCurrentRegion(world, capturedLocation.getBlockX() >> 4, capturedLocation.getBlockZ() >> 4)) {
-            CoreProtect plugin = CoreProtect.getInstance();
-            if (plugin == null || !plugin.isEnabled()) {
-                return false;
-            }
-            Scheduler.runTask(plugin, () -> {
-                if (isEnabled() && !Consumer.isPersistenceHalted()) {
-                    queueContainerItemTransaction(user, capturedLocation, capturedItem, parsedAction);
-                }
-            }, capturedLocation);
-            return true;
+            return dispatchFoliaContainerItemTransaction(user, capturedLocation, capturedItem, parsedAction);
         }
 
         return queueContainerItemTransaction(user, capturedLocation, capturedItem, parsedAction);
+    }
+
+    private boolean canLogItemOrContainerTransaction(String user, Location location, ItemStack item) {
+        if (!isEnabled() || !isValidUserAndLocation(user, location) || !isValidTransactionItem(item) || Consumer.isPersistenceHalted()) {
+            return false;
+        }
+
+        Material itemType = item.getType();
+        return !ConfigHandler.isBlacklisted(user) && !ConfigHandler.isFilterBlacklisted(user, getMaterialKey(itemType));
+    }
+
+    private boolean dispatchFoliaContainerItemTransaction(String user, Location capturedLocation, ItemStack capturedItem, int parsedAction) {
+        CoreProtect activePlugin = CoreProtect.getInstance();
+        if (activePlugin == null || !activePlugin.isEnabled()) {
+            return false;
+        }
+        Scheduler.runTask(activePlugin, () -> {
+            if (isEnabled() && !Consumer.isPersistenceHalted()) {
+                queueContainerItemTransaction(user, capturedLocation, capturedItem, parsedAction);
+            }
+        }, capturedLocation);
+        return true;
     }
 
     /**
@@ -1208,58 +1223,19 @@ public class CoreProtectAPI extends Queue {
      */
     private List<String[]> processData(int time, int radius, Location location, Map<Object, Boolean> restrictBlocksMap, Map<Object, Boolean> excludeBlocks, List<String> restrictUsers, List<String> excludeUsers, List<Integer> actionList, int action, int lookup, int offset, int rowCount, boolean useLimit) {
         boolean restrictWorld = location != null;
-        if ((restrictWorld && !location.isWorldLoaded()) || (!restrictWorld && radius > 0)) {
+        if (!isValidLocationAndRadius(location, radius)) {
             return null;
         }
-        List<String[]> result = new ArrayList<>();
-        List<String> uuids = new ArrayList<>();
 
-        restrictUsers = restrictUsers == null ? new ArrayList<>() : new ArrayList<>(restrictUsers);
-        restrictUsers.removeIf(Objects::isNull);
-        restrictUsers.replaceAll(user -> "#global".equalsIgnoreCase(user) ? "#global" : user);
-        excludeUsers = excludeUsers == null ? new ArrayList<>() : new ArrayList<>(excludeUsers);
-        excludeUsers.removeIf(Objects::isNull);
-        boolean explicitActions = actionList != null && !actionList.isEmpty();
-        actionList = actionList == null ? new ArrayList<>() : new ArrayList<>(actionList);
-        if (explicitActions) {
-            actionList.removeIf(actionListItem -> !isSupportedLegacyAction(actionListItem, lookup));
-            if (actionList.isEmpty()) {
-                return result;
-            }
-        }
-
+        List<String> normalizedRestrictUsers = normalizeRestrictUsers(restrictUsers);
+        List<String> normalizedExcludeUsers = normalizeExcludeUsers(excludeUsers);
         List<Object> restrictBlocks = new ArrayList<>(restrictBlocksMap.keySet());
-        if (actionList.isEmpty() && !restrictBlocks.isEmpty()) {
-            boolean addedMaterial = false;
-            boolean addedEntity = false;
-
-            for (Object argBlock : restrictBlocks) {
-                if (argBlock instanceof Material && !addedMaterial) {
-                    actionList.add(LookupActions.BLOCK_BREAK);
-                    actionList.add(LookupActions.BLOCK_PLACE);
-                    addedMaterial = true;
-                }
-                else if (argBlock instanceof EntityType && !addedEntity) {
-                    actionList.add(LookupActions.ENTITY_KILL);
-                    addedEntity = true;
-                }
-            }
+        List<Integer> resolvedActions = resolveLegacyActionList(actionList, restrictBlocks, lookup);
+        if (resolvedActions.isEmpty()) {
+            return new ArrayList<>();
         }
 
-        if (actionList.isEmpty()) {
-            actionList.add(LookupActions.BLOCK_BREAK);
-            actionList.add(LookupActions.BLOCK_PLACE);
-        }
-
-        if (restrictUsers.isEmpty()) {
-            restrictUsers.add("#global");
-        }
-
-        long timestamp = System.currentTimeMillis() / 1000L;
-        long startTime = timestamp - time;
-        long endTime = 0;
-
-        if (radius < 1 && restrictUsers.contains("#global")) {
+        if (radius < 1 && normalizedRestrictUsers.contains("#global")) {
             return null;
         }
 
@@ -1267,63 +1243,171 @@ public class CoreProtectAPI extends Queue {
         // to prevent deadlocking the region thread while awaiting worldBatch.
         if (lookup != 1 && isServerTickOrRegionThread(location)) {
             Chat.console(Phrase.build(Phrase.PRIMARY_THREAD_ERROR));
-            return result;
+            return new ArrayList<>();
         }
 
-        Integer[] argRadius = null;
-        if (radius > 0) {
-            int x = location.getBlockX();
-            int z = location.getBlockZ();
-            int xMin = Util.clampCoordinate((long) x - radius);
-            int xMax = Util.clampCoordinate((long) x + radius);
-            int zMin = Util.clampCoordinate((long) z - radius);
-            int zMax = Util.clampCoordinate((long) z + radius);
-            argRadius = new Integer[] { radius, xMin, xMax, null, null, zMin, zMax, 0 };
+        if (isReadBlockedForLookup(lookup)) {
+            return new ArrayList<>();
         }
 
-        if (lookup == 1 && CoreProtectRuntime.isReadGated() && !CoreProtectRuntime.active().canAcquireUnscopedRead()) {
-            return result;
-        }
+        long startTime = (System.currentTimeMillis() / 1000L) - time;
+        ApiQueryContext query = new ApiQueryContext(
+                new ArrayList<>(),
+                normalizedRestrictUsers,
+                restrictBlocks,
+                excludeBlocks,
+                normalizedExcludeUsers,
+                resolvedActions,
+                location,
+                buildRadiusBounds(location, radius),
+                startTime,
+                restrictWorld);
+        return executeApiQuery(query, action, lookup, offset, rowCount, useLimit);
+    }
 
-        try (Connection connection = lookup == 1
-                ? CoreProtectRuntime.acquirePostOpenReadConnection(Database.getReadOnlyConnection())
-                : Database.getConnection(false, 1000)) {
+    private static boolean isValidLocationAndRadius(Location location, int radius) {
+        if (location != null) {
+            return location.isWorldLoaded();
+        }
+        return radius <= 0;
+    }
+
+    private static List<String> normalizeRestrictUsers(List<String> restrictUsers) {
+        List<String> normalized = restrictUsers == null ? new ArrayList<>() : new ArrayList<>(restrictUsers);
+        normalized.removeIf(Objects::isNull);
+        normalized.replaceAll(user -> "#global".equalsIgnoreCase(user) ? "#global" : user);
+        if (normalized.isEmpty()) {
+            normalized.add("#global");
+        }
+        return normalized;
+    }
+
+    private static List<String> normalizeExcludeUsers(List<String> excludeUsers) {
+        List<String> normalized = excludeUsers == null ? new ArrayList<>() : new ArrayList<>(excludeUsers);
+        normalized.removeIf(Objects::isNull);
+        return normalized;
+    }
+
+    private static List<Integer> resolveLegacyActionList(List<Integer> actionList, List<Object> restrictBlocks, int lookup) {
+        boolean explicitActions = actionList != null && !actionList.isEmpty();
+        List<Integer> resolved = actionList == null ? new ArrayList<>() : new ArrayList<>(actionList);
+        if (explicitActions) {
+            resolved.removeIf(actionListItem -> !isSupportedLegacyAction(actionListItem, lookup));
+            return resolved;
+        }
+        inferActionsFromBlocks(resolved, restrictBlocks);
+        if (resolved.isEmpty()) {
+            resolved.add(LookupActions.BLOCK_BREAK);
+            resolved.add(LookupActions.BLOCK_PLACE);
+        }
+        return resolved;
+    }
+
+    private static void inferActionsFromBlocks(List<Integer> actionList, List<Object> restrictBlocks) {
+        boolean addedMaterial = false;
+        boolean addedEntity = false;
+        for (Object argBlock : restrictBlocks) {
+            if (argBlock instanceof Material && !addedMaterial) {
+                actionList.add(LookupActions.BLOCK_BREAK);
+                actionList.add(LookupActions.BLOCK_PLACE);
+                addedMaterial = true;
+            }
+            else if (argBlock instanceof EntityType && !addedEntity) {
+                actionList.add(LookupActions.ENTITY_KILL);
+                addedEntity = true;
+            }
+        }
+    }
+
+    private static Integer[] buildRadiusBounds(Location location, int radius) {
+        if (radius <= 0) {
+            return null;
+        }
+        int x = location.getBlockX();
+        int z = location.getBlockZ();
+        int xMin = Util.clampCoordinate((long) x - radius);
+        int xMax = Util.clampCoordinate((long) x + radius);
+        int zMin = Util.clampCoordinate((long) z - radius);
+        int zMax = Util.clampCoordinate((long) z + radius);
+        return new Integer[] { radius, xMin, xMax, null, null, zMin, zMax, 0 };
+    }
+
+    private static boolean isReadBlockedForLookup(int lookup) {
+        return lookup == 1 && CoreProtectRuntime.isReadGated() && !CoreProtectRuntime.active().canAcquireUnscopedRead();
+    }
+
+    private static Connection openApiConnection(int lookup) throws Exception {
+        if (lookup == 1) {
+            return CoreProtectRuntime.acquirePostOpenReadConnection(Database.getReadOnlyConnection());
+        }
+        return Database.getConnection(false, 1000);
+    }
+
+    private static List<String[]> executeApiQuery(ApiQueryContext query, int action, int lookup, int offset, int rowCount, boolean useLimit) {
+        List<String[]> result = new ArrayList<>();
+        try (Connection connection = openApiConnection(lookup)) {
             if (connection == null) {
                 return result;
             }
             try (Statement statement = connection.createStatement()) {
                 QueryGuard.applyDefaultTimeout(statement);
                 if (lookup == 1) {
-                    // L1: Enforce safe default API row cap (10,000) even when useLimit=false to prevent OOM.
-                    if (useLimit && (rowCount <= 0 || offset > net.coreprotect.database.LookupRaw.MAX_OFFSET_ROWS)) return result;
-                    int effectiveOffset = useLimit ? Math.max(0, offset) : 0;
-                    int effectiveRowCount = useLimit
-                            ? Math.min(rowCount, QueryGuard.DEFAULT_API_MAX_ROWS)
-                            : QueryGuard.DEFAULT_API_MAX_ROWS;
-                    result = Lookup.performPartialLookup(statement, null, uuids, restrictUsers, restrictBlocks, excludeBlocks, excludeUsers, actionList, location, argRadius, null, startTime, endTime, effectiveOffset, effectiveRowCount, restrictWorld, true);
+                    result = executeApiLookup(statement, query, offset, rowCount, useLimit);
                 }
                 else {
-                    String rollbackKey = "#api-" + API_ROLLBACK_SEQUENCE.incrementAndGet();
-                    if (Consumer.claimRollback(rollbackKey) == Consumer.OperationStartResult.STARTED) {
-                        try {
-                            boolean verbose = false;
-                            result = Rollback.performRollbackRestore(statement, null, uuids, restrictUsers, null, restrictBlocks, excludeBlocks, excludeUsers, actionList, location, argRadius, startTime, endTime, restrictWorld, false, verbose, action, 0);
-                        }
-                        finally {
-                            Consumer.releaseRollback(rollbackKey);
-                        }
-                    }
-                    else { // only print exception on development branch
-                        ErrorReporter.report(new IllegalStateException("API rollback skipped: another database operation is active or persistence is halted"), ConfigHandler.EDITION_BRANCH.contains("-dev"));
-                    }
+                    result = executeApiRollback(statement, query, action);
                 }
             }
         }
         catch (Exception e) {
             ErrorReporter.report(e);
         }
-
         return result;
+    }
+
+    private static List<String[]> executeApiLookup(Statement statement, ApiQueryContext query, int offset, int rowCount, boolean useLimit) {
+        // L1: Enforce safe default API row cap (10,000) even when useLimit=false to prevent OOM.
+        if (useLimit && (rowCount <= 0 || offset > net.coreprotect.database.LookupRaw.MAX_OFFSET_ROWS)) {
+            return new ArrayList<>();
+        }
+        int effectiveOffset = useLimit ? Math.max(0, offset) : 0;
+        int effectiveRowCount = useLimit
+                ? Math.min(rowCount, QueryGuard.DEFAULT_API_MAX_ROWS)
+                : QueryGuard.DEFAULT_API_MAX_ROWS;
+        return Lookup.performPartialLookup(statement, null, query.uuids(), query.restrictUsers(), query.restrictBlocks(),
+                query.excludeBlocks(), query.excludeUsers(), query.actionList(), query.location(), query.argRadius(),
+                null, query.startTime(), 0L, effectiveOffset, effectiveRowCount, query.restrictWorld(), true);
+    }
+
+    private static List<String[]> executeApiRollback(Statement statement, ApiQueryContext query, int action) {
+        String rollbackKey = "#api-" + API_ROLLBACK_SEQUENCE.incrementAndGet();
+        if (Consumer.claimRollback(rollbackKey) != Consumer.OperationStartResult.STARTED) {
+            // only print exception on development branch
+            ErrorReporter.report(new IllegalStateException("API rollback skipped: another database operation is active or persistence is halted"),
+                    ConfigHandler.EDITION_BRANCH.contains("-dev"));
+            return new ArrayList<>();
+        }
+        try {
+            return Rollback.performRollbackRestore(statement, null, query.uuids(), query.restrictUsers(), null,
+                    query.restrictBlocks(), query.excludeBlocks(), query.excludeUsers(), query.actionList(),
+                    query.location(), query.argRadius(), query.startTime(), 0L, query.restrictWorld(), false, false, action, 0);
+        }
+        finally {
+            Consumer.releaseRollback(rollbackKey);
+        }
+    }
+
+    private record ApiQueryContext(
+            List<String> uuids,
+            List<String> restrictUsers,
+            List<Object> restrictBlocks,
+            Map<Object, Boolean> excludeBlocks,
+            List<String> excludeUsers,
+            List<Integer> actionList,
+            Location location,
+            Integer[] argRadius,
+            long startTime,
+            boolean restrictWorld) {
     }
 
     /**
