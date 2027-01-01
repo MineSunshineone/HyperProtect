@@ -4,12 +4,12 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.List;
-import java.util.Map;
+import java.util.Objects;
 import java.util.StringJoiner;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicLong;
+
+import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongArrays;
 
 public final class RollbackRowSnapshot {
 
@@ -168,6 +168,29 @@ public final class RollbackRowSnapshot {
         public long[] untimedRowIds() {
             return untimedRowIds.clone();
         }
+
+        /** Only the current batch is copied. Callers never receive the snapshot's backing arrays. */
+        public record Batch(long[] ids, long[] times) {}
+
+        private static int batches(int length) {
+            return Math.ceilDiv(length, DEFAULT_BATCH_SIZE);
+        }
+
+        public int batchCount(boolean paired) {
+            return paired ? batches(timedRowIds.length) + batches(untimedRowIds.length) : batches(size());
+        }
+
+        public Batch batch(int index, boolean paired) {
+            Objects.checkIndex(index, batchCount(paired));
+            int timed = paired ? batches(timedRowIds.length) : 0;
+            boolean hasTimes = index < timed;
+            long[] ids = paired ? untimedRowIds : allRowIds;
+            if (hasTimes) ids = timedRowIds;
+            int start = (hasTimes ? index : index - timed) * DEFAULT_BATCH_SIZE;
+            int end = start + Math.min(DEFAULT_BATCH_SIZE, ids.length - start);
+            return new Batch(Arrays.copyOfRange(ids, start, end),
+                    hasTimes ? Arrays.copyOfRange(timedRowTimes, start, end) : null);
+        }
     }
 
     public static List<String> batchIdLists(long[] ids, int batchSize) {
@@ -192,45 +215,32 @@ public final class RollbackRowSnapshot {
     }
 
     public static final class Builder {
-        private final ConcurrentHashMap<Long, Long> blockRows = new ConcurrentHashMap<>();
-        private final ConcurrentHashMap<Long, Long> containerRows = new ConcurrentHashMap<>();
-        private final ConcurrentHashMap<Long, Long> itemRows = new ConcurrentHashMap<>();
-        private final ConcurrentHashMap<Long, Long> entityContainerRows = new ConcurrentHashMap<>();
-        private final ConcurrentHashMap<Long, Long> signRows = new ConcurrentHashMap<>();
-        private final AtomicLong minTime = new AtomicLong(Long.MAX_VALUE);
-        private final AtomicLong maxTime = new AtomicLong(Long.MIN_VALUE);
+        private final Long2LongOpenHashMap blockRows = new Long2LongOpenHashMap();
+        private final Long2LongOpenHashMap containerRows = new Long2LongOpenHashMap();
+        private final Long2LongOpenHashMap itemRows = new Long2LongOpenHashMap();
+        private final Long2LongOpenHashMap entityContainerRows = new Long2LongOpenHashMap();
+        private final Long2LongOpenHashMap signRows = new Long2LongOpenHashMap();
+        private long minTime = Long.MAX_VALUE;
+        private long maxTime = Long.MIN_VALUE;
 
-        public void record(int target, long rowId, long time) {
-            if (rowId <= 0L) {
-                return;
-            }
-            ConcurrentHashMap<Long, Long> targetMap;
-            switch (target) {
-                case RollbackUpdateTargets.BLOCK:
-                case RollbackUpdateTargets.BLOCK_INVENTORY:
-                    targetMap = blockRows;
-                    break;
-                case RollbackUpdateTargets.CONTAINER:
-                case RollbackUpdateTargets.INVENTORY_CONTAINER:
-                    targetMap = containerRows;
-                    break;
-                case RollbackUpdateTargets.INVENTORY_ITEM:
-                    targetMap = itemRows;
-                    break;
-                case RollbackUpdateTargets.ENTITY_CONTAINER:
-                    targetMap = entityContainerRows;
-                    break;
-                case RollbackUpdateTargets.SIGN:
-                    targetMap = signRows;
-                    break;
-                default:
-                    return;
-            }
-            long normalizedTime = time >= 0L ? time : -1L;
-            targetMap.merge(rowId, normalizedTime, (prev, next) -> prev >= 0L ? prev : next);
-            if (normalizedTime >= 0L) {
-                minTime.accumulateAndGet(normalizedTime, Math::min);
-                maxTime.accumulateAndGet(normalizedTime, Math::max);
+        // Folia regions publish concurrently. Keep the ID/time pair and its bounds under one lock.
+        public synchronized void record(int target, long rowId, long time) {
+            if (rowId <= 0L) return;
+            Long2LongOpenHashMap rows = switch (target) {
+                case RollbackUpdateTargets.BLOCK, RollbackUpdateTargets.BLOCK_INVENTORY -> blockRows;
+                case RollbackUpdateTargets.CONTAINER, RollbackUpdateTargets.INVENTORY_CONTAINER -> containerRows;
+                case RollbackUpdateTargets.INVENTORY_ITEM -> itemRows;
+                case RollbackUpdateTargets.ENTITY_CONTAINER -> entityContainerRows;
+                case RollbackUpdateTargets.SIGN -> signRows;
+                default -> null;
+            };
+            if (rows == null) return;
+            // An untimed legacy entry can be upgraded once. Keep the first known timestamp.
+            long previous = rows.putIfAbsent(rowId, time >= 0 ? time : -1L);
+            if (time >= 0) {
+                if (previous == -1L) rows.put(rowId, time);
+                minTime = Math.min(minTime, time);
+                maxTime = Math.max(maxTime, time);
             }
         }
 
@@ -252,7 +262,7 @@ public final class RollbackRowSnapshot {
             }
         }
 
-        public RollbackRowSnapshot build() {
+        public synchronized RollbackRowSnapshot build() {
             TableRows blocks = toTableRows(blockRows);
             TableRows containers = toTableRows(containerRows);
             TableRows items = toTableRows(itemRows);
@@ -262,73 +272,49 @@ public final class RollbackRowSnapshot {
                     && entityContainers.isEmpty() && signs.isEmpty()) {
                 return EMPTY;
             }
-            long min = minTime.get();
-            long max = maxTime.get();
-            boolean hasBounds = min != Long.MAX_VALUE && max != Long.MIN_VALUE && min <= max;
+            boolean hasBounds = minTime <= maxTime;
             return new RollbackRowSnapshot(blocks, containers, items, entityContainers, signs,
-                    hasBounds ? min : 0L, hasBounds ? max : 0L, hasBounds);
+                    hasBounds ? minTime : 0L, hasBounds ? maxTime : 0L, hasBounds);
         }
 
-        private static TableRows toTableRows(Map<Long, Long> rowMap) {
-            if (rowMap.isEmpty()) {
-                return TableRows.EMPTY;
+        private static TableRows toTableRows(Long2LongOpenHashMap rows) {
+            if (rows.isEmpty()) return TableRows.EMPTY;
+            int known = 0;
+            for (var times = rows.values().iterator(); times.hasNext();) {
+                if (times.nextLong() >= 0) known++;
             }
-            List<long[]> timedEntries = new ArrayList<>();
-            List<Long> untimedList = new ArrayList<>();
-            List<Long> allList = new ArrayList<>(rowMap.size());
-            for (Map.Entry<Long, Long> entry : rowMap.entrySet()) {
-                Long idObj = entry.getKey();
-                if (idObj == null) {
-                    continue;
-                }
-                long id = idObj.longValue();
-                long t = entry.getValue() != null ? entry.getValue().longValue() : -1L;
-                allList.add(id);
-                if (t >= 0L) {
-                    timedEntries.add(new long[] { t, id });
+            long[] timedIds = new long[known];
+            long[] times = new long[known];
+            long[] untimed = new long[rows.size() - known];
+            int t = 0, u = 0;
+            for (var entries = rows.long2LongEntrySet().fastIterator(); entries.hasNext();) {
+                var entry = entries.next();
+                if (entry.getLongValue() < 0) {
+                    untimed[u++] = entry.getLongKey();
                 }
                 else {
-                    untimedList.add(id);
+                    times[t] = entry.getLongValue();
+                    timedIds[t++] = entry.getLongKey();
                 }
             }
-            if (allList.isEmpty()) {
-                return TableRows.EMPTY;
+            Arrays.sort(untimed);
+            if (known == 0) return new TableRows(untimed, timedIds, times, untimed);
+            LongArrays.radixSort(times, timedIds);
+            // Chronological inserts usually have increasing IDs: share the immutable array in that case.
+            long[] all = timedIds;
+            if (u > 0 || !increasing(timedIds)) {
+                all = Arrays.copyOf(timedIds, rows.size());
+                System.arraycopy(untimed, 0, all, known, u);
+                Arrays.sort(all);
             }
-            long[] allRowIds = new long[allList.size()];
-            for (int i = 0; i < allList.size(); i++) {
-                allRowIds[i] = allList.get(i).longValue();
-            }
-            Arrays.sort(allRowIds);
+            return new TableRows(all, timedIds, times, untimed);
+        }
 
-            long[] timedRowIds;
-            long[] timedRowTimes;
-            if (timedEntries.isEmpty()) {
-                timedRowIds = new long[0];
-                timedRowTimes = new long[0];
+        private static boolean increasing(long[] ids) {
+            for (int i = 1; i < ids.length; i++) {
+                if (ids[i] < ids[i - 1]) return false;
             }
-            else {
-                timedEntries.sort(Comparator.comparingLong((long[] pair) -> pair[0])
-                        .thenComparingLong(pair -> pair[1]));
-                timedRowIds = new long[timedEntries.size()];
-                timedRowTimes = new long[timedEntries.size()];
-                for (int i = 0; i < timedEntries.size(); i++) {
-                    timedRowTimes[i] = timedEntries.get(i)[0];
-                    timedRowIds[i] = timedEntries.get(i)[1];
-                }
-            }
-
-            long[] untimedRowIds;
-            if (untimedList.isEmpty()) {
-                untimedRowIds = new long[0];
-            }
-            else {
-                untimedRowIds = new long[untimedList.size()];
-                for (int i = 0; i < untimedList.size(); i++) {
-                    untimedRowIds[i] = untimedList.get(i).longValue();
-                }
-                Arrays.sort(untimedRowIds);
-            }
-            return new TableRows(allRowIds, timedRowIds, timedRowTimes, untimedRowIds);
+            return true;
         }
     }
 }

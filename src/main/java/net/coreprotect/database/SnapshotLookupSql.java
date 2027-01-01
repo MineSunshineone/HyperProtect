@@ -1,8 +1,6 @@
 package net.coreprotect.database;
 
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Collections;
+import java.util.AbstractList;
 import java.util.List;
 
 import net.coreprotect.database.LookupRaw.BoundSql;
@@ -11,43 +9,24 @@ import net.coreprotect.model.rollback.RollbackRowSnapshot;
 
 /** Exact time/rowid batches on partitioned backends, with an untimed fallback for legacy snapshots. */
 final class SnapshotLookupSql {
-    private static final int SNAPSHOT_BATCH_SIZE = 500;
-
     private SnapshotLookupSql() {}
 
-    /**
-     * Builds all snapshot batch queries for a single snapshot table. On PostgreSQL/TimescaleDB, timed rows
-     * are sliced in {@code (time, rowid)} order so every batch gets tight partition/chunk bounds and exact
-     * {@code PRIMARY KEY (time, rowid)} point lookups via {@code unnest}; any untimed rows fall back cleanly.
-     */
+    /** Generate one query at a time, so a large undo never retains every JDBC parameter at once. */
     static List<BoundSql> buildSnapshotQueries(String baseTable, int tblValue, String columns,
             RollbackRowSnapshot.TableRows rows, boolean hasTimeBounds, long minTime, long maxTime,
             boolean hasTbl, boolean signQuery, TablePrefix prefix, DatabaseType type) {
-        if (rows == null || rows.isEmpty()) {
-            return Collections.emptyList();
-        }
-        List<BoundSql> queries = new ArrayList<>();
-        if (type != null && type.isPostgreSQL()) {
-            long[] timedIds = rows.timedRowIds();
-            long[] timedTimes = rows.timedRowTimes();
-            for (int start = 0; start < timedIds.length; start += SNAPSHOT_BATCH_SIZE) {
-                int end = Math.min(start + SNAPSHOT_BATCH_SIZE, timedIds.length);
-                long[] batchIds = Arrays.copyOfRange(timedIds, start, end);
-                long[] batchTimes = Arrays.copyOfRange(timedTimes, start, end);
-                queries.add(buildSnapshotBatchQuery(baseTable, tblValue, columns, batchIds, batchTimes,
-                        true, batchTimes[0], batchTimes[batchTimes.length - 1], hasTbl, signQuery, prefix, type));
+        if (rows == null || rows.isEmpty()) return List.of();
+        boolean paired = type != null && type.isPostgreSQL();
+        return new AbstractList<>() {
+            @Override public int size() { return rows.batchCount(paired); }
+
+            @Override public BoundSql get(int index) {
+                var batch = rows.batch(index, paired);
+                // Legacy untimed IDs on PG must not inherit the bounds of timed rows.
+                return buildSnapshotBatchQuery(baseTable, tblValue, columns, batch.ids(), batch.times(),
+                        !paired && hasTimeBounds, minTime, maxTime, hasTbl, signQuery, prefix, type);
             }
-            for (long[] batchIds : sliceLongBatches(rows.untimedRowIds(), SNAPSHOT_BATCH_SIZE)) {
-                queries.add(buildSnapshotBatchQuery(baseTable, tblValue, columns, batchIds, null,
-                        false, 0L, 0L, hasTbl, signQuery, prefix, type));
-            }
-            return queries;
-        }
-        for (long[] batchIds : sliceLongBatches(rows.rowIds(), SNAPSHOT_BATCH_SIZE)) {
-            queries.add(buildSnapshotBatchQuery(baseTable, tblValue, columns, batchIds, null,
-                    hasTimeBounds, minTime, maxTime, hasTbl, signQuery, prefix, type));
-        }
-        return queries;
+        };
     }
 
     /**
@@ -127,18 +106,5 @@ final class SnapshotLookupSql {
         short tableId = LookupRaw.rollbackStateTableId(baseTable);
         String resolvedMetaColumn = hasTbl ? "metadata" : "meta";
         return LookupRaw.wrapWithRollbackStateJoin(baseSql, tableId >= 0, tableId, resolvedMetaColumn, "", prefix, type);
-    }
-
-    private static List<long[]> sliceLongBatches(long[] ids, int batchSize) {
-        if (ids == null || ids.length == 0) {
-            return Collections.emptyList();
-        }
-        int step = Math.max(1, batchSize);
-        List<long[]> batches = new ArrayList<>((ids.length + step - 1) / step);
-        for (int start = 0; start < ids.length; start += step) {
-            int end = Math.min(start + step, ids.length);
-            batches.add(Arrays.copyOfRange(ids, start, end));
-        }
-        return batches;
     }
 }
