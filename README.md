@@ -35,6 +35,7 @@
 ## Highlights
 
 - **Drop-in CoreProtect compatibility**: Declares `provides: [CoreProtect]` and exposes `net.coreprotect.CoreProtectAPI` so dependent plugins work unchanged.
+- **[Free Automatic Data Retention](https://github.com/MineSunshineone/HyperProtect/blob/main/docs/config.md#automatic-data-retention)**: Purge expired history online on MySQL, MariaDB, PostgreSQL, and TimescaleDB. Choose a daily time and limit cleanup to selected logs in one world. No subscription required.
 - **Time-partitioned PostgreSQL & TimescaleDB**: Uses 24h/3d/7d partitions or hypertables, 128×128 spatial grids, Hypercore columnar compression, append-only event tables (`hp_rollback_state`), and online cutoff purges.
 - **Low-footprint write pipeline**: Bounded MPSC queue with asynchronous disk spill, heap-aware memory budgets (`memory.profile: auto`), binary `COPY` / `UNNEST` batching, LZ4 codecs, and SHA-256 NBT/skull deduplication.
 - **Paper & Folia 1.21–26.4.1 native**: Region-safe async lookups, keyset pagination with direct page jumps, and cooperative 6 ms Folia region-scheduled rollbacks.
@@ -52,7 +53,8 @@
 | **Write Pipeline** | Batched `INSERT` | Binary `COPY` / `UNNEST` + Hi-Lo IDs | Binary `COPY` / `UNNEST` + Hi-Lo IDs |
 | **Rollback Flags** | In-place `UPDATE` | Append-only + `hp_rollback_state` | Append-only + `hp_rollback_state` (no chunk rewrites) |
 | **NBT & Skulls** | Stored per row | LZ4 + SHA-256 deduplication | LZ4 + SHA-256 deduplication |
-| **Online Purge** | Row-by-row `DELETE` | Atomic partition detach/drop | `drop_chunks` for eligible chunks |
+| **Automatic Retention** | About every 6 hours or daily | About every 6 hours or daily | About every 6 hours or daily |
+| **Online Purge** | Batched `DELETE` (up to 10,000 rows) | Detach/drop eligible partitions | `drop_chunks` for eligible chunks |
 
 Production benchmark on **5.5B rows (335 days of history)** comparing HyperProtect on PostgreSQL + TimescaleDB against legacy MySQL:
 
@@ -104,6 +106,8 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm;
 
 ## Upgrading
 
+> **MySQL / MariaDB:** Check `auto-purge` before restarting. Previously ignored retention durations now take effect. Leave `auto-purge: false` to keep all history.
+
 If your current setup runs well, upgrading is optional. To upgrade: stop cleanly, back up the database and plugin directory, replace the JAR, and restart with the same backend, schema, prefix, and config. No migration or manual SQL is required. Verify with `/hp status`, `/hp database check`, one old lookup, and one new event.
 
 ## Integrations
@@ -124,9 +128,9 @@ All commands accept `/hp`, `/hyperprotect`, `/co`, `/core`, or `/coreprotect`. S
 | `/hp lookup <params>` (`/hp l`) | Query blocks, containers, items, kills, signs, chat, commands, sessions, and interactions (e.g. `t:7d a:container b:oak_stairs u:#tnt`). |
 | `/hp rollback <params>` (`/hp rb`) | Roll back changes (supports `#preview`, `/hp apply`, `/hp cancel`, `/hp undo`). |
 | `/hp restore <params>` (`/hp rs`) | Restore previously rolled-back changes. |
-| `/hp status` | Show plugin versions, database engine, queue, pools, CPU, heap, memory budgets, and integrations. |
+| `/hp status` | Show versions, database health, queue, pools, CPU, heap, and integrations, even when database queries stall. |
 | `/hp status detail` (`/hp status 2`) | Show database age, total size, estimated HP memory, and TimescaleDB compression status ([details](https://github.com/MineSunshineone/HyperProtect/blob/main/docs/config.md#status-and-update-checks)). |
-| `/hp purge t:<time>` | Remove old history. Cutoff-only purges run online on PG/TimescaleDB; scoped purges pause writes. |
+| `/hp purge t:<time>` | Purge by age online on all backends. Manual world, radius, material, and kill filters pause writes. |
 | `/hp database check` | Read-only database audit (`coreprotect.database`). Preview repairs with `/hp database optimize` and track with `/hp database progress`. |
 | `/hp migrate` | Stream legacy CoreProtect MySQL data into PG/TimescaleDB: `/hp migrate start [prefix:co_] [t:90d] [filter:clean\|none]` (`status` / `stop` / `reset`). |
 

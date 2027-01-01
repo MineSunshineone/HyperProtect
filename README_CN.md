@@ -35,6 +35,7 @@
 ## 核心特性
 
 - **无缝替代 CoreProtect**：声明 `provides: [CoreProtect]` 并保留 `net.coreprotect.CoreProtectAPI`，依赖 CoreProtect 的第三方插件无需修改即可联动。
+- **[免费自动清理](docs/config_CN.md#自动清理)**：MySQL、MariaDB、PostgreSQL 和 TimescaleDB 均可在线清理过期记录。支持指定每日执行时刻，也可只清理某个世界的聊天、命令等日志，无需付费订阅。
 - **时间分区与列式压缩**：PostgreSQL / TimescaleDB 自动按 24h / 3d / 7d 分片，结合 128×128 空间网格、Hypercore 冷列存、独立回滚状态表（`hp_rollback_state`）与在线到期清理。
 - **低占用批量写入**：有界 MPSC 队列与异步磁盘溢写、按 `-Xmx` 自适应内存预算（`memory.profile: auto`）、二进制 `COPY` / `UNNEST` 批写、LZ4 压缩与 SHA-256 NBT/头颅去重。
 - **Paper 与 Folia 1.21–26.4.1 原生适配**：区域安全的异步查询、游标分页与直达跳页、6 ms 协作式 Folia 区域分片回滚。
@@ -52,7 +53,8 @@
 | **写入管线** | 批量 `INSERT` | 二进制 `COPY` / `UNNEST` + Hi-Lo ID | 二进制 `COPY` / `UNNEST` + Hi-Lo ID |
 | **回滚标记** | 原地 `UPDATE` 事件表 | 纯追加 + `hp_rollback_state` | 纯追加 + `hp_rollback_state`（不重写压缩块） |
 | **NBT / 头颅** | 每行重复存储 | LZ4 + SHA-256 字典去重 | LZ4 + SHA-256 字典去重 |
-| **在线清理** | 逐行 `DELETE` | 事务内分离并删除分区 | 符合条件的块执行 `drop_chunks` |
+| **自动清理** | 约每 6 小时或每日定时 | 约每 6 小时或每日定时 | 约每 6 小时或每日定时 |
+| **在线清理** | 分批 `DELETE`，每批最多 10,000 行 | 分离并删除符合条件的分区 | 符合条件的块执行 `drop_chunks` |
 
 真实生产库 **55 亿行（335 天历史）**下，HyperProtect（PostgreSQL + TimescaleDB）与旧版 MySQL 的耗时与存储对比：
 
@@ -104,6 +106,8 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm;
 
 ## 升级说明
 
+> **MySQL / MariaDB 用户请在重启前检查 `auto-purge`。** 过去被忽略的保留时长现在会生效。如需保留全部历史，请设为 `auto-purge: false`。
+
 运行稳定的服务器可按需升级。升级步骤：正常停服、备份数据库和插件目录、替换 JAR 并重启，保持原引擎、schema、表前缀与配置不变，无需迁移或手工 SQL。启动后用 `/hp status`、`/hp database check`，以及抽查一条旧记录与一条新记录确认正常即可。
 
 ## 插件联动
@@ -124,9 +128,9 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm;
 | `/hp lookup <参数>`（`/hp l`） | 查询方块、容器、物品、击杀、告示牌、聊天、命令、进退服与交互（支持 `t:7天 a:容器 b:橡木楼梯 u:#tnt`）。 |
 | `/hp rollback <参数>`（`/hp rb`） | 回滚记录（支持 `#preview`、`/hp apply`、`/hp cancel`、`/hp undo`）。 |
 | `/hp restore <参数>`（`/hp rs`） | 还原已被回滚的记录。 |
-| `/hp status` | 查看版本、存储引擎、队列、连接池、CPU、堆内存、内存预算与插件联动。 |
+| `/hp status` | 查看版本、数据库状态、队列、连接池、CPU、堆内存与插件联动。数据库查询卡住时仍可查看本地指标。 |
 | `/hp status detail`（`/hp status 2`） | 查看库龄、整库大小、HP 估算内存与 TimescaleDB 压缩状态（[指标说明](docs/config_CN.md#状态与更新检查)）。 |
-| `/hp purge t:<时间>` | 清理历史数据。PG / TimescaleDB 无筛选时可在线执行，带筛选时暂停写入。 |
+| `/hp purge t:<时间>` | 所有后端均可按保留时长在线清理。手动按世界、半径、方块或击杀筛选时暂停写入。 |
 | `/hp database check` | 只读检查数据库（需 `coreprotect.database`）；`/hp database optimize` 预览修复，`/hp database progress` 查看进度。 |
 | `/hp migrate` | 流式迁移旧版 CoreProtect MySQL 至 PG / TimescaleDB：`/hp migrate start [prefix:co_] [t:90d] [filter:clean\|none]`（支持 `status` / `stop` / `reset`）。 |
 
