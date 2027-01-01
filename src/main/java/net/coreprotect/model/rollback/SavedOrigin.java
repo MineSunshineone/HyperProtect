@@ -76,7 +76,7 @@ public final class SavedOrigin {
                 Config.getGlobal(),
                 ConfigHandler.databaseType,
                 ConfigHandler.prefix,
-                ConfigHandler.hikariDataSource);
+                ConfigHandler.databaseSnapshot().write());
     }
 
     public Object senderKey() {
@@ -91,35 +91,33 @@ public final class SavedOrigin {
         if (sender == null || store == null || store.generation() != storeGeneration) {
             return false;
         }
-        if (isRuntimeFenceBroken()) {
-            return false;
-        }
-        if (serverRunningAtCapture && !ConfigHandler.serverRunning) {
+        return isRuntimeCurrent() && isDatabaseConfigCurrent() && matchesSender(sender);
+    }
+
+    private boolean isRuntimeCurrent() {
+        if (isRuntimeFenceBroken() || (serverRunningAtCapture && !ConfigHandler.serverRunning)) {
             return false;
         }
         CoreProtectRuntime currentRuntime = CoreProtectRuntime.hasBoundActiveRuntime() ? CoreProtectRuntime.active() : null;
-        if (capturedRuntime != null) {
-            if (currentRuntime != capturedRuntime) {
-                return false;
-            }
-            if (runtimeActiveAtCapture && (capturedRuntime.isShuttingDown() || capturedRuntime.isAdmissionClosed())) {
-                return false;
-            }
-            if (capturedRuntime.databaseFenceGeneration() != runtimeFenceGeneration
-                    || capturedRuntime.databaseHandle() != runtimeDatabaseHandle) {
-                return false;
-            }
+        if (capturedRuntime == null) {
+            return currentRuntime == null || !isRuntimeClosing(currentRuntime);
         }
-        else if (currentRuntime != null && (currentRuntime.isShuttingDown() || currentRuntime.isAdmissionClosed())) {
+        if (currentRuntime != capturedRuntime || (runtimeActiveAtCapture && isRuntimeClosing(capturedRuntime))) {
             return false;
         }
-        if (Config.getGlobal() != configSnapshot
-                || ConfigHandler.databaseType != databaseType
-                || !Objects.equals(ConfigHandler.prefix, tablePrefix)
-                || ConfigHandler.hikariDataSource != pool) {
-            return false;
-        }
-        return matchesSender(sender);
+        return capturedRuntime.databaseFenceGeneration() == runtimeFenceGeneration
+                && capturedRuntime.databaseHandle() == runtimeDatabaseHandle;
+    }
+
+    private static boolean isRuntimeClosing(CoreProtectRuntime runtime) {
+        return runtime.isShuttingDown() || runtime.isAdmissionClosed();
+    }
+
+    private boolean isDatabaseConfigCurrent() {
+        return Config.getGlobal() == configSnapshot
+                && ConfigHandler.databaseType == databaseType
+                && Objects.equals(ConfigHandler.prefix, tablePrefix)
+                && ConfigHandler.databaseSnapshot().write() == pool;
     }
 
     public static boolean isRuntimeFenceBroken() {

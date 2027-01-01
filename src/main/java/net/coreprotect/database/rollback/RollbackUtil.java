@@ -62,47 +62,49 @@ public class RollbackUtil extends Lookup {
     public static ContainerTarget resolveContainer(Block block, ContainerItem item) {
         boolean frameRow = !item.faceData.isEmpty();
         BlockFace face = frameRow ? HangingUtil.parseFrameFace(item.faceData) : null;
-        if ((frameRow && (face == null || item.armorStand)) || (item.armorStand && (item.slot < 0 || item.slot > 5))) {
+        if (isInvalidContainerItemTarget(frameRow, face, item)) {
             return null;
         }
 
         if (!frameRow && !item.armorStand) {
-            Material type = block.getType();
-            if (BlockGroup.CONTAINERS.contains(type)) {
-                Object container = resolveBlockContainer(block);
-                if (container != null) {
-                    return new ContainerTarget(type, container, false, block);
-                }
-            }
-            Inventory ceInventory = CraftEngineBridge.resolveBlockOrFurnitureInventory(block);
-            if (ceInventory != null) {
-                return new ContainerTarget(Material.CHEST, ceInventory, true, block);
-            }
-            if (CraftEngineBridge.hasDisplayFurniture(block)) {
-                return new ContainerTarget(Material.CHEST, new CraftEngineDisplayTarget(block), true, block);
+            ContainerTarget blockTarget = resolveDirectBlockContainerTarget(block);
+            if (blockTarget != null) {
+                return blockTarget;
             }
         }
 
+        return resolveEntityContainerTarget(block, item, frameRow, face);
+    }
+
+    private static boolean isInvalidContainerItemTarget(boolean frameRow, BlockFace face, ContainerItem item) {
+        if (frameRow && (face == null || item.armorStand)) {
+            return true;
+        }
+        return item.armorStand && (item.slot < 0 || item.slot > 5);
+    }
+
+    private static ContainerTarget resolveDirectBlockContainerTarget(Block block) {
+        Material type = block.getType();
+        if (BlockGroup.CONTAINERS.contains(type)) {
+            Object container = resolveBlockContainer(block);
+            if (container != null) {
+                return new ContainerTarget(type, container, false, block);
+            }
+        }
+        Inventory ceInventory = CraftEngineBridge.resolveBlockOrFurnitureInventory(block);
+        if (ceInventory != null) {
+            return new ContainerTarget(Material.CHEST, ceInventory, true, block);
+        }
+        if (CraftEngineBridge.hasDisplayFurniture(block)) {
+            return new ContainerTarget(Material.CHEST, new CraftEngineDisplayTarget(block), true, block);
+        }
+        return null;
+    }
+
+    private static ContainerTarget resolveEntityContainerTarget(Block block, ContainerItem item, boolean frameRow, BlockFace face) {
         ContainerTarget target = null;
         for (Entity entity : block.getChunk().getEntities()) {
-            if (!(entity instanceof ItemFrame) && !(entity instanceof ArmorStand)) {
-                continue;
-            }
-            Location location = entity.getLocation();
-            if (location.getBlockX() != block.getX() || location.getBlockY() != block.getY() || location.getBlockZ() != block.getZ()) {
-                continue;
-            }
-
-            ContainerTarget candidate = null;
-            if (entity instanceof ItemFrame && !item.armorStand && (face == null || ((ItemFrame) entity).getFacing() == face)) {
-                candidate = new ContainerTarget(Material.ITEM_FRAME, entity);
-            }
-            else if (entity instanceof ArmorStand && !frameRow) {
-                EntityEquipment equipment = ItemUtils.getEntityEquipment((ArmorStand) entity);
-                if (equipment != null) {
-                    candidate = new ContainerTarget(Material.ARMOR_STAND, equipment);
-                }
-            }
+            ContainerTarget candidate = matchEntityContainerCandidate(entity, block, item, frameRow, face);
             if (candidate != null) {
                 if (target != null) {
                     return null;
@@ -111,6 +113,29 @@ public class RollbackUtil extends Lookup {
             }
         }
         return target;
+    }
+
+    private static ContainerTarget matchEntityContainerCandidate(Entity entity, Block block, ContainerItem item, boolean frameRow, BlockFace face) {
+        if ((!(entity instanceof ItemFrame) && !(entity instanceof ArmorStand)) || !isEntityAtBlock(entity, block)) {
+            return null;
+        }
+        if (entity instanceof ItemFrame && !item.armorStand && (face == null || ((ItemFrame) entity).getFacing() == face)) {
+            return new ContainerTarget(Material.ITEM_FRAME, entity);
+        }
+        if (entity instanceof ArmorStand && !frameRow) {
+            EntityEquipment equipment = ItemUtils.getEntityEquipment((ArmorStand) entity);
+            if (equipment != null) {
+                return new ContainerTarget(Material.ARMOR_STAND, equipment);
+            }
+        }
+        return null;
+    }
+
+    private static boolean isEntityAtBlock(Entity entity, Block block) {
+        Location location = entity.getLocation();
+        return location.getBlockX() == block.getX()
+                && location.getBlockY() == block.getY()
+                && location.getBlockZ() == block.getZ();
     }
 
     public static final class ContainerTarget {
@@ -205,43 +230,51 @@ public class RollbackUtil extends Lookup {
     }
 
     public static ContainerReplayResult replayContainerItems(Material type, Object container, int slot, ItemStack item, int action) {
-        if (container == null || ItemUtils.isEmptyContainerSlot(item) || action < ItemTransactionActions.REMOVE || action > ItemTransactionActions.ADD) {
+        if (isInvalidReplayRequest(container, item, action)) {
             return ContainerReplayResult.REJECTED;
         }
         try {
             if (container instanceof EntityEquipment && type == Material.ARMOR_STAND) {
                 return replayEquipment((EntityEquipment) container, slot, item, action);
             }
-            if (container instanceof ItemFrame) {
-                ItemFrame frame = (ItemFrame) container;
+            if (container instanceof ItemFrame frame) {
                 return replaySingleSlot(frame.getItem(), item, action, replacement -> {
                     frame.setItem(replacement);
                     return true;
                 });
             }
             if (type == Material.JUKEBOX) {
-                Object state = container instanceof Inventory ? ((Inventory) container).getHolder() : container;
-                if (state instanceof Jukebox) {
-                    Jukebox jukebox = (Jukebox) state;
-                    return replaySingleSlot(jukebox.getRecord(), item, action, replacement -> {
-                        jukebox.setRecord(replacement);
-                        return jukebox.update();
-                    });
-                }
-                return ContainerReplayResult.REJECTED;
+                return replayJukeboxRecord(container, item, action);
             }
             if (container instanceof CraftEngineDisplayTarget displayTarget) {
                 ItemStack current = CraftEngineBridge.getDisplayFurnitureItem(displayTarget.block());
                 return replaySingleSlot(current, item, action,
                         replacement -> CraftEngineBridge.setDisplayFurnitureItem(displayTarget.block(), replacement));
             }
-            if (container instanceof Inventory) {
-                Inventory inventory = (Inventory) container;
+            if (container instanceof Inventory inventory) {
                 return action == ItemTransactionActions.ADD ? restoreInventoryItems(type, inventory, item) : removeInventoryItems(inventory, item);
             }
         }
         catch (RuntimeException e) {
             ErrorReporter.report(e);
+        }
+        return ContainerReplayResult.REJECTED;
+    }
+
+    private static boolean isInvalidReplayRequest(Object container, ItemStack item, int action) {
+        return container == null
+                || ItemUtils.isEmptyContainerSlot(item)
+                || action < ItemTransactionActions.REMOVE
+                || action > ItemTransactionActions.ADD;
+    }
+
+    private static ContainerReplayResult replayJukeboxRecord(Object container, ItemStack item, int action) {
+        Object state = container instanceof Inventory ? ((Inventory) container).getHolder() : container;
+        if (state instanceof Jukebox jukebox) {
+            return replaySingleSlot(jukebox.getRecord(), item, action, replacement -> {
+                jukebox.setRecord(replacement);
+                return jukebox.update();
+            });
         }
         return ContainerReplayResult.REJECTED;
     }
@@ -299,7 +332,23 @@ public class RollbackUtil extends Lookup {
             armorSlot = -1;
         }
 
-        int beforeStorage = remaining;
+        int afterStorage = insertIntoStorageSnapshot(type, storage, item, remaining, inventory.getMaxStackSize());
+        boolean storageChanged = remaining != afterStorage;
+        remaining = afterStorage;
+
+        ItemStack offhand = resolveRestoredOffhand(playerInventory, item, remaining, inventory.getMaxStackSize());
+        if (offhand != null) {
+            remaining = 0;
+        }
+        if (remaining > 0) {
+            return ContainerReplayResult.REJECTED;
+        }
+
+        applyRestoredInventorySnapshot(inventory, playerInventory, storage, storageChanged, armor, armorSlot, offhand);
+        return new ContainerReplayResult(true, item.getAmount(), armorSlot);
+    }
+
+    private static int insertIntoStorageSnapshot(Material type, ItemStack[] storage, ItemStack item, int remaining, int maxStackSize) {
         if (type != null && BukkitAdapter.ADAPTER.isChiseledBookshelf(type)) {
             for (int index = 0; index < storage.length && remaining > 0; index++) {
                 if (ItemUtils.isEmptyContainerSlot(storage[index])) {
@@ -307,25 +356,26 @@ public class RollbackUtil extends Lookup {
                     remaining--;
                 }
             }
+            return remaining;
         }
-        else {
-            remaining = (int) ItemUtils.insertIntoContainerSnapshot(storage, item, remaining, inventory.getMaxStackSize());
-        }
-        boolean storageChanged = beforeStorage != remaining;
-        ItemStack offhand = null;
-        if (remaining > 0 && playerInventory != null) {
-            ItemStack current = playerInventory.getItemInOffHand();
-            boolean empty = ItemUtils.isEmptyContainerSlot(current);
-            int existing = empty ? 0 : current.getAmount();
-            if ((empty || current.isSimilar(item)) && remaining <= ItemUtils.getContainerStackLimit(item, inventory.getMaxStackSize()) - existing) {
-                offhand = copyWithAmount(item, existing + remaining);
-                remaining = 0;
-            }
-        }
-        if (remaining > 0) {
-            return ContainerReplayResult.REJECTED;
-        }
+        return (int) ItemUtils.insertIntoContainerSnapshot(storage, item, remaining, maxStackSize);
+    }
 
+    private static ItemStack resolveRestoredOffhand(PlayerInventory playerInventory, ItemStack item, int remaining, int maxStackSize) {
+        if (remaining <= 0 || playerInventory == null) {
+            return null;
+        }
+        ItemStack current = playerInventory.getItemInOffHand();
+        boolean empty = ItemUtils.isEmptyContainerSlot(current);
+        int existing = empty ? 0 : current.getAmount();
+        if ((empty || current.isSimilar(item)) && remaining <= ItemUtils.getContainerStackLimit(item, maxStackSize) - existing) {
+            return copyWithAmount(item, existing + remaining);
+        }
+        return null;
+    }
+
+    private static void applyRestoredInventorySnapshot(Inventory inventory, PlayerInventory playerInventory,
+            ItemStack[] storage, boolean storageChanged, ItemStack[] armor, int armorSlot, ItemStack offhand) {
         if (storageChanged) {
             inventory.setStorageContents(storage);
         }
@@ -335,7 +385,6 @@ public class RollbackUtil extends Lookup {
         if (offhand != null) {
             playerInventory.setItemInOffHand(offhand);
         }
-        return new ContainerReplayResult(true, item.getAmount(), armorSlot);
     }
 
     private static ContainerReplayResult removeInventoryItems(Inventory inventory, ItemStack item) {
@@ -362,38 +411,49 @@ public class RollbackUtil extends Lookup {
     }
 
     private static boolean modifyTransactionContents(ItemStack[] contents, ItemStack itemStack, int action, int inventoryMaxStackSize, EntityType entityType) {
-        int remaining = itemStack.getAmount();
         if (action == 0) {
-            for (int index = contents.length - 1; index >= 0 && remaining > 0; index--) {
-                ItemStack current = contents[index];
-                if (!acceptsTransactionItem(entityType, index, itemStack.getType()) || current == null || !current.isSimilar(itemStack)) {
-                    continue;
-                }
-                int removed = Math.min(remaining, current.getAmount());
-                remaining -= removed;
-                if (removed == current.getAmount()) {
-                    contents[index] = null;
-                }
-                else {
-                    current.setAmount(current.getAmount() - removed);
-                }
-            }
-            return remaining == 0;
+            return removeTransactionContents(contents, itemStack, entityType);
         }
+        int maxStackSize = resolveTransactionStackLimit(itemStack, inventoryMaxStackSize);
+        int remaining = mergeExistingTransactionStacks(contents, itemStack, itemStack.getAmount(), maxStackSize, entityType);
+        remaining = fillEmptyTransactionSlots(contents, itemStack, remaining, maxStackSize, entityType);
+        return remaining == 0;
+    }
 
+    private static boolean removeTransactionContents(ItemStack[] contents, ItemStack itemStack, EntityType entityType) {
+        int remaining = itemStack.getAmount();
+        for (int index = contents.length - 1; index >= 0 && remaining > 0; index--) {
+            ItemStack current = contents[index];
+            if (!acceptsTransactionItem(entityType, index, itemStack.getType()) || current == null || !current.isSimilar(itemStack)) {
+                continue;
+            }
+            int removed = Math.min(remaining, current.getAmount());
+            remaining -= removed;
+            if (removed == current.getAmount()) {
+                contents[index] = null;
+            }
+            else {
+                current.setAmount(current.getAmount() - removed);
+            }
+        }
+        return remaining == 0;
+    }
+
+    private static int resolveTransactionStackLimit(ItemStack itemStack, int inventoryMaxStackSize) {
         int maxStackSize = itemStack.getMaxStackSize();
         if (inventoryMaxStackSize > 0 && (maxStackSize < 0 || inventoryMaxStackSize < maxStackSize)) {
             maxStackSize = inventoryMaxStackSize;
         }
-        if (maxStackSize < 1) {
-            maxStackSize = 1;
-        }
+        return Math.max(1, maxStackSize);
+    }
+
+    private static int mergeExistingTransactionStacks(ItemStack[] contents, ItemStack itemStack, int remaining, int maxStackSize, EntityType entityType) {
         for (int index = 0; index < contents.length; index++) {
+            if (remaining <= 0) {
+                return 0;
+            }
             ItemStack current = contents[index];
             int slotMaxStackSize = transactionSlotLimit(entityType, index, maxStackSize);
-            if (remaining <= 0) {
-                return true;
-            }
             if (!acceptsTransactionItem(entityType, index, itemStack.getType()) || current == null || !current.isSimilar(itemStack) || current.getAmount() >= slotMaxStackSize) {
                 continue;
             }
@@ -401,9 +461,13 @@ public class RollbackUtil extends Lookup {
             current.setAmount(current.getAmount() + added);
             remaining -= added;
         }
+        return remaining;
+    }
+
+    private static int fillEmptyTransactionSlots(ItemStack[] contents, ItemStack itemStack, int remaining, int maxStackSize, EntityType entityType) {
         for (int index = 0; index < contents.length && remaining > 0; index++) {
             ItemStack current = contents[index];
-            if (!acceptsTransactionItem(entityType, index, itemStack.getType()) || current != null && current.getType() != Material.AIR) {
+            if (!acceptsTransactionItem(entityType, index, itemStack.getType()) || (current != null && current.getType() != Material.AIR)) {
                 continue;
             }
             int added = Math.min(remaining, transactionSlotLimit(entityType, index, maxStackSize));
@@ -412,7 +476,7 @@ public class RollbackUtil extends Lookup {
             contents[index] = addedItem;
             remaining -= added;
         }
-        return remaining == 0;
+        return remaining;
     }
 
     private static boolean acceptsTransactionItem(EntityType type, int slot, Material material) {
@@ -520,267 +584,339 @@ public class RollbackUtil extends Lookup {
 
     @SuppressWarnings("unchecked")
     private static ContainerItem decodeItemStack(ItemStack itemstack, Object list, String fallbackCustomId, int fallbackAmount) {
-        int slot = 0;
-        String faceData = "";
-        boolean armorStand = false;
         int targetAmount = itemstack != null ? itemstack.getAmount() : fallbackAmount;
+        ItemDecodeState state = new ItemDecodeState(fallbackCustomId);
         if (list == null) {
-            if (itemstack == null && fallbackCustomId != null && !fallbackCustomId.isEmpty() && targetAmount > 0) {
-                itemstack = CraftEngineBridge.buildCustomItem(fallbackCustomId, targetAmount);
-            }
-            return new ContainerItem(slot, faceData, itemstack, armorStand);
+            return state.toContainerItem(resolveFallbackItemStack(itemstack, state, targetAmount));
         }
 
         try {
             List<Object> metaList = (List<Object>) list;
-
-            // Fast-path: check for CraftEngine lossless hp:raw_item / hp:ce_id / hp:base_mat metadata
-            byte[] rawItemBytes = null;
-            String ceId = fallbackCustomId;
-            String baseMatName = null;
-            if (!metaList.isEmpty() && metaList.get(0) instanceof List<?>) {
-                for (List<Map<String, Object>> entryList : (List<List<Map<String, Object>>>) list) {
-                    if (entryList == null || entryList.isEmpty()) {
-                        continue;
-                    }
-                    Map<String, Object> mapData = entryList.get(0);
-                    if (mapData == null) {
-                        continue;
-                    }
-                    if (mapData.get("slot") != null) {
-                        armorStand = true;
-                        Object storedSlot = mapData.get("slot");
-                        slot = storedSlot instanceof Integer ? (Integer) storedSlot : -1;
-                    }
-                    else if (mapData.get("facing") != null) {
-                        faceData = String.valueOf(mapData.get("facing"));
-                    }
-                    else if (mapData.containsKey(ItemMetaHandler.KEY_CE_ID) || mapData.containsKey(ItemMetaHandler.KEY_RAW_ITEM)) {
-                        Object rawObj = mapData.get(ItemMetaHandler.KEY_RAW_ITEM);
-                        if (rawObj instanceof byte[] bytes && bytes.length > 0) {
-                            rawItemBytes = bytes;
-                        }
-                        Object idObj = mapData.get(ItemMetaHandler.KEY_CE_ID);
-                        if (idObj instanceof String s && !s.isEmpty()) {
-                            ceId = s;
-                        }
-                        Object baseObj = mapData.get(ItemMetaHandler.KEY_BASE_MAT);
-                        if (baseObj instanceof String s && !s.isEmpty()) {
-                            baseMatName = s;
-                        }
-                    }
-                }
-
-                if (rawItemBytes != null) {
-                    ItemStack restored = deserializeRawItemBytes(rawItemBytes, targetAmount);
-                    if (restored != null) {
-                        return new ContainerItem(slot, faceData, restored, armorStand);
-                    }
+            boolean structuredList = !metaList.isEmpty() && metaList.get(0) instanceof List<?>;
+            if (structuredList) {
+                ItemStack restored = scanCraftEngineFastPath((List<List<Map<String, Object>>>) list, state, targetAmount);
+                if (restored != null) {
+                    return state.toContainerItem(restored);
                 }
             }
 
+            itemstack = resolveFallbackItemStack(itemstack, state, targetAmount);
             if (itemstack == null) {
-                if (ceId != null && !ceId.isEmpty() && targetAmount > 0) {
-                    itemstack = CraftEngineBridge.buildCustomItem(ceId, targetAmount);
-                }
-                if (itemstack == null && baseMatName != null && targetAmount > 0) {
-                    Material baseMaterial = MaterialUtils.getType(baseMatName);
-                    if (baseMaterial != null && !BlockUtils.isAir(baseMaterial) && baseMaterial.isItem()) {
-                        itemstack = new ItemStack(baseMaterial, targetAmount);
-                    }
-                }
-                if (itemstack == null) {
-                    return new ContainerItem(slot, faceData, null, armorStand);
-                }
+                return state.toContainerItem(null);
             }
 
             Material rowType = itemstack.getType();
-            if (metaList.size() > 0 && !(metaList.get(0) instanceof List<?>)) {
-                if (rowType.name().endsWith("_BANNER")) {
-                    BannerMeta meta = (BannerMeta) itemstack.getItemMeta();
-                    for (Object value : metaList) {
-                        if (value instanceof Map) {
-                            Pattern pattern = new Pattern((Map<String, Object>) value);
-                            meta.addPattern(pattern);
-                        }
-                    }
-                    itemstack.setItemMeta(meta);
-                }
-                else if (BlockGroup.SHULKER_BOXES.contains(rowType)) {
-                    BlockStateMeta meta = (BlockStateMeta) itemstack.getItemMeta();
-                    ShulkerBox shulkerBox = (ShulkerBox) meta.getBlockState();
-                    for (Object value : metaList) {
-                        ItemStack item = ItemUtils.unserializeItemStackLegacy(value);
-                        if (item != null) {
-                            shulkerBox.getInventory().addItem(item);
-                        }
-                    }
-                    meta.setBlockState(shulkerBox);
-                    itemstack.setItemMeta(meta);
-                }
-
-                return new ContainerItem(slot, faceData, itemstack, armorStand);
+            if (!metaList.isEmpty() && !structuredList) {
+                applyLegacyFlatItemMeta(itemstack, rowType, metaList);
+                return state.toContainerItem(itemstack);
             }
 
-            int itemCount = 0;
-            Builder effectBuilder = FireworkEffect.builder();
-            for (List<Map<String, Object>> map : (List<List<Map<String, Object>>>) list) {
-                if (map.size() == 0) {
-                    if (itemCount == 3 && (rowType == Material.FIREWORK_ROCKET || rowType == Material.FIREWORK_STAR)) {
-                        buildFireworkEffect(effectBuilder, rowType, itemstack);
-                        itemCount = 0;
-                    }
-
-                    itemCount++;
-                    continue;
-                }
-                Map<String, Object> mapData = map.get(0);
-
-                if (mapData.containsKey(ItemMetaHandler.KEY_CE_ID) || mapData.containsKey(ItemMetaHandler.KEY_RAW_ITEM)) {
-                    // Already processed in the CraftEngine fast-path above; do not overwrite itemMeta
-                    continue;
-                }
-                else if (mapData.get("slot") != null) {
-                    armorStand = true;
-                    Object storedSlot = mapData.get("slot");
-                    slot = storedSlot instanceof Integer ? (Integer) storedSlot : -1;
-                }
-                else if (mapData.get("facing") != null) {
-                    faceData = String.valueOf(mapData.get("facing"));
-                }
-                else if (mapData.get("modifiers") != null) {
-                    ItemMeta itemMeta = itemstack.getItemMeta();
-                    if (itemMeta.hasAttributeModifiers()) {
-                        for (Map.Entry<Attribute, AttributeModifier> entry : itemMeta.getAttributeModifiers().entries()) {
-                            itemMeta.removeAttributeModifier(entry.getKey(), entry.getValue());
-                        }
-                    }
-
-                    List<Object> modifiers = (List<Object>) mapData.get("modifiers");
-
-                    for (Object item : modifiers) {
-                        Map<Object, Map<String, Object>> modifiersMap = (Map<Object, Map<String, Object>>) item;
-                        for (Map.Entry<Object, Map<String, Object>> entry : modifiersMap.entrySet()) {
-                            try {
-                                Attribute attribute = AttributeUtils.resolve(entry.getKey());
-                                AttributeModifier modifier = AttributeModifier.deserialize(entry.getValue());
-                                itemMeta.addAttributeModifier(attribute, modifier);
-                            }
-                            catch (IllegalArgumentException e) {
-                                // Attribute is unavailable or the modifier cannot be applied.
-                            }
-                        }
-                    }
-
-                    itemstack.setItemMeta(itemMeta);
-                }
-                else if (itemCount == 0) {
-                    ItemMeta itemMeta = itemstack.getItemMeta();
-                    if (itemMeta != null) {
-                        ItemMeta meta = ItemUtils.deserializeItemMeta(itemMeta.getClass(), mapData);
-                        itemstack.setItemMeta(meta);
-                    }
-
-                    if (map.size() > 1) {
-                        ItemMeta subMeta = itemstack.getItemMeta();
-                        if (subMeta instanceof PotionMeta) {
-                            org.bukkit.Color color = org.bukkit.Color.deserialize(map.get(1));
-                            ((PotionMeta) subMeta).setColor(color);
-                            itemstack.setItemMeta(subMeta);
-                        }
-                    }
-                }
-                else {
-                    ItemMeta itemMeta = itemstack.getItemMeta();
-                    if (itemMeta instanceof LeatherArmorMeta) {
-                        LeatherArmorMeta meta = (LeatherArmorMeta) itemMeta;
-                        for (Map<String, Object> colorData : map) {
-                            org.bukkit.Color color = org.bukkit.Color.deserialize(colorData);
-                            meta.setColor(color);
-                        }
-                        itemstack.setItemMeta(meta);
-                    }
-                    else if (itemMeta instanceof PotionMeta) {
-                        PotionMeta meta = (PotionMeta) itemMeta;
-                        for (Map<String, Object> potionData : map) {
-                            PotionEffect effect = new PotionEffect(potionData);
-                            meta.addCustomEffect(effect, true);
-                        }
-                        itemstack.setItemMeta(meta);
-                    }
-                    else if (rowType.name().endsWith("_BANNER")) {
-                        for (Map<String, Object> patternData : map) {
-                            BannerMeta meta = (BannerMeta) itemstack.getItemMeta();
-                            Pattern pattern = new Pattern(patternData);
-                            meta.addPattern(pattern);
-                            itemstack.setItemMeta(meta);
-                        }
-                    }
-                    else if ((rowType == Material.CROSSBOW)) {
-                        CrossbowMeta meta = (CrossbowMeta) itemstack.getItemMeta();
-                        for (Map<String, Object> itemData : map) {
-                            ItemStack crossbowItem = ItemUtils.unserializeItemStack(itemData);
-                            if (crossbowItem != null) {
-                                meta.addChargedProjectile(crossbowItem);
-                            }
-                        }
-                        itemstack.setItemMeta(meta);
-                    }
-                    else if (rowType == Material.MAP || rowType == Material.FILLED_MAP) {
-                        for (Map<String, Object> colorData : map) {
-                            MapMeta meta = (MapMeta) itemstack.getItemMeta();
-                            org.bukkit.Color color = org.bukkit.Color.deserialize(colorData);
-                            meta.setColor(color);
-                            itemstack.setItemMeta(meta);
-                        }
-                    }
-                    else if ((rowType == Material.FIREWORK_ROCKET) || (rowType == Material.FIREWORK_STAR)) {
-                        if (itemCount == 1) {
-                            effectBuilder = FireworkEffect.builder();
-                            for (Map<String, Object> fireworkData : map) {
-                                org.bukkit.FireworkEffect.Type type = (org.bukkit.FireworkEffect.Type) fireworkData.getOrDefault("type", org.bukkit.FireworkEffect.Type.BALL);
-                                boolean hasFlicker = (Boolean) fireworkData.get("flicker");
-                                boolean hasTrail = (Boolean) fireworkData.get("trail");
-                                effectBuilder.with(type);
-                                effectBuilder.flicker(hasFlicker);
-                                effectBuilder.trail(hasTrail);
-                            }
-                        }
-                        else if (itemCount == 2) {
-                            for (Map<String, Object> colorData : map) {
-                                org.bukkit.Color color = org.bukkit.Color.deserialize(colorData);
-                                effectBuilder.withColor(color);
-                            }
-                        }
-                        else if (itemCount == 3) {
-                            for (Map<String, Object> colorData : map) {
-                                org.bukkit.Color color = org.bukkit.Color.deserialize(colorData);
-                                effectBuilder.withFade(color);
-                            }
-                            buildFireworkEffect(effectBuilder, rowType, itemstack);
-                            itemCount = 0;
-                        }
-                    }
-                    else if ((rowType == Material.SUSPICIOUS_STEW)) {
-                        for (Map<String, Object> suspiciousStewData : map) {
-                            SuspiciousStewMeta meta = (SuspiciousStewMeta) itemstack.getItemMeta();
-                            PotionEffect effect = new PotionEffect(suspiciousStewData);
-                            meta.addCustomEffect(effect, true);
-                            itemstack.setItemMeta(meta);
-                        }
-                    }
-                    else {
-                        BukkitAdapter.ADAPTER.setItemMeta(rowType, itemstack, map);
-                    }
-                }
-
-                itemCount++;
-            }
+            applyStructuredItemMeta(itemstack, rowType, (List<List<Map<String, Object>>>) list, state);
         }
         catch (Exception e) {
             ErrorReporter.report(e);
         }
-        return new ContainerItem(slot, faceData, itemstack, armorStand);
+        return state.toContainerItem(itemstack);
+    }
+
+    private static final class ItemDecodeState {
+        private int slot = 0;
+        private String faceData = "";
+        private boolean armorStand = false;
+        private byte[] rawItemBytes = null;
+        private String ceId;
+        private String baseMatName = null;
+
+        private ItemDecodeState(String fallbackCustomId) {
+            this.ceId = fallbackCustomId;
+        }
+
+        private ContainerItem toContainerItem(ItemStack stack) {
+            return new ContainerItem(slot, faceData, stack, armorStand);
+        }
+    }
+
+    private static final class StructuredMetaCursor {
+        private int itemCount = 0;
+        private Builder effectBuilder = FireworkEffect.builder();
+    }
+
+    private static ItemStack resolveFallbackItemStack(ItemStack itemstack, ItemDecodeState state, int targetAmount) {
+        if (itemstack != null || targetAmount <= 0) {
+            return itemstack;
+        }
+        if (state.ceId != null && !state.ceId.isEmpty()) {
+            itemstack = CraftEngineBridge.buildCustomItem(state.ceId, targetAmount);
+        }
+        if (itemstack == null && state.baseMatName != null) {
+            Material baseMaterial = MaterialUtils.getType(state.baseMatName);
+            if (baseMaterial != null && !BlockUtils.isAir(baseMaterial) && baseMaterial.isItem()) {
+                itemstack = new ItemStack(baseMaterial, targetAmount);
+            }
+        }
+        return itemstack;
+    }
+
+    private static ItemStack scanCraftEngineFastPath(List<List<Map<String, Object>>> entries, ItemDecodeState state, int targetAmount) {
+        for (List<Map<String, Object>> entryList : entries) {
+            if (entryList == null || entryList.isEmpty()) {
+                continue;
+            }
+            Map<String, Object> mapData = entryList.get(0);
+            if (mapData != null && !applyPlacementMetaEntry(mapData, state)) {
+                extractCraftEngineMetaEntry(mapData, state);
+            }
+        }
+        return state.rawItemBytes != null ? deserializeRawItemBytes(state.rawItemBytes, targetAmount) : null;
+    }
+
+    private static boolean applyPlacementMetaEntry(Map<String, Object> mapData, ItemDecodeState state) {
+        if (mapData.get("slot") != null) {
+            state.armorStand = true;
+            Object storedSlot = mapData.get("slot");
+            state.slot = storedSlot instanceof Integer ? (Integer) storedSlot : -1;
+            return true;
+        }
+        if (mapData.get("facing") != null) {
+            state.faceData = String.valueOf(mapData.get("facing"));
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean isCraftEngineMetaEntry(Map<String, Object> mapData) {
+        return mapData.containsKey(ItemMetaHandler.KEY_CE_ID) || mapData.containsKey(ItemMetaHandler.KEY_RAW_ITEM);
+    }
+
+    private static void extractCraftEngineMetaEntry(Map<String, Object> mapData, ItemDecodeState state) {
+        if (!isCraftEngineMetaEntry(mapData)) {
+            return;
+        }
+        Object rawObj = mapData.get(ItemMetaHandler.KEY_RAW_ITEM);
+        if (rawObj instanceof byte[] bytes && bytes.length > 0) {
+            state.rawItemBytes = bytes;
+        }
+        Object idObj = mapData.get(ItemMetaHandler.KEY_CE_ID);
+        if (idObj instanceof String s && !s.isEmpty()) {
+            state.ceId = s;
+        }
+        Object baseObj = mapData.get(ItemMetaHandler.KEY_BASE_MAT);
+        if (baseObj instanceof String s && !s.isEmpty()) {
+            state.baseMatName = s;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void applyLegacyFlatItemMeta(ItemStack itemstack, Material rowType, List<Object> metaList) {
+        if (rowType.name().endsWith("_BANNER")) {
+            BannerMeta meta = (BannerMeta) itemstack.getItemMeta();
+            for (Object value : metaList) {
+                if (value instanceof Map) {
+                    meta.addPattern(new Pattern((Map<String, Object>) value));
+                }
+            }
+            itemstack.setItemMeta(meta);
+        }
+        else if (BlockGroup.SHULKER_BOXES.contains(rowType)) {
+            BlockStateMeta meta = (BlockStateMeta) itemstack.getItemMeta();
+            ShulkerBox shulkerBox = (ShulkerBox) meta.getBlockState();
+            for (Object value : metaList) {
+                ItemStack item = ItemUtils.unserializeItemStackLegacy(value);
+                if (item != null) {
+                    shulkerBox.getInventory().addItem(item);
+                }
+            }
+            meta.setBlockState(shulkerBox);
+            itemstack.setItemMeta(meta);
+        }
+    }
+
+    private static void applyStructuredItemMeta(ItemStack itemstack, Material rowType, List<List<Map<String, Object>>> entries, ItemDecodeState state) {
+        StructuredMetaCursor cursor = new StructuredMetaCursor();
+        for (List<Map<String, Object>> map : entries) {
+            if (map.isEmpty()) {
+                handleEmptyMetaEntry(itemstack, rowType, cursor);
+                continue;
+            }
+            Map<String, Object> mapData = map.get(0);
+            if (isCraftEngineMetaEntry(mapData)) {
+                continue;
+            }
+            applyNonEmptyMetaEntry(itemstack, rowType, map, mapData, state, cursor);
+            cursor.itemCount++;
+        }
+    }
+
+    private static boolean isFireworkMaterial(Material material) {
+        return material == Material.FIREWORK_ROCKET || material == Material.FIREWORK_STAR;
+    }
+
+    private static void handleEmptyMetaEntry(ItemStack itemstack, Material rowType, StructuredMetaCursor cursor) {
+        if (cursor.itemCount == 3 && isFireworkMaterial(rowType)) {
+            buildFireworkEffect(cursor.effectBuilder, rowType, itemstack);
+            cursor.itemCount = 0;
+        }
+        cursor.itemCount++;
+    }
+
+    private static void applyNonEmptyMetaEntry(ItemStack itemstack, Material rowType, List<Map<String, Object>> map,
+            Map<String, Object> mapData, ItemDecodeState state, StructuredMetaCursor cursor) {
+        if (applyPlacementMetaEntry(mapData, state)) {
+            return;
+        }
+        if (mapData.get("modifiers") != null) {
+            applyAttributeModifiersMeta(itemstack, mapData);
+        }
+        else if (cursor.itemCount == 0) {
+            applyPrimaryItemMeta(itemstack, map, mapData);
+        }
+        else {
+            applySecondaryItemMeta(itemstack, rowType, map, cursor);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void applyAttributeModifiersMeta(ItemStack itemstack, Map<String, Object> mapData) {
+        ItemMeta itemMeta = itemstack.getItemMeta();
+        if (itemMeta.hasAttributeModifiers()) {
+            for (Map.Entry<Attribute, AttributeModifier> entry : itemMeta.getAttributeModifiers().entries()) {
+                itemMeta.removeAttributeModifier(entry.getKey(), entry.getValue());
+            }
+        }
+        List<Object> modifiers = (List<Object>) mapData.get("modifiers");
+        for (Object item : modifiers) {
+            addDeserializedModifiers(itemMeta, (Map<Object, Map<String, Object>>) item);
+        }
+        itemstack.setItemMeta(itemMeta);
+    }
+
+    private static void addDeserializedModifiers(ItemMeta itemMeta, Map<Object, Map<String, Object>> modifiersMap) {
+        for (Map.Entry<Object, Map<String, Object>> entry : modifiersMap.entrySet()) {
+            try {
+                Attribute attribute = AttributeUtils.resolve(entry.getKey());
+                AttributeModifier modifier = AttributeModifier.deserialize(entry.getValue());
+                itemMeta.addAttributeModifier(attribute, modifier);
+            }
+            catch (IllegalArgumentException ignored) {
+                // Attribute is unavailable or the modifier cannot be applied.
+            }
+        }
+    }
+
+    private static void applyPrimaryItemMeta(ItemStack itemstack, List<Map<String, Object>> map, Map<String, Object> mapData) {
+        ItemMeta itemMeta = itemstack.getItemMeta();
+        if (itemMeta != null) {
+            ItemMeta meta = ItemUtils.deserializeItemMeta(itemMeta.getClass(), mapData);
+            itemstack.setItemMeta(meta);
+        }
+        if (map.size() > 1) {
+            ItemMeta subMeta = itemstack.getItemMeta();
+            if (subMeta instanceof PotionMeta potionMeta) {
+                potionMeta.setColor(org.bukkit.Color.deserialize(map.get(1)));
+                itemstack.setItemMeta(potionMeta);
+            }
+        }
+    }
+
+    private static void applySecondaryItemMeta(ItemStack itemstack, Material rowType, List<Map<String, Object>> map, StructuredMetaCursor cursor) {
+        ItemMeta itemMeta = itemstack.getItemMeta();
+        if (itemMeta instanceof LeatherArmorMeta leatherMeta) {
+            applyLeatherColorMeta(itemstack, leatherMeta, map);
+        }
+        else if (itemMeta instanceof PotionMeta potionMeta) {
+            applyPotionEffectsMeta(itemstack, potionMeta, map);
+        }
+        else if (rowType.name().endsWith("_BANNER")) {
+            applyBannerPatternsMeta(itemstack, map);
+        }
+        else if (rowType == Material.CROSSBOW) {
+            applyCrossbowProjectilesMeta(itemstack, map);
+        }
+        else if (rowType == Material.MAP || rowType == Material.FILLED_MAP) {
+            applyMapColorMeta(itemstack, map);
+        }
+        else if (isFireworkMaterial(rowType)) {
+            applyFireworkMetaStep(itemstack, rowType, map, cursor);
+        }
+        else if (rowType == Material.SUSPICIOUS_STEW) {
+            applySuspiciousStewMeta(itemstack, map);
+        }
+        else {
+            BukkitAdapter.ADAPTER.setItemMeta(rowType, itemstack, map);
+        }
+    }
+
+    private static void applyLeatherColorMeta(ItemStack itemstack, LeatherArmorMeta meta, List<Map<String, Object>> map) {
+        for (Map<String, Object> colorData : map) {
+            meta.setColor(org.bukkit.Color.deserialize(colorData));
+        }
+        itemstack.setItemMeta(meta);
+    }
+
+    private static void applyPotionEffectsMeta(ItemStack itemstack, PotionMeta meta, List<Map<String, Object>> map) {
+        for (Map<String, Object> potionData : map) {
+            meta.addCustomEffect(new PotionEffect(potionData), true);
+        }
+        itemstack.setItemMeta(meta);
+    }
+
+    private static void applyBannerPatternsMeta(ItemStack itemstack, List<Map<String, Object>> map) {
+        for (Map<String, Object> patternData : map) {
+            BannerMeta meta = (BannerMeta) itemstack.getItemMeta();
+            meta.addPattern(new Pattern(patternData));
+            itemstack.setItemMeta(meta);
+        }
+    }
+
+    private static void applyCrossbowProjectilesMeta(ItemStack itemstack, List<Map<String, Object>> map) {
+        CrossbowMeta meta = (CrossbowMeta) itemstack.getItemMeta();
+        for (Map<String, Object> itemData : map) {
+            ItemStack crossbowItem = ItemUtils.unserializeItemStack(itemData);
+            if (crossbowItem != null) {
+                meta.addChargedProjectile(crossbowItem);
+            }
+        }
+        itemstack.setItemMeta(meta);
+    }
+
+    private static void applyMapColorMeta(ItemStack itemstack, List<Map<String, Object>> map) {
+        for (Map<String, Object> colorData : map) {
+            MapMeta meta = (MapMeta) itemstack.getItemMeta();
+            meta.setColor(org.bukkit.Color.deserialize(colorData));
+            itemstack.setItemMeta(meta);
+        }
+    }
+
+    private static void applyFireworkMetaStep(ItemStack itemstack, Material rowType, List<Map<String, Object>> map, StructuredMetaCursor cursor) {
+        if (cursor.itemCount == 1) {
+            cursor.effectBuilder = FireworkEffect.builder();
+            for (Map<String, Object> fireworkData : map) {
+                FireworkEffect.Type type = (FireworkEffect.Type) fireworkData.getOrDefault("type", FireworkEffect.Type.BALL);
+                cursor.effectBuilder.with(type);
+                cursor.effectBuilder.flicker((Boolean) fireworkData.get("flicker"));
+                cursor.effectBuilder.trail((Boolean) fireworkData.get("trail"));
+            }
+        }
+        else if (cursor.itemCount == 2) {
+            for (Map<String, Object> colorData : map) {
+                cursor.effectBuilder.withColor(org.bukkit.Color.deserialize(colorData));
+            }
+        }
+        else if (cursor.itemCount == 3) {
+            for (Map<String, Object> colorData : map) {
+                cursor.effectBuilder.withFade(org.bukkit.Color.deserialize(colorData));
+            }
+            buildFireworkEffect(cursor.effectBuilder, rowType, itemstack);
+            cursor.itemCount = 0;
+        }
+    }
+
+    private static void applySuspiciousStewMeta(ItemStack itemstack, List<Map<String, Object>> map) {
+        for (Map<String, Object> suspiciousStewData : map) {
+            SuspiciousStewMeta meta = (SuspiciousStewMeta) itemstack.getItemMeta();
+            meta.addCustomEffect(new PotionEffect(suspiciousStewData), true);
+            itemstack.setItemMeta(meta);
+        }
     }
 
     private static ContainerItem decodeItemStack(ItemStack itemstack, Object list) {
