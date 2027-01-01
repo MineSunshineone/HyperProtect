@@ -57,20 +57,47 @@ public final class PortalCreateListener extends Queue implements Listener {
             return resolved != null ? resolved : "#" + entity.getType().name().toLowerCase(Locale.ROOT);
         }
         FarmControlConfig config = FarmControlConfig.active();
-        if (event.getReason() != PortalCreateEvent.CreateReason.FIRE || !config.isIndirectPlayerAttribution()) return "#portal";
+        if (event.getReason() != PortalCreateEvent.CreateReason.FIRE || !config.isIndirectPlayerAttribution()) {
+            return "#portal";
+        }
+        return resolveFirePortalActor(event.getWorld(), event.getBlocks(), config.getFireTrackingMaxAgeMillis());
+    }
+
+    private static String resolveFirePortalActor(World world, Iterable<BlockState> blocks, long maxAgeMillis) {
         String candidate = null;
         long now = System.currentTimeMillis();
-        for (BlockState block : event.getBlocks()) {
-            Material type = block.getType();
-            if (type != Material.NETHER_PORTAL && type != Material.FIRE && type != Material.SOUL_FIRE) continue;
-            if (!WorldUtils.ownsBlock(event.getWorld(), block.getX(), block.getZ())) return "#portal";
-            Material live = block.getBlock().getType();
-            if (live != Material.FIRE && live != Material.SOUL_FIRE) continue;
-            var entry = CacheHandler.getBlockSourceEntry(event.getWorld(), block.getX(), block.getY(), block.getZ());
-            if (entry == null || entry.material() != live || !entry.hasFreshPlayer(now, config.getFireTrackingMaxAgeMillis())) return "#portal";
-            if (candidate != null && !candidate.equals(entry.actor())) return "#portal";
-            candidate = entry.actor();
+        for (BlockState block : blocks) {
+            if (!isPortalFireCandidateType(block.getType())) {
+                continue;
+            }
+            String fireActor = resolveLiveFireBlockActor(world, block, now, maxAgeMillis);
+            if (fireActor == null) {
+                continue;
+            }
+            if (fireActor.isEmpty() || (candidate != null && !candidate.equals(fireActor))) {
+                return "#portal";
+            }
+            candidate = fireActor;
         }
         return candidate == null ? "#portal" : candidate;
+    }
+
+    private static boolean isPortalFireCandidateType(Material type) {
+        return type == Material.NETHER_PORTAL || type == Material.FIRE || type == Material.SOUL_FIRE;
+    }
+
+    private static String resolveLiveFireBlockActor(World world, BlockState block, long now, long maxAgeMillis) {
+        if (!WorldUtils.ownsBlock(world, block.getX(), block.getZ())) {
+            return "";
+        }
+        Material live = block.getBlock().getType();
+        if (live != Material.FIRE && live != Material.SOUL_FIRE) {
+            return null;
+        }
+        var entry = CacheHandler.getBlockSourceEntry(world, block.getX(), block.getY(), block.getZ());
+        if (entry == null || entry.material() != live || !entry.hasFreshPlayer(now, maxAgeMillis)) {
+            return "";
+        }
+        return entry.actor() == null ? "" : entry.actor();
     }
 }

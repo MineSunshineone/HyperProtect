@@ -67,43 +67,57 @@ public final class ProjectileLaunchListener implements Listener {
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     protected void onProjectileLaunch(ProjectileLaunchEvent event) {
         Projectile projectile = event.getEntity();
-        ProjectileSource shooter = projectile.getShooter();
-        if (shooter == null && projectile instanceof Firework) {
-            shooter = PaperAdapter.ADAPTER.getFireworkRider((Firework) projectile);
-        }
-        if (!(shooter instanceof Player)) {
+        Player player = resolveLaunchingPlayer(projectile);
+        if (player == null) {
             return;
         }
 
-        Player player = (Player) shooter;
         String name = player.getName();
         Object[] launch = ConfigHandler.entityBlockMapper.get(name);
         Location location = projectile.getLocation();
-        if (launch == null || launch.length < 5 || location == null || location.getWorld() == null || !Objects.equals(location.getWorld().getUID(), launch[4])) {
+        if (!isValidLaunchMapping(launch, location)) {
             return;
         }
+
         ItemStack held = (ItemStack) launch[3];
         Material heldType = held.getType();
         boolean bow = heldType == Material.BOW || heldType == Material.CROSSBOW;
-        boolean arrow = projectile instanceof AbstractArrow && !(projectile instanceof Trident);
         boolean rocket = projectile instanceof Firework;
-        if (bow) {
-            if (!arrow && !(heldType == Material.CROSSBOW && rocket)) {
-                return;
-            }
-        }
-        else {
-            Material launchedType = EntityUtils.getEntityMaterial(projectile);
-            if (launchedType != heldType && !(launchedType == Material.SPLASH_POTION && heldType == Material.LINGERING_POTION)) {
-                return;
-            }
+        if (!matchesHeldProjectile(projectile, heldType, bow, rocket)) {
+            return;
         }
         if (!ConfigHandler.entityBlockMapper.remove(name, launch)) {
             return;
         }
 
         ItemStack item = bow ? getAmmunition(projectile, held) : held;
-        playerLaunchProjectile(location, name, item, 1, 1, 0, bow || rocket ? ItemLogger.ITEM_SHOOT : ItemLogger.ITEM_THROW);
+        int action = (bow || rocket) ? ItemLogger.ITEM_SHOOT : ItemLogger.ITEM_THROW;
+        playerLaunchProjectile(location, name, item, 1, 1, 0, action);
+    }
+
+    private static Player resolveLaunchingPlayer(Projectile projectile) {
+        ProjectileSource shooter = projectile.getShooter();
+        if (shooter == null && projectile instanceof Firework firework) {
+            shooter = PaperAdapter.ADAPTER.getFireworkRider(firework);
+        }
+        return shooter instanceof Player player ? player : null;
+    }
+
+    private static boolean isValidLaunchMapping(Object[] launch, Location location) {
+        return launch != null
+                && launch.length >= 5
+                && location != null
+                && location.getWorld() != null
+                && Objects.equals(location.getWorld().getUID(), launch[4]);
+    }
+
+    private static boolean matchesHeldProjectile(Projectile projectile, Material heldType, boolean bow, boolean rocket) {
+        if (bow) {
+            boolean arrow = projectile instanceof AbstractArrow && !(projectile instanceof Trident);
+            return arrow || (heldType == Material.CROSSBOW && rocket);
+        }
+        Material launchedType = EntityUtils.getEntityMaterial(projectile);
+        return launchedType == heldType || (launchedType == Material.SPLASH_POTION && heldType == Material.LINGERING_POTION);
     }
 
     private static ItemStack getAmmunition(Projectile projectile, ItemStack bow) {

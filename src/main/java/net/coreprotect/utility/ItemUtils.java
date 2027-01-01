@@ -318,54 +318,58 @@ public class ItemUtils {
         }
 
         boolean armorStand = type == Material.ARMOR_STAND;
-        Config config = Config.getConfig(location.getWorld());
-        if (config == null || !((armorStand || itemFrame) ? config.ITEM_TRANSACTIONS : config.CONTAINER_TRANSACTIONS)) {
+        if (!isContainerLoggingEnabled(location, armorStand || itemFrame)) {
             return null;
         }
-        ItemStack[] contents = null;
         try {
-            if (armorStand) {
-                if (container instanceof LivingEntity) {
-                    EntityEquipment equipment = getEntityEquipment((LivingEntity) container);
-                    if (equipment != null) {
-                        contents = getArmorStandContents(equipment);
-                    }
-                }
-            }
-            else if (itemFrame) {
-                if (container instanceof ItemFrame) {
-                    contents = getItemFrameItem((ItemFrame) container);
-                }
-            }
-            else {
-                Block block = container == null ? location.getBlock() : (Block) container;
-                if (type == Material.JUKEBOX) {
-                    org.bukkit.block.Jukebox blockState = (org.bukkit.block.Jukebox) block.getState();
-                    contents = BlockUtils.getJukeboxItem(blockState);
-                }
-                else {
-                    Inventory inventory = BlockUtils.getContainerInventory(block.getState(), true);
-                    if (inventory != null) {
-                        contents = inventory.getContents();
-                    }
-                }
-            }
-
-            if (contents != null && (armorStand || itemFrame)) {
-                for (ItemStack item : contents) {
-                    if (!isEmptyContainerSlot(item)) {
-                        return getContainerState(contents);
-                    }
-                }
+            ItemStack[] contents = extractRawContainerContents(type, container, location, armorStand, itemFrame);
+            if (contents != null && (armorStand || itemFrame) && !hasNonEmptySlot(contents)) {
                 return null;
             }
-
             return getContainerState(contents);
         }
         catch (Exception e) {
             ErrorReporter.report(e);
             return null;
         }
+    }
+
+    private static boolean isContainerLoggingEnabled(Location location, boolean itemTransaction) {
+        Config config = Config.getConfig(location.getWorld());
+        if (config == null) {
+            return false;
+        }
+        return itemTransaction ? config.ITEM_TRANSACTIONS : config.CONTAINER_TRANSACTIONS;
+    }
+
+    private static ItemStack[] extractRawContainerContents(Material type, Object container, Location location, boolean armorStand, boolean itemFrame) {
+        if (armorStand) {
+            if (container instanceof LivingEntity) {
+                EntityEquipment equipment = getEntityEquipment((LivingEntity) container);
+                if (equipment != null) {
+                    return getArmorStandContents(equipment);
+                }
+            }
+            return null;
+        }
+        if (itemFrame) {
+            return container instanceof ItemFrame ? getItemFrameItem((ItemFrame) container) : null;
+        }
+        Block block = container == null ? location.getBlock() : (Block) container;
+        if (type == Material.JUKEBOX) {
+            return BlockUtils.getJukeboxItem((org.bukkit.block.Jukebox) block.getState());
+        }
+        Inventory inventory = BlockUtils.getContainerInventory(block.getState(), true);
+        return inventory != null ? inventory.getContents() : null;
+    }
+
+    private static boolean hasNonEmptySlot(ItemStack[] contents) {
+        for (ItemStack item : contents) {
+            if (!isEmptyContainerSlot(item)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static EntityEquipment getEntityEquipment(LivingEntity entity) {
@@ -546,34 +550,29 @@ public class ItemUtils {
             return null;
         }
 
-        String normalized = token.trim();
+        String normalized = lastSegmentAfter(lastSegmentAfter(token.trim(), '.'), '$');
         if (normalized.isEmpty()) {
             return null;
-        }
-
-        int dotIndex = normalized.lastIndexOf('.');
-        if (dotIndex >= 0 && dotIndex + 1 < normalized.length()) {
-            normalized = normalized.substring(dotIndex + 1);
-        }
-
-        int dollarIndex = normalized.lastIndexOf('$');
-        if (dollarIndex >= 0 && dollarIndex + 1 < normalized.length()) {
-            normalized = normalized.substring(dollarIndex + 1);
         }
 
         StringBuilder safeToken = new StringBuilder(normalized.length());
         for (int i = 0; i < normalized.length(); i++) {
             char currentChar = normalized.charAt(i);
-            if ((currentChar >= 'A' && currentChar <= 'Z') || (currentChar >= 'a' && currentChar <= 'z') || (currentChar >= '0' && currentChar <= '9') || currentChar == '_') {
+            if (isAsciiIdentifierChar(currentChar)) {
                 safeToken.append(currentChar);
             }
         }
 
-        if (safeToken.length() == 0) {
-            return null;
-        }
+        return safeToken.length() == 0 ? null : safeToken.toString().toLowerCase(Locale.ROOT);
+    }
 
-        return safeToken.toString().toLowerCase(Locale.ROOT);
+    private static String lastSegmentAfter(String value, char separator) {
+        int index = value.lastIndexOf(separator);
+        return (index >= 0 && index + 1 < value.length()) ? value.substring(index + 1) : value;
+    }
+
+    private static boolean isAsciiIdentifierChar(char ch) {
+        return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_';
     }
 
     private static boolean isProblematicType(Object value, Set<String> problematicTypes) {
@@ -619,65 +618,64 @@ public class ItemUtils {
 
     private static SanitizationResult sanitizeByteDataContainer(Object data, Set<String> problematicTypes, Set<Object> active) {
         if (data instanceof Map<?, ?>) {
-            Map<?, ?> sourceMap = (Map<?, ?>) data;
-            Map<Object, Object> sanitizedMap = new LinkedHashMap<>();
-            boolean modified = false;
-            for (Map.Entry<?, ?> entry : sourceMap.entrySet()) {
-                SanitizationResult sanitizedKey = sanitizeByteData(entry.getKey(), problematicTypes, active);
-                SanitizationResult sanitizedValue = sanitizeByteData(entry.getValue(), problematicTypes, active);
-                if (sanitizedKey.value == UNSERIALIZABLE_VALUE || sanitizedValue.value == UNSERIALIZABLE_VALUE) {
-                    modified = true;
-                    continue;
-                }
-
-                modified |= sanitizedKey.modified || sanitizedValue.modified;
-                sanitizedMap.put(sanitizedKey.value, sanitizedValue.value);
-            }
-
-            if (!modified) {
-                return new SanitizationResult(data, false);
-            }
-
-            return new SanitizationResult(sanitizedMap, true);
+            return sanitizeMapData((Map<?, ?>) data, problematicTypes, active);
         }
-
         if (data instanceof List<?>) {
-            List<?> sourceList = (List<?>) data;
-            List<Object> sanitizedList = new ArrayList<>(sourceList.size());
-            boolean modified = false;
-            for (Object value : sourceList) {
-                SanitizationResult sanitizedValue = sanitizeByteData(value, problematicTypes, active);
-                if (sanitizedValue.value == UNSERIALIZABLE_VALUE) {
-                    sanitizedList.add(null);
-                    modified = true;
-                }
-                else {
-                    sanitizedList.add(sanitizedValue.value);
-                    modified |= sanitizedValue.modified;
-                }
-            }
-
-            if (!modified) {
-                return new SanitizationResult(data, false);
-            }
-
-            return new SanitizationResult(sanitizedList, true);
+            return sanitizeListData((List<?>) data, problematicTypes, active);
         }
-
         if (data instanceof Set<?>) {
-            Set<Object> sanitizedSet = new LinkedHashSet<>();
-            boolean modified = false;
-            for (Object value : (Set<?>) data) {
-                SanitizationResult sanitizedValue = sanitizeByteData(value, problematicTypes, active);
-                if (sanitizedValue.value != UNSERIALIZABLE_VALUE) {
-                    sanitizedSet.add(sanitizedValue.value);
-                }
+            return sanitizeSetData((Set<?>) data, problematicTypes, active);
+        }
+        return sanitizeArrayData((Object[]) data, problematicTypes, active);
+    }
+
+    private static SanitizationResult sanitizeMapData(Map<?, ?> sourceMap, Set<String> problematicTypes, Set<Object> active) {
+        Map<Object, Object> sanitizedMap = new LinkedHashMap<>();
+        boolean modified = false;
+        for (Map.Entry<?, ?> entry : sourceMap.entrySet()) {
+            SanitizationResult sanitizedKey = sanitizeByteData(entry.getKey(), problematicTypes, active);
+            SanitizationResult sanitizedValue = sanitizeByteData(entry.getValue(), problematicTypes, active);
+            if (sanitizedKey.value == UNSERIALIZABLE_VALUE || sanitizedValue.value == UNSERIALIZABLE_VALUE) {
+                modified = true;
+                continue;
+            }
+            modified |= sanitizedKey.modified || sanitizedValue.modified;
+            sanitizedMap.put(sanitizedKey.value, sanitizedValue.value);
+        }
+        return new SanitizationResult(modified ? sanitizedMap : sourceMap, modified);
+    }
+
+    private static SanitizationResult sanitizeListData(List<?> sourceList, Set<String> problematicTypes, Set<Object> active) {
+        List<Object> sanitizedList = new ArrayList<>(sourceList.size());
+        boolean modified = false;
+        for (Object value : sourceList) {
+            SanitizationResult sanitizedValue = sanitizeByteData(value, problematicTypes, active);
+            if (sanitizedValue.value == UNSERIALIZABLE_VALUE) {
+                sanitizedList.add(null);
+                modified = true;
+            }
+            else {
+                sanitizedList.add(sanitizedValue.value);
                 modified |= sanitizedValue.modified;
             }
-            return new SanitizationResult(modified ? sanitizedSet : data, modified);
         }
+        return new SanitizationResult(modified ? sanitizedList : sourceList, modified);
+    }
 
-        Object[] sourceArray = (Object[]) data;
+    private static SanitizationResult sanitizeSetData(Set<?> sourceSet, Set<String> problematicTypes, Set<Object> active) {
+        Set<Object> sanitizedSet = new LinkedHashSet<>();
+        boolean modified = false;
+        for (Object value : sourceSet) {
+            SanitizationResult sanitizedValue = sanitizeByteData(value, problematicTypes, active);
+            if (sanitizedValue.value != UNSERIALIZABLE_VALUE) {
+                sanitizedSet.add(sanitizedValue.value);
+            }
+            modified |= sanitizedValue.modified;
+        }
+        return new SanitizationResult(modified ? sanitizedSet : sourceSet, modified);
+    }
+
+    private static SanitizationResult sanitizeArrayData(Object[] sourceArray, Set<String> problematicTypes, Set<Object> active) {
         Object[] sanitizedArray = sourceArray.clone();
         Class<?> componentType = sourceArray.getClass().getComponentType();
         boolean modified = false;
@@ -691,7 +689,7 @@ public class ItemUtils {
             sanitizedArray[index] = value;
             modified |= sanitizedValue.modified;
         }
-        return new SanitizationResult(modified ? sanitizedArray : data, modified);
+        return new SanitizationResult(modified ? sanitizedArray : sourceArray, modified);
     }
 
     private static void logSanitizedMetadata(Set<String> problematicTypes, String registryLocation) {
@@ -772,13 +770,7 @@ public class ItemUtils {
 
         StringBuilder message = new StringBuilder(enchantments.isEmpty() ? Color.WHITE : Color.AQUA);
         if (displayName.isEmpty()) {
-            String customId = CraftEngineBridge.getCustomItemId(item);
-            if (customId == null && MaterialUtils.getType(type) == null) {
-                customId = MaterialUtils.getBlockName(type);
-            }
-            String lookupKey = customId != null && !customId.isEmpty() ? customId : item.getType().name();
-            String zhName = LocalizedNames.isChineseMode() ? LocalizedNames.getMaterialChineseName(lookupKey) : null;
-            displayName = zhName != null ? zhName : StringUtils.capitalize(item.getType().name().replace("_", " "), true);
+            displayName = resolveFallbackDisplayName(item, type);
         }
         else if (customName) {
             message.append(Color.ITALIC);
@@ -789,6 +781,16 @@ public class ItemUtils {
             message.append('\n').append(enchantment);
         }
         return message.toString();
+    }
+
+    private static String resolveFallbackDisplayName(ItemStack item, int type) {
+        String customId = CraftEngineBridge.getCustomItemId(item);
+        if (customId == null && MaterialUtils.getType(type) == null) {
+            customId = MaterialUtils.getBlockName(type);
+        }
+        String lookupKey = (customId != null && !customId.isEmpty()) ? customId : item.getType().name();
+        String zhName = LocalizedNames.isChineseMode() ? LocalizedNames.getMaterialChineseName(lookupKey) : null;
+        return zhName != null ? zhName : StringUtils.capitalize(item.getType().name().replace("_", " "), true);
     }
 
     public static Map<Integer, Object> serializeItemStackLegacy(ItemStack itemStack, String faceData, int slot) {

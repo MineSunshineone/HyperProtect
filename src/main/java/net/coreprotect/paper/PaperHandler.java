@@ -253,7 +253,8 @@ public class PaperHandler extends PaperAdapter {
                     method.invoke(villager, ((Number) value).longValue());
                 }
             }
-            catch (ReflectiveOperationException | LinkageError e) {
+            catch (ReflectiveOperationException | LinkageError ignored) {
+                // Villager gossip decay reflection is optional on older server builds.
             }
         }
     }

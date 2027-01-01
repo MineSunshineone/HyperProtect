@@ -79,49 +79,64 @@ public final class EntityExplodeListener implements Listener {
         FarmControlConfig farmConfig = FarmControlConfig.active();
         boolean indirect = farmConfig.isIndirectPlayerAttribution() && farmConfig.isExplosionPlayerAttribution();
         if (entity instanceof TNTPrimed) {
-            if (indirect) {
-                Entity source = EntityUtils.getEntitySource(entity);
-                if (source instanceof Player) {
-                    return source.getName();
-                }
-            }
-            return "#tnt";
+            return resolveTntExplosionUser(entity, indirect);
         }
-        else if (entity instanceof ExplosiveMinecart) {
-            if (indirect) {
-                String pending = VehicleDestroyListener.peekPendingUser(entity.getUniqueId());
-                if (pending != null && !pending.isEmpty() && !pending.startsWith("#")) {
-                    return pending;
-                }
-            }
-            return "#tnt";
+        if (entity instanceof ExplosiveMinecart minecart) {
+            return resolveMinecartExplosionUser(minecart, indirect);
         }
-        else if (entity instanceof Fireball) {
-            Fireball fireball = (Fireball) entity;
-            String user = EntityUtils.getLivingProjectileShooterUser(fireball);
-            if (user != null) {
-                return user;
-            }
-            if (fireball.getShooter() instanceof BlockProjectileSource) {
-                return "#dispenser";
-            }
-            return entity instanceof WitherSkull ? "#wither" : "#explosion";
+        if (entity instanceof Fireball fireball) {
+            return resolveFireballExplosionUser(fireball);
         }
-        else if (entity instanceof EnderDragon || entity instanceof EnderDragonPart) {
+        if (entity instanceof EnderDragon || entity instanceof EnderDragonPart) {
             return "#enderdragon";
         }
-        else if (entity instanceof EnderCrystal) {
-            if (!indirect) {
-                return "#end_crystal";
-            }
-            String user = EntityUtils.getBreakUser(entity, "#end_crystal");
-            return (user == null || user.isEmpty() || "#ender_crystal".equals(user)) ? "#end_crystal" : user;
+        if (entity instanceof EnderCrystal crystal) {
+            return resolveEndCrystalExplosionUser(crystal, indirect);
         }
-        else if (entity instanceof Creeper) {
-            return indirect ? EntityUtils.getBreakUser(((Creeper) entity).getIgniter(), "#creeper") : "#creeper";
+        if (entity instanceof Creeper creeper) {
+            return indirect ? EntityUtils.getBreakUser(creeper.getIgniter(), "#creeper") : "#creeper";
         }
 
         String user = EntityUtils.getEntityTypeUser(entity);
         return user == null ? "#explosion" : user;
+    }
+
+    private static String resolveTntExplosionUser(Entity entity, boolean indirect) {
+        if (indirect) {
+            Entity source = EntityUtils.getEntitySource(entity);
+            if (source instanceof Player) {
+                return source.getName();
+            }
+        }
+        return "#tnt";
+    }
+
+    private static String resolveMinecartExplosionUser(ExplosiveMinecart minecart, boolean indirect) {
+        if (indirect) {
+            String pending = VehicleDestroyListener.peekPendingUser(minecart.getUniqueId());
+            if (pending != null && !pending.isEmpty() && !pending.startsWith("#")) {
+                return pending;
+            }
+        }
+        return "#tnt";
+    }
+
+    private static String resolveFireballExplosionUser(Fireball fireball) {
+        String user = EntityUtils.getLivingProjectileShooterUser(fireball);
+        if (user != null) {
+            return user;
+        }
+        if (fireball.getShooter() instanceof BlockProjectileSource) {
+            return "#dispenser";
+        }
+        return fireball instanceof WitherSkull ? "#wither" : "#explosion";
+    }
+
+    private static String resolveEndCrystalExplosionUser(EnderCrystal crystal, boolean indirect) {
+        if (!indirect) {
+            return "#end_crystal";
+        }
+        String user = EntityUtils.getBreakUser(crystal, "#end_crystal");
+        return (user == null || user.isEmpty() || "#ender_crystal".equals(user)) ? "#end_crystal" : user;
     }
 }

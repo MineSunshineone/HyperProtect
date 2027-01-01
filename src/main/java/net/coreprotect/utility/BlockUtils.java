@@ -42,6 +42,9 @@ public class BlockUtils {
         throw new IllegalStateException("Utility class");
     }
 
+    private record EncodedBlockData(byte[] data, boolean resolved) {
+    }
+
     public static byte[] stringToByteData(String string, int type) {
         if (string == null) {
             return null;
@@ -59,56 +62,80 @@ public class BlockUtils {
             }
         }
 
-        byte[] result = null;
-        boolean resolved = true;
         Material material = MaterialUtils.getType(type);
-        String blockKey = MaterialUtils.getBlockName(type);
-        if ((blockKey == null || blockKey.length() == 0) && material != null) {
-            blockKey = material.getKey().toString();
-        }
-        if (blockKey == null || blockKey.length() == 0) {
+        String blockKey = resolveBlockKey(type, material);
+        if (blockKey == null) {
             return null;
         }
 
-        BlockData defaultBlockData = createBlockData(type);
-        boolean customBlockProperties = material == null
-                && !blockKey.startsWith("minecraft:")
-                && string.startsWith(blockKey + "[")
-                && string.endsWith("]");
-        if (((defaultBlockData != null && !defaultBlockData.getAsString().equals(string) && string.startsWith(blockKey + "[") && string.endsWith("]"))
-                || customBlockProperties)) {
-            String substring = string.substring(blockKey.length() + 1, string.length() - 1);
-            if (!substring.isEmpty()) {
-                String[] blockDataSplit = substring.split(",");
-                ArrayList<String> blockDataArray = new ArrayList<>();
-                for (String data : blockDataSplit) {
-                    int id = MaterialUtils.getBlockdataId(data, true);
-                    if (id > -1) {
-                        blockDataArray.add(Integer.toString(id));
-                    }
-                    else {
-                        resolved = false;
-                    }
-                }
-                if (!blockDataArray.isEmpty()) {
-                    result = String.join(",", blockDataArray).getBytes(StandardCharsets.UTF_8);
-                }
-            }
+        EncodedBlockData encoded = encodeBlockDataString(string, type, material, blockKey);
+        if (cache != null && encoded.resolved() && !ConfigHandler.hasStagedBlockDataOrMaterialInActiveTransaction()) {
+            cache.put(cacheKey, new CachedBlockData(encoded.data()));
         }
-        else if (material != null && !string.contains(":") && (material == Material.PAINTING || BukkitAdapter.ADAPTER.isItemFrame(material))) {
-            int id = MaterialUtils.getBlockdataId(string, true);
+        return encoded.data();
+    }
+
+    private static String resolveBlockKey(int type, Material material) {
+        String blockKey = MaterialUtils.getBlockName(type);
+        if ((blockKey == null || blockKey.isEmpty()) && material != null) {
+            blockKey = material.getKey().toString();
+        }
+        return (blockKey == null || blockKey.isEmpty()) ? null : blockKey;
+    }
+
+    private static EncodedBlockData encodeBlockDataString(String string, int type, Material material, String blockKey) {
+        BlockData defaultBlockData = createBlockData(type);
+        if (hasEncodableProperties(string, material, blockKey, defaultBlockData)) {
+            String substring = string.substring(blockKey.length() + 1, string.length() - 1);
+            return encodeBlockProperties(substring);
+        }
+        if (isDecorationDataTarget(string, material)) {
+            return encodeSingleBlockData(string);
+        }
+        return new EncodedBlockData(null, true);
+    }
+
+    private static boolean hasEncodableProperties(String string, Material material, String blockKey, BlockData defaultBlockData) {
+        if (!string.startsWith(blockKey + "[") || !string.endsWith("]")) {
+            return false;
+        }
+        boolean customBlock = material == null && !blockKey.startsWith("minecraft:");
+        return customBlock || (defaultBlockData != null && !defaultBlockData.getAsString().equals(string));
+    }
+
+    private static EncodedBlockData encodeBlockProperties(String substring) {
+        if (substring.isEmpty()) {
+            return new EncodedBlockData(null, true);
+        }
+        boolean resolved = true;
+        List<String> blockDataArray = new ArrayList<>();
+        for (String data : substring.split(",")) {
+            int id = MaterialUtils.getBlockdataId(data, true);
             if (id > -1) {
-                result = Integer.toString(id).getBytes(StandardCharsets.UTF_8);
+                blockDataArray.add(Integer.toString(id));
             }
             else {
                 resolved = false;
             }
         }
+        byte[] bytes = blockDataArray.isEmpty() ? null : String.join(",", blockDataArray).getBytes(StandardCharsets.UTF_8);
+        return new EncodedBlockData(bytes, resolved);
+    }
 
-        if (cache != null && resolved && !ConfigHandler.hasStagedBlockDataOrMaterialInActiveTransaction()) {
-            cache.put(cacheKey, new CachedBlockData(result));
+    private static boolean isDecorationDataTarget(String string, Material material) {
+        return material != null && !string.contains(":") && isDecorationMaterial(material);
+    }
+
+    private static boolean isDecorationMaterial(Material material) {
+        return material != null && (material == Material.PAINTING || BukkitAdapter.ADAPTER.isItemFrame(material));
+    }
+
+    private static EncodedBlockData encodeSingleBlockData(String string) {
+        int id = MaterialUtils.getBlockdataId(string, true);
+        if (id > -1) {
+            return new EncodedBlockData(Integer.toString(id).getBytes(StandardCharsets.UTF_8), true);
         }
-        return result;
+        return new EncodedBlockData(null, false);
     }
 
     // Loading the material or blockdata maps assigns new map instances, which starts a new cache
@@ -184,62 +211,52 @@ public class BlockUtils {
     }
 
     public static String byteDataToString(byte[] data, int type) {
-        String result = "";
-        if (data != null) {
-            Material material = MaterialUtils.getType(type);
-            String blockKey = MaterialUtils.getBlockName(type);
-            if ((blockKey == null || blockKey.length() == 0) && material != null) {
-                blockKey = material.getKey().toString();
-            }
-            if (blockKey == null || blockKey.length() == 0) {
-                return result;
-            }
-
-            result = new String(data, StandardCharsets.UTF_8);
-            if (CraftEngineFurnitureData.isFurnitureMarker(result)) {
-                return result;
-            }
-            if (result.length() > 0) {
-                if (isAsciiDigits(result)) {
-                    result = result + ",";
-                }
-                if (result.contains(",")) {
-                    String[] blockDataSplit = result.split(",");
-                    ArrayList<String> blockDataArray = new ArrayList<>();
-                    for (String blockData : blockDataSplit) {
-                        if (!isAsciiDigits(blockData)) {
-                            continue;
-                        }
-                        int blockDataId;
-                        try {
-                            blockDataId = Integer.parseInt(blockData);
-                        }
-                        catch (NumberFormatException e) {
-                            continue;
-                        }
-                        String block = MaterialUtils.getBlockDataString(blockDataId);
-                        if (block.length() > 0) {
-                            blockDataArray.add(block);
-                        }
-                    }
-
-                    if (blockDataArray.isEmpty()) {
-                        result = "";
-                    }
-                    else if (material != null && (material == Material.PAINTING || BukkitAdapter.ADAPTER.isItemFrame(material))) {
-                        result = String.join(",", blockDataArray);
-                    }
-                    else {
-                        result = blockKey + "[" + String.join(",", blockDataArray) + "]";
-                    }
-                }
-                else {
-                    result = "";
-                }
-            }
+        if (data == null) {
+            return "";
+        }
+        Material material = MaterialUtils.getType(type);
+        String blockKey = resolveBlockKey(type, material);
+        if (blockKey == null) {
+            return "";
         }
 
-        return result;
+        String raw = new String(data, StandardCharsets.UTF_8);
+        if (raw.isEmpty() || CraftEngineFurnitureData.isFurnitureMarker(raw)) {
+            return raw;
+        }
+
+        String normalized = isAsciiDigits(raw) ? raw + "," : raw;
+        if (!normalized.contains(",")) {
+            return "";
+        }
+
+        List<String> resolvedEntries = decodeBlockDataEntries(normalized);
+        if (resolvedEntries.isEmpty()) {
+            return "";
+        }
+        if (isDecorationMaterial(material)) {
+            return String.join(",", resolvedEntries);
+        }
+        return blockKey + "[" + String.join(",", resolvedEntries) + "]";
+    }
+
+    private static List<String> decodeBlockDataEntries(String commaSeparatedIds) {
+        List<String> blockDataArray = new ArrayList<>();
+        for (String token : commaSeparatedIds.split(",")) {
+            if (!isAsciiDigits(token)) {
+                continue;
+            }
+            try {
+                String entry = MaterialUtils.getBlockDataString(Integer.parseInt(token));
+                if (!entry.isEmpty()) {
+                    blockDataArray.add(entry);
+                }
+            }
+            catch (NumberFormatException ignored) {
+                // Token exceeded integer bounds; skip invalid entry
+            }
+        }
+        return blockDataArray;
     }
 
     private static boolean isAsciiDigits(String value) {
@@ -271,9 +288,14 @@ public class BlockUtils {
                 return server.createBlockData(blockDataString);
             }
             catch (IllegalArgumentException ignored) {
+                // Fall back to property-by-property parsing
             }
         }
 
+        return parsePartialBlockData(server, blockDataString);
+    }
+
+    private static BlockData parsePartialBlockData(Server server, String blockDataString) {
         String states = BlockTypeUtils.getBlockDataStates(blockDataString);
         if (states == null || states.length() <= 2) {
             return null;
@@ -284,19 +306,30 @@ public class BlockUtils {
             return null;
         }
 
-        BlockData baseData = BlockTypeUtils.createBlockData(key);
-        if (baseData == null && server != null) {
-            try {
-                baseData = server.createBlockData(key);
-            }
-            catch (IllegalArgumentException ignored) {
-            }
-        }
+        BlockData baseData = resolveBaseBlockData(server, key);
         if (baseData == null) {
             return null;
         }
 
-        String properties = states.substring(1, states.length() - 1);
+        return mergeBlockProperties(server, key, baseData, states.substring(1, states.length() - 1));
+    }
+
+    private static BlockData resolveBaseBlockData(Server server, String key) {
+        BlockData baseData = BlockTypeUtils.createBlockData(key);
+        if (baseData != null || server == null) {
+            return baseData;
+        }
+        try {
+            return server.createBlockData(key);
+        }
+        catch (IllegalArgumentException ignored) {
+            // Unknown block type on current server
+            return null;
+        }
+    }
+
+    private static BlockData mergeBlockProperties(Server server, String key, BlockData baseData, String properties) {
+        BlockData merged = baseData;
         for (String property : properties.split(",")) {
             String trimmedProperty = property.trim();
             if (trimmedProperty.isEmpty()) {
@@ -305,13 +338,14 @@ public class BlockUtils {
             BlockData propertyData = createPropertyBlockData(server, key + "[" + trimmedProperty + "]");
             if (propertyData != null) {
                 try {
-                    baseData = baseData.merge(propertyData);
+                    merged = merged.merge(propertyData);
                 }
                 catch (IllegalArgumentException ignored) {
+                    // Incompatible property; keep valid subset
                 }
             }
         }
-        return baseData;
+        return merged;
     }
 
     private static BlockData createPropertyBlockData(Server server, String propertyBlockData) {

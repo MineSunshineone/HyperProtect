@@ -39,49 +39,81 @@ public final class BlockFormListener extends Queue implements Listener {
         int x = block.getX();
         int y = block.getY();
         int z = block.getZ();
-        boolean isLiquidForm = newType == Material.OBSIDIAN || newType == Material.COBBLESTONE || newType == Material.STONE
-                || newType == Material.BASALT || "BRITTLE_ICE".equals(newType.name())
-                || block.getType().name().endsWith("_CONCRETE_POWDER")
-                || newType.name().endsWith("_CONCRETE");
-
-        boolean log = false;
+        boolean isLiquidForm = isLiquidFormation(block, newType);
         FarmControlConfig farmConfig = FarmControlConfig.active();
         // Disabling attribution must not turn unknown logging into an alternate generator log.
-        if (isLiquidForm && (!config.WATER_FLOW && !config.LAVA_FLOW
-                || !config.LIQUID_TRACKING && !farmConfig.isCobbleGenerator())) return;
-        if (config.LIQUID_TRACKING && isLiquidForm) {
-            long now = System.currentTimeMillis();
-            long maxAge = farmConfig.getLiquidTrackingMaxAgeMillis();
-            String actor = resolveSourceActor(CacheHandler.getBlockSourceEntry(world, x, y, z), newType, now, maxAge);
-            if (actor.isEmpty() || actor.startsWith("#")) {
-                for (BlockFace face : ADJACENT_LIQUID_FACES) {
-                    String candidate = resolveSourceActor(CacheHandler.getBlockSourceEntry(world,
-                            x + face.getModX(), y + face.getModY(), z + face.getModZ()), now, maxAge);
-                    if (!candidate.isEmpty() && (actor.isEmpty() || !candidate.startsWith("#"))) actor = candidate;
-                    if (!actor.isEmpty() && !actor.startsWith("#")) break;
-                }
+        if (isLiquidForm && isLiquidFormationDisabled(config, farmConfig)) {
+            return;
+        }
+        if (config.LIQUID_TRACKING && isLiquidForm && tryHandleTrackedLiquidForm(world, block, newState, newType, farmConfig, x, y, z)) {
+            return;
+        }
+        if (config.UNKNOWN_LOGGING && CacheHandler.getBlockSourceActor(world, x, y, z).isEmpty()) {
+            queueAllowedFormation("#unknown", world, block, newState, newType, x, y, z);
+        }
+    }
+
+    private static boolean isLiquidFormation(Block block, Material newType) {
+        return newType == Material.OBSIDIAN
+                || newType == Material.COBBLESTONE
+                || newType == Material.STONE
+                || newType == Material.BASALT
+                || "BRITTLE_ICE".equals(newType.name())
+                || block.getType().name().endsWith("_CONCRETE_POWDER")
+                || newType.name().endsWith("_CONCRETE");
+    }
+
+    private static boolean isLiquidFormationDisabled(Config config, FarmControlConfig farmConfig) {
+        boolean noLiquidFlow = !config.WATER_FLOW && !config.LAVA_FLOW;
+        boolean noGeneratorLogging = !config.LIQUID_TRACKING && !farmConfig.isCobbleGenerator();
+        return noLiquidFlow || noGeneratorLogging;
+    }
+
+    private static boolean tryHandleTrackedLiquidForm(World world, Block block, BlockState newState, Material newType, FarmControlConfig farmConfig, int x, int y, int z) {
+        long now = System.currentTimeMillis();
+        long maxAge = farmConfig.getLiquidTrackingMaxAgeMillis();
+        String actor = findLiquidFormationActor(world, x, y, z, newType, now, maxAge);
+        if (!shouldLogFormation(farmConfig.isCobbleGenerator(), actor)) {
+            return true;
+        }
+        if (actor.isEmpty()) {
+            return false;
+        }
+        // Fix B4: POINT revisit hotspot control — griefer cobble mountains (new coords) are 100% logged;
+        // cobble/basalt/obsidian generators repeating on the same coordinate are suppressed.
+        queueAllowedFormation(actor, world, block, newState, newType, x, y, z);
+        return true;
+    }
+
+    private static String findLiquidFormationActor(World world, int x, int y, int z, Material newType, long now, long maxAge) {
+        String actor = resolveSourceActor(CacheHandler.getBlockSourceEntry(world, x, y, z), newType, now, maxAge);
+        if (isPlayerActor(actor)) {
+            return actor;
+        }
+        for (BlockFace face : ADJACENT_LIQUID_FACES) {
+            String candidate = resolveSourceActor(CacheHandler.getBlockSourceEntry(world,
+                    x + face.getModX(), y + face.getModY(), z + face.getModZ()), now, maxAge);
+            if (isPlayerActor(candidate)) {
+                return candidate;
             }
-            if (!shouldLogFormation(farmConfig.isCobbleGenerator(), actor)) return;
-            if (!actor.isEmpty()) {
-                // Fix B4: POINT revisit hotspot control — griefer cobble mountains (new coords) are 100% logged;
-                // cobble/basalt/obsidian generators repeating on the same coordinate are suppressed.
-                if (FarmControlEngine.active().evaluateBlockEvent(
-                        FarmControlConfig.RuleId.LIQUID_COBBLE_AND_FLUSH, actor, world, x, y, z, newType) != FarmControlEngine.Decision.ALLOW) {
-                    return;
-                }
-                log = true;
-                BlockState before = block.getState();
-                Queue.queueBlockPlace(actor, before, block.getType(), before, newType, -1, 0, newState.getBlockData().getAsString());
+            if (actor.isEmpty() && !candidate.isEmpty()) {
+                actor = candidate;
             }
         }
-        if (!log && config.UNKNOWN_LOGGING && CacheHandler.getBlockSourceActor(world, x, y, z).isEmpty()) {
-            if (FarmControlEngine.active().evaluateBlockEvent(
-                    FarmControlConfig.RuleId.LIQUID_COBBLE_AND_FLUSH, "#unknown", world, x, y, z, newType) != FarmControlEngine.Decision.ALLOW) {
-                return;
-            }
-            BlockState before = block.getState();
-            Queue.queueBlockPlace("#unknown", before, block.getType(), before, newType, -1, 0, newState.getBlockData().getAsString());
+        return actor;
+    }
+
+    private static boolean isPlayerActor(String actor) {
+        return !actor.isEmpty() && !actor.startsWith("#");
+    }
+
+    private static void queueAllowedFormation(String actor, World world, Block block, BlockState newState, Material newType, int x, int y, int z) {
+        if (FarmControlEngine.active().evaluateBlockEvent(
+                FarmControlConfig.RuleId.LIQUID_COBBLE_AND_FLUSH, actor, world, x, y, z, newType) != FarmControlEngine.Decision.ALLOW) {
+            return;
         }
+        BlockState before = block.getState();
+        Queue.queueBlockPlace(actor, before, block.getType(), before, newType, -1, 0, newState.getBlockData().getAsString());
     }
 
     static boolean shouldLogFormation(boolean logGenerators, String actor) {

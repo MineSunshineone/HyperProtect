@@ -31,71 +31,89 @@ public final class CreatureSpawnListener implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onCreatureSpawn(CreatureSpawnEvent event) {
-        World world = event.getEntity().getWorld();
+        LivingEntity entity = event.getEntity();
+        World world = entity.getWorld();
         Config config = Config.getConfig(world);
         SpawnReason reason = event.getSpawnReason();
         if (reason == SpawnReason.BEEHIVE) {
-            EntitySpawnTracking.handleLoad(event.getEntity());
+            EntitySpawnTracking.handleLoad(entity);
         }
-        boolean skipMobFarmSpawn = shouldSkipMobFarmSpawn(event.getEntity(), reason, FarmControlConfig.active());
+        boolean skipMobFarmSpawn = shouldSkipMobFarmSpawn(entity, reason, FarmControlConfig.active());
         if (!skipMobFarmSpawn && config.ENTITY_SPAWNS) {
-            String user = null;
-            if (reason == SpawnReason.SPAWNER_EGG) {
-                user = SpawnEggUseListener.consumeUser(event.getEntity());
-            }
-            else if (reason == SpawnReason.DISPENSE_EGG) {
-                // Fix B8: dispensed spawn eggs must respect dispensers: false
-                if (config.DISPENSERS) {
-                    user = "#dispenser";
-                }
-            }
-
-            if (user != null && !EntitySpawnTracking.isTracked(event.getEntity())) {
-                EntitySpawnTracking.track(event.getEntity());
-                Queue.queueEntitySpawnLog(user, event.getEntity().getUniqueId(), event.getEntityType(), event.getEntity().getLocation());
-            }
+            logEggSpawnIfApplicable(event, reason, config);
         }
         // Fix B12: lazy PDC origin seeding — do NOT write 28B PDC onto every natural/mob-farm spawn;
         // Queue.queueEntityInteraction lazily seeds origin on first interaction. Only seed explicitly
         // player-created / persistent spawns here.
         if (!skipMobFarmSpawn && config.PLAYER_INTERACTIONS && isPlayerRelevantSpawnReason(reason)) {
-            EntitySpawnTracking.seedOrigin(event.getEntity());
+            EntitySpawnTracking.seedOrigin(entity);
         }
 
-        if (!event.getEntityType().equals(EntityType.ARMOR_STAND)) {
-            return;
+        if (event.getEntityType().equals(EntityType.ARMOR_STAND) && Config.getConfig(world).BLOCK_PLACE) {
+            logArmorStandPlacement(event, world);
         }
+    }
 
-        if (!Config.getConfig(world).BLOCK_PLACE) {
-            return;
+    private static void logEggSpawnIfApplicable(CreatureSpawnEvent event, SpawnReason reason, Config config) {
+        LivingEntity entity = event.getEntity();
+        String user = resolveEggSpawnUser(entity, reason, config);
+        if (user != null && !EntitySpawnTracking.isTracked(entity)) {
+            EntitySpawnTracking.track(entity);
+            Queue.queueEntitySpawnLog(user, entity.getUniqueId(), event.getEntityType(), entity.getLocation());
         }
+    }
 
+    private static String resolveEggSpawnUser(LivingEntity entity, SpawnReason reason, Config config) {
+        if (reason == SpawnReason.SPAWNER_EGG) {
+            return SpawnEggUseListener.consumeUser(entity);
+        }
+        // Fix B8: dispensed spawn eggs must respect dispensers: false
+        if (reason == SpawnReason.DISPENSE_EGG && config.DISPENSERS) {
+            return "#dispenser";
+        }
+        return null;
+    }
+
+    private static void logArmorStandPlacement(CreatureSpawnEvent event, World world) {
         Location location = event.getEntity().getLocation();
         String key = world.getName() + "-" + location.getBlockX() + "-" + location.getBlockY() + "-" + location.getBlockZ();
         long nowMillis = System.currentTimeMillis();
         for (Map.Entry<String, Object[]> pair : ConfigHandler.entityBlockMapper.entrySet()) {
             String name = pair.getKey();
             Object[] data = pair.getValue();
-            if (data == null || data.length < 4 || !(data[0] instanceof Number) || !(data[3] instanceof ItemStack)) {
+            if (!isValidArmorStandData(data)) {
                 continue;
             }
-            long recordedAt = ((Number) data[0]).longValue();
-            long ageMillis = recordedAt > 100_000_000_000L
-                    ? (nowMillis - recordedAt)
-                    : ((nowMillis / 1000L - recordedAt) * 1000L);
-            if (ageMillis > 5_000L) {
+            if (isExpiredPlacementEntry(((Number) data[0]).longValue(), nowMillis)) {
                 ConfigHandler.entityBlockMapper.remove(name, data);
                 continue;
             }
-            if ((key.equals(data[1]) || key.equals(data[2]))
-                    && EntityUtils.getEntityMaterial(event.getEntityType()) == ((ItemStack) data[3]).getType()) {
+            if (matchesArmorStandPlacement(data, key, event.getEntityType())) {
                 if (ConfigHandler.entityBlockMapper.remove(name, data)) {
                     Block gravityLocation = BlockUtil.gravityScan(location, Material.ARMOR_STAND, name);
-                    Queue.queueBlockPlace(name, gravityLocation.getState(), location.getBlock().getType(), location.getBlock().getState(), ((ItemStack) data[3]).getType(), (int) event.getEntity().getLocation().getYaw(), 1, null);
+                    Material itemType = ((ItemStack) data[3]).getType();
+                    int yaw = (int) event.getEntity().getLocation().getYaw();
+                    Queue.queueBlockPlace(name, gravityLocation.getState(), location.getBlock().getType(), location.getBlock().getState(), itemType, yaw, 1, null);
                 }
                 break;
             }
         }
+    }
+
+    private static boolean isValidArmorStandData(Object[] data) {
+        return data != null && data.length >= 4 && data[0] instanceof Number && data[3] instanceof ItemStack;
+    }
+
+    private static boolean isExpiredPlacementEntry(long recordedAt, long nowMillis) {
+        long ageMillis = recordedAt > 100_000_000_000L
+                ? (nowMillis - recordedAt)
+                : ((nowMillis / 1000L - recordedAt) * 1000L);
+        return ageMillis > 5_000L;
+    }
+
+    private static boolean matchesArmorStandPlacement(Object[] data, String key, EntityType entityType) {
+        return (key.equals(data[1]) || key.equals(data[2]))
+                && EntityUtils.getEntityMaterial(entityType) == ((ItemStack) data[3]).getType();
     }
 
     public static boolean shouldSkipMobFarmSpawn(LivingEntity entity, SpawnReason reason, FarmControlConfig farmConfig) {

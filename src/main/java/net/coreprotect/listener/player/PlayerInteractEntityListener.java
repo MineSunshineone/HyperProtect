@@ -84,53 +84,67 @@ public final class PlayerInteractEntityListener implements Listener {
             return;
         }
 
-        if (entity instanceof ItemFrame) {
-            ItemFrame frame = (ItemFrame) entity;
-            if (frame.isFixed()) {
-                return;
-            }
-            if (frame.getItem().getType() != Material.AIR && hand == EquipmentSlot.HAND && config.PLAYER_INTERACTIONS) {
-                Material frameType = BukkitAdapter.ADAPTER.getFrameType(entity);
-                if (frameType != null) {
-                    Block block = entity.getLocation().getBlock();
-                    if (FarmControlEngine.active().shouldLogPlayerInteraction(
-                            block.getWorld(), block.getX(), block.getY(), block.getZ(), player.getName(), frameType)) {
-                        Queue.queuePlayerInteraction(player.getName(), block.getLocation(), frameType, block.getBlockData().getAsString());
-                    }
-                }
-            }
-
-            // Fix B10: item-frame placement writes to co_container, so require both ITEM_TRANSACTIONS and CONTAINER_TRANSACTIONS
-            if (!config.ITEM_TRANSACTIONS || !config.CONTAINER_TRANSACTIONS) {
-                return;
-            }
-
-            if (frame.getItem().getType() == Material.AIR && holdingItem) {
-                ItemStack[] oldState = new ItemStack[] { new ItemStack(Material.AIR) };
-                ItemStack[] newState = new ItemStack[] { handItem.clone() };
-                if (newState[0].getAmount() > 1) {
-                    newState[0].setAmount(1); // never add more than 1 item to an item frame at once
-                }
-                queueContainerSpecifiedItems(player.getName(), Material.ITEM_FRAME, new Object[] { oldState, newState, frame.getFacing() }, frame.getLocation(), false);
-            }
+        if (entity instanceof ItemFrame frame) {
+            handleItemFrameInteraction(player, frame, hand, handItem, holdingItem, config);
         }
-        else if (entity instanceof Creature && entity.getType().name().equals("ALLAY")) {
-            EntityEquipment equipment = ((Creature) entity).getEquipment();
-            if (equipment == null) {
-                return;
+        else if (entity instanceof Creature creature && entity.getType().name().equals("ALLAY")) {
+            handleAllayInteraction(player, creature, handItem, holdingItem);
+        }
+    }
+
+    private static void handleItemFrameInteraction(Player player, ItemFrame frame, EquipmentSlot hand,
+            ItemStack handItem, boolean holdingItem, Config config) {
+        if (frame.isFixed()) {
+            return;
+        }
+        if (frame.getItem().getType() != Material.AIR && hand == EquipmentSlot.HAND && config.PLAYER_INTERACTIONS) {
+            logItemFrameRotation(player, frame);
+        }
+
+        // Fix B10: item-frame placement writes to co_container, so require both ITEM_TRANSACTIONS and CONTAINER_TRANSACTIONS
+        if (!config.ITEM_TRANSACTIONS || !config.CONTAINER_TRANSACTIONS) {
+            return;
+        }
+
+        if (frame.getItem().getType() == Material.AIR && holdingItem) {
+            ItemStack[] oldState = new ItemStack[] { new ItemStack(Material.AIR) };
+            ItemStack placed = handItem.clone();
+            if (placed.getAmount() > 1) {
+                placed.setAmount(1); // never add more than 1 item to an item frame at once
             }
-            ItemStack allayItem = equipment.getItemInMainHand();
-            boolean allayHoldingItem = PlayerInteractListener.containsItem(allayItem);
-            if (holdingItem && !allayHoldingItem) {
-                ItemStack removedItem = handItem.clone();
-                removedItem.setAmount(1);
-                CraftItemListener.logCraftedItem(player.getLocation(), player.getName(), removedItem, ItemLogger.ITEM_SELL);
-            }
-            else if (!holdingItem && allayHoldingItem) {
-                ItemStack addItem = allayItem.clone();
-                addItem.setAmount(1);
-                CraftItemListener.logCraftedItem(player.getLocation(), player.getName(), addItem, ItemLogger.ITEM_BUY);
-            }
+            ItemStack[] newState = new ItemStack[] { placed };
+            queueContainerSpecifiedItems(player.getName(), Material.ITEM_FRAME, new Object[] { oldState, newState, frame.getFacing() }, frame.getLocation(), false);
+        }
+    }
+
+    private static void logItemFrameRotation(Player player, ItemFrame frame) {
+        Material frameType = BukkitAdapter.ADAPTER.getFrameType(frame);
+        if (frameType == null) {
+            return;
+        }
+        Block block = frame.getLocation().getBlock();
+        if (FarmControlEngine.active().shouldLogPlayerInteraction(
+                block.getWorld(), block.getX(), block.getY(), block.getZ(), player.getName(), frameType)) {
+            Queue.queuePlayerInteraction(player.getName(), block.getLocation(), frameType, block.getBlockData().getAsString());
+        }
+    }
+
+    private static void handleAllayInteraction(Player player, Creature allay, ItemStack handItem, boolean holdingItem) {
+        EntityEquipment equipment = allay.getEquipment();
+        if (equipment == null) {
+            return;
+        }
+        ItemStack allayItem = equipment.getItemInMainHand();
+        boolean allayHoldingItem = PlayerInteractListener.containsItem(allayItem);
+        if (holdingItem && !allayHoldingItem) {
+            ItemStack removedItem = handItem.clone();
+            removedItem.setAmount(1);
+            CraftItemListener.logCraftedItem(player.getLocation(), player.getName(), removedItem, ItemLogger.ITEM_SELL);
+        }
+        else if (!holdingItem && allayHoldingItem) {
+            ItemStack addItem = allayItem.clone();
+            addItem.setAmount(1);
+            CraftItemListener.logCraftedItem(player.getLocation(), player.getName(), addItem, ItemLogger.ITEM_BUY);
         }
     }
 

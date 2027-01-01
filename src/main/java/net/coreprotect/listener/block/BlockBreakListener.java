@@ -68,83 +68,105 @@ public final class BlockBreakListener extends Queue implements Listener {
     }
 
     static boolean isAttached(Block block, Block scanBlock, BlockData blockData, int scanMin, Set<Block> recordedBlocks, boolean confirmMultiface) {
-        if (blockData instanceof Bell) {
-            Bell bell = (Bell) blockData;
-            switch (bell.getAttachment()) {
-                case SINGLE_WALL:
-                    return scanMin < BlockUtil.TOP && scanBlock.getRelative(bell.getFacing()).getLocation().equals(block.getLocation());
-                case FLOOR:
-                    return scanMin == BlockUtil.TOP;
-                case CEILING:
-                    return scanMin == BlockUtil.BOTTOM;
-                default:
-                    return false;
+        if (blockData instanceof Bell bell) {
+            return isBellAttached(block, scanBlock, bell, scanMin);
+        }
+        if (blockData instanceof Rail rail && scanMin < BlockUtil.TOP) {
+            return isAscendingRailAttached(rail.getShape(), scanMin);
+        }
+        if (isDirectionalAttachmentCandidate(blockData, scanMin)) {
+            return isDirectionalAttached(block, scanBlock, (Directional) blockData);
+        }
+        if (blockData instanceof MultipleFacing multipleFacing) {
+            return isMultipleFacingAttached(block, scanBlock, multipleFacing, recordedBlocks, confirmMultiface);
+        }
+        if (blockData instanceof Lantern lantern) {
+            return isLanternAttached(lantern, scanMin);
+        }
+        return BukkitAdapter.ADAPTER.isAttached(block, scanBlock, blockData, scanMin)
+                && PaperAdapter.ADAPTER.isAttached(block, scanBlock, blockData, scanMin);
+    }
+
+    private static boolean isBellAttached(Block block, Block scanBlock, Bell bell, int scanMin) {
+        switch (bell.getAttachment()) {
+            case SINGLE_WALL:
+                return scanMin < BlockUtil.TOP && scanBlock.getRelative(bell.getFacing()).getLocation().equals(block.getLocation());
+            case FLOOR:
+                return scanMin == BlockUtil.TOP;
+            case CEILING:
+                return scanMin == BlockUtil.BOTTOM;
+            default:
+                return false;
+        }
+    }
+
+    private static boolean isAscendingRailAttached(Shape shape, int scanMin) {
+        switch (scanMin) {
+            case 1:
+                return shape == Shape.ASCENDING_WEST;
+            case 2:
+                return shape == Shape.ASCENDING_EAST;
+            case 3:
+                return shape == Shape.ASCENDING_NORTH;
+            case 4:
+                return shape == Shape.ASCENDING_SOUTH;
+            default:
+                return false;
+        }
+    }
+
+    private static boolean isDirectionalAttachmentCandidate(BlockData blockData, int scanMin) {
+        return scanMin < BlockUtil.TOP
+                && blockData instanceof Directional
+                && !(blockData instanceof Bisected || blockData instanceof FaceAttachable);
+    }
+
+    private static boolean isDirectionalAttached(Block block, Block scanBlock, Directional directional) {
+        BlockFace blockFace = directional.getFacing();
+        if (directional instanceof Bed bed) {
+            if (block.getType() != scanBlock.getType()) {
+                return false;
             }
+            blockFace = bed.getPart() == Bed.Part.FOOT ? blockFace.getOppositeFace() : blockFace;
         }
-        if (blockData instanceof Rail && scanMin < BlockUtil.TOP) {
-            Shape shape = ((Rail) blockData).getShape();
-            return (scanMin == 1 && shape == Shape.ASCENDING_WEST)
-                    || (scanMin == 2 && shape == Shape.ASCENDING_EAST)
-                    || (scanMin == 3 && shape == Shape.ASCENDING_NORTH)
-                    || (scanMin == 4 && shape == Shape.ASCENDING_SOUTH);
+        return scanBlock.getRelative(blockFace.getOppositeFace()).getLocation().equals(block.getLocation());
+    }
+
+    private static boolean isMultipleFacingAttached(Block block, Block scanBlock, MultipleFacing multipleFacing, Set<Block> recordedBlocks, boolean confirmMultiface) {
+        Set<BlockFace> faces = multipleFacing.getFaces();
+        if (confirmMultiface && BlockGroup.MULTIFACE.contains(scanBlock.getType())) {
+            return allMultifaceSupportsBroken(block, scanBlock, faces, recordedBlocks);
         }
-        if (blockData instanceof Directional && !(blockData instanceof Bisected || blockData instanceof FaceAttachable) && scanMin < BlockUtil.TOP) {
-            Directional directional = (Directional) blockData;
-            BlockFace blockFace = directional.getFacing();
-            if (blockData instanceof Bed) {
-                if (block.getType() != scanBlock.getType()) {
-                    return false;
-                }
-                blockFace = ((Bed) blockData).getPart() == Bed.Part.FOOT ? blockFace.getOppositeFace() : blockFace;
-            }
-            return scanBlock.getRelative(blockFace.getOppositeFace()).getLocation().equals(block.getLocation());
-        }
-        else if (blockData instanceof MultipleFacing) {
-            MultipleFacing multipleFacing = (MultipleFacing) blockData;
-            Set<BlockFace> faces = multipleFacing.getFaces();
-            if (confirmMultiface && BlockGroup.MULTIFACE.contains(scanBlock.getType())) {
-                if (faces.isEmpty()) {
-                    return false;
-                }
-                for (BlockFace blockFace : faces) {
-                    Block attachedTo = scanBlock.getRelative(blockFace);
-                    if (!attachedTo.getLocation().equals(block.getLocation())
-                            && (recordedBlocks == null || !recordedBlocks.contains(attachedTo))) {
-                        return false;
-                    }
-                }
+        for (BlockFace blockFace : faces) {
+            if (scanBlock.getRelative(blockFace).getLocation().equals(block.getLocation())) {
                 return true;
             }
-            for (BlockFace blockFace : faces) {
-                boolean adjacent = scanBlock.getRelative(blockFace).getLocation().equals(block.getLocation());
-                if (adjacent) {
-                    return true;
-                }
-            }
+        }
+        return false;
+    }
 
+    private static boolean allMultifaceSupportsBroken(Block block, Block scanBlock, Set<BlockFace> faces, Set<Block> recordedBlocks) {
+        if (faces.isEmpty()) {
             return false;
         }
-        else if (blockData instanceof Lantern) {
-            boolean scan = false;
-            switch (scanMin) {
-                case BlockUtil.TOP:
-                    scan = !((Lantern) blockData).isHanging();
-                    break;
-                case BlockUtil.BOTTOM:
-                    scan = ((Lantern) blockData).isHanging();
-                    break;
-                default:
-                    break;
+        for (BlockFace blockFace : faces) {
+            Block attachedTo = scanBlock.getRelative(blockFace);
+            if (!attachedTo.getLocation().equals(block.getLocation())
+                    && (recordedBlocks == null || !recordedBlocks.contains(attachedTo))) {
+                return false;
             }
-
-            return scan;
         }
-        else if (!BukkitAdapter.ADAPTER.isAttached(block, scanBlock, blockData, scanMin)
-                || !PaperAdapter.ADAPTER.isAttached(block, scanBlock, blockData, scanMin)) {
-            return false;
-        }
-
         return true;
+    }
+
+    private static boolean isLanternAttached(Lantern lantern, int scanMin) {
+        if (scanMin == BlockUtil.TOP) {
+            return !lantern.isHanging();
+        }
+        if (scanMin == BlockUtil.BOTTOM) {
+            return lantern.isHanging();
+        }
+        return false;
     }
 
     private static boolean isPiston(Material type) {
@@ -171,138 +193,167 @@ public final class BlockBreakListener extends Queue implements Listener {
     static void processBlockBreak(Player player, String user, Block block, boolean logBreak, int skipScan, Set<Block> recordedBlocks, List<PendingAdjacentBreak> pendingAdjacent, boolean isRoot) {
         Material type = block.getType();
         World world = block.getWorld();
-        int x = block.getX();
-        int y = block.getY();
-        int z = block.getZ();
 
-        int scanMin = 1;
-        int scanMax = 8;
-        if (!Config.getConfig(world).NATURAL_BREAK) {
-            scanMin = 7;
-        }
-        if (!logBreak) { // log base block breakage
-            scanMax = 7;
-        }
+        int scanMin = Config.getConfig(world).NATURAL_BREAK ? 1 : 7;
+        int scanMax = logBreak ? 8 : 7;
         while (scanMin < scanMax) {
-            Block blockLog = block;
-            boolean log = true;
-
-            if (scanMin == skipScan) {
-                scanMin++;
-                continue;
-            }
-
-            if (scanMin < 7) {
-                int idx = scanMin - 1;
-                int sx = x + SCAN_DX[idx];
-                int sy = y + SCAN_DY[idx];
-                int sz = z + SCAN_DZ[idx];
-                if (sy < world.getMinHeight() || sy >= world.getMaxHeight() || !WorldUtils.ownsBlock(world, sx, sz)) {
-                    scanMin++;
-                    continue;
-                }
-                Block scanBlock = world.getBlockAt(sx, sy, sz);
-                if (recordedBlocks != null && recordedBlocks.contains(scanBlock)) {
-                    scanMin++;
-                    continue;
-                }
-                Material scanType = scanBlock.getType();
-                if (scanType == Material.SCAFFOLDING) {
-                    if (scanMin == BlockUtil.TOP || (type == Material.SCAFFOLDING && scanMin < BlockUtil.TOP)) {
-                        BlockFadeListener.trackScaffoldingBreak(user, world, sx, sy, sz);
-                    }
-                    scanMin++;
-                    continue;
-                }
-                if (scanMin == BlockUtil.TOP && (scanType.hasGravity() || BukkitAdapter.ADAPTER.isSuspiciousBlock(scanType)) && Config.getConfig(world).BLOCK_MOVEMENT) {
-                    seedGravityFallAttribution(user, world, x, z, y + 1, scanType);
-                }
-                if (BlockGroup.TRACK_ANY.contains(scanType)) {
-                    log = scanType == Material.PISTON_HEAD ? isPiston(type) : isAttached(block, scanBlock, scanMin, recordedBlocks, true);
-                }
-                else if (scanMin < BlockUtil.TOP) {
-                    log = BlockGroup.TRACK_SIDE.contains(scanType) && isAttached(block, scanBlock, scanMin, recordedBlocks, true);
-                }
-                else if (BlockUtil.verticalBreakScan(player, user, block, scanBlock, scanType, scanMin, recordedBlocks, pendingAdjacent)) {
-                    log = false;
-                }
-                else {
-                    Set<Material> tracked = scanMin == BlockUtil.TOP ? BlockGroup.TRACK_TOP : BlockGroup.TRACK_BOTTOM;
-                    log = (tracked.contains(scanType) || BlockGroup.TRACK_TOP_BOTTOM.contains(scanType)) && isAttached(block, scanBlock, scanMin, recordedBlocks, true);
-                }
-                if (!log && type == Material.PISTON_HEAD && isPiston(scanType)) {
-                    log = true;
-                }
-                if (log) {
-                    blockLog = scanBlock;
-                    if (recordedBlocks != null) {
-                        recordedBlocks.add(blockLog);
-                    }
+            if (scanMin != skipScan) {
+                Block blockLog = scanMin < 7
+                        ? resolveAdjacentBreakTarget(player, user, world, block, type, scanMin, recordedBlocks, pendingAdjacent)
+                        : block;
+                if (blockLog != null) {
+                    recordOrDeferBlockBreak(player, user, world, blockLog, type, scanMin, pendingAdjacent, isRoot);
                 }
             }
-
-            if (!log) {
-                scanMin++;
-                continue;
-            }
-
-            Material blockType = blockLog.getType();
-            BlockState blockState = blockLog.getState();
-            SignState signState = null;
-            if (blockState instanceof Sign && Config.getConfig(world).SIGN_TEXT) {
-                try {
-                    signState = SignState.capture((Sign) blockState);
-                }
-                catch (Exception e) {
-                    ErrorReporter.report(e);
-                }
-            }
-
-            boolean iceBreak = false;
-            if (player != null && BlockUtils.iceBreakCheck(blockState, user, blockType)) {
-                ItemStack handItem = player.getInventory().getItemInMainHand();
-                if (!(player.getGameMode().equals(GameMode.CREATIVE)) && !(handItem != null && handItem.containsEnchantment(Enchantment.SILK_TOUCH))) {
-                    iceBreak = true;
-                }
-            }
-
-            BlockData blockDataB1 = blockState.getBlockData();
-            boolean waterlogged = blockDataB1 instanceof Waterlogged && ((Waterlogged) blockDataB1).isWaterlogged();
-            String customBlockState = CraftEngineBridge.getCustomBlockStateString(blockLog);
-            String blockDataString = customBlockState != null ? customBlockState : blockDataB1.getAsString();
-            Material logBlockType = customBlockState != null ? null : blockType;
-
-            if (pendingAdjacent != null && (!isRoot || scanMin < 7)) {
-                ItemStack[] containerContents = customBlockState != null
-                        ? CraftEngineBridge.getCustomBlockStorageContents(blockLog)
-                        : (BlockGroup.CONTAINERS.contains(blockType) ? ItemUtils.getContainerContents(blockType, blockLog, blockLog.getLocation()) : null);
-                pendingAdjacent.add(new PendingAdjacentBreak(user, blockLog, blockState, logBlockType, blockDataString, type, scanMin, signState, containerContents, iceBreak, waterlogged, customBlockState != null));
-            }
-            else {
-                if (signState != null) {
-                    Queue.queueSignText(user, blockState.getLocation(), SignActions.BREAK, signState, true, 5);
-                }
-                if (customBlockState != null) {
-                    if (Config.getConfig(world).CONTAINER_TRANSACTIONS) {
-                        ItemStack[] ceContents = CraftEngineBridge.getCustomBlockStorageContents(blockLog);
-                        if (hasNonEmptyItem(ceContents)) {
-                            InventoryChangeListener.queueContainerBreak(user, blockLog.getLocation(), Material.CHEST, ceContents);
-                        }
-                    }
-                }
-                else {
-                    Database.containerBreakCheck(user, blockType, blockLog, null, blockLog.getLocation());
-                }
-                Queue.queueBlockBreak(user, blockState, logBlockType, blockDataString, type, 0, scanMin);
-                if (iceBreak) {
-                    Queue.queueBlockPlaceValidate(user, blockState, blockLog, null, Material.WATER, -1, 0, null, 0);
-                }
-                if (waterlogged) {
-                    Queue.queueBlockPlace(user, blockState, blockType, null, Material.WATER, -1, 0, null);
-                }
-            }
-
             scanMin++;
+        }
+    }
+
+    private static Block resolveAdjacentBreakTarget(Player player, String user, World world, Block block, Material type,
+            int scanMin, Set<Block> recordedBlocks, List<PendingAdjacentBreak> pendingAdjacent) {
+        int idx = scanMin - 1;
+        int sx = block.getX() + SCAN_DX[idx];
+        int sy = block.getY() + SCAN_DY[idx];
+        int sz = block.getZ() + SCAN_DZ[idx];
+        if (!isValidScanCoordinate(world, sx, sy, sz)) {
+            return null;
+        }
+        Block scanBlock = world.getBlockAt(sx, sy, sz);
+        if (recordedBlocks != null && recordedBlocks.contains(scanBlock)) {
+            return null;
+        }
+        Material scanType = scanBlock.getType();
+        if (scanType == Material.SCAFFOLDING) {
+            trackScaffoldingIfSupported(user, world, type, scanMin, sx, sy, sz);
+            return null;
+        }
+        maybeSeedGravityAttribution(user, world, block.getX(), block.getY() + 1, block.getZ(), scanMin, scanType);
+        if (!shouldLogAdjacentBreak(player, user, block, type, scanBlock, scanType, scanMin, recordedBlocks, pendingAdjacent)) {
+            return null;
+        }
+        if (recordedBlocks != null) {
+            recordedBlocks.add(scanBlock);
+        }
+        return scanBlock;
+    }
+
+    private static boolean isValidScanCoordinate(World world, int x, int y, int z) {
+        return y >= world.getMinHeight() && y < world.getMaxHeight() && WorldUtils.ownsBlock(world, x, z);
+    }
+
+    private static void trackScaffoldingIfSupported(String user, World world, Material brokenType, int scanMin, int sx, int sy, int sz) {
+        if (scanMin == BlockUtil.TOP || (brokenType == Material.SCAFFOLDING && scanMin < BlockUtil.TOP)) {
+            BlockFadeListener.trackScaffoldingBreak(user, world, sx, sy, sz);
+        }
+    }
+
+    private static void maybeSeedGravityAttribution(String user, World world, int x, int startY, int z, int scanMin, Material scanType) {
+        if (scanMin == BlockUtil.TOP
+                && (scanType.hasGravity() || BukkitAdapter.ADAPTER.isSuspiciousBlock(scanType))
+                && Config.getConfig(world).BLOCK_MOVEMENT) {
+            seedGravityFallAttribution(user, world, x, z, startY, scanType);
+        }
+    }
+
+    private static boolean shouldLogAdjacentBreak(Player player, String user, Block block, Material type, Block scanBlock,
+            Material scanType, int scanMin, Set<Block> recordedBlocks, List<PendingAdjacentBreak> pendingAdjacent) {
+        boolean log;
+        if (BlockGroup.TRACK_ANY.contains(scanType)) {
+            log = scanType == Material.PISTON_HEAD ? isPiston(type) : isAttached(block, scanBlock, scanMin, recordedBlocks, true);
+        }
+        else if (scanMin < BlockUtil.TOP) {
+            log = BlockGroup.TRACK_SIDE.contains(scanType) && isAttached(block, scanBlock, scanMin, recordedBlocks, true);
+        }
+        else if (BlockUtil.verticalBreakScan(player, user, block, scanBlock, scanType, scanMin, recordedBlocks, pendingAdjacent)) {
+            log = false;
+        }
+        else {
+            log = isVerticallyTrackedAttachment(block, scanBlock, scanType, scanMin, recordedBlocks);
+        }
+        return log || (type == Material.PISTON_HEAD && isPiston(scanType));
+    }
+
+    private static boolean isVerticallyTrackedAttachment(Block block, Block scanBlock, Material scanType, int scanMin, Set<Block> recordedBlocks) {
+        Set<Material> tracked = scanMin == BlockUtil.TOP ? BlockGroup.TRACK_TOP : BlockGroup.TRACK_BOTTOM;
+        return (tracked.contains(scanType) || BlockGroup.TRACK_TOP_BOTTOM.contains(scanType))
+                && isAttached(block, scanBlock, scanMin, recordedBlocks, true);
+    }
+
+    private static void recordOrDeferBlockBreak(Player player, String user, World world, Block blockLog, Material breakType,
+            int scanMin, List<PendingAdjacentBreak> pendingAdjacent, boolean isRoot) {
+        Material blockType = blockLog.getType();
+        BlockState blockState = blockLog.getState();
+        SignState signState = captureSignStateIfEnabled(blockState, world);
+        boolean iceBreak = shouldCreateWaterFromIceBreak(player, user, blockState, blockType);
+        BlockData blockDataB1 = blockState.getBlockData();
+        boolean waterlogged = blockDataB1 instanceof Waterlogged wl && wl.isWaterlogged();
+        String customBlockState = CraftEngineBridge.getCustomBlockStateString(blockLog);
+        boolean customBlock = customBlockState != null;
+        String blockDataString = customBlock ? customBlockState : blockDataB1.getAsString();
+        Material logBlockType = customBlock ? null : blockType;
+
+        if (pendingAdjacent != null && (!isRoot || scanMin < 7)) {
+            ItemStack[] containerContents = capturePendingContainerContents(blockLog, blockType, customBlock);
+            pendingAdjacent.add(new PendingAdjacentBreak(user, blockLog, blockState, logBlockType, blockDataString,
+                    breakType, scanMin, signState, containerContents, iceBreak, waterlogged, customBlock));
+            return;
+        }
+
+        logImmediateContainerAndSign(user, world, blockLog, blockState, blockType, signState, customBlock);
+        Queue.queueBlockBreak(user, blockState, logBlockType, blockDataString, breakType, 0, scanMin);
+        if (iceBreak) {
+            Queue.queueBlockPlaceValidate(user, blockState, blockLog, null, Material.WATER, -1, 0, null, 0);
+        }
+        if (waterlogged) {
+            Queue.queueBlockPlace(user, blockState, blockType, null, Material.WATER, -1, 0, null);
+        }
+    }
+
+    private static SignState captureSignStateIfEnabled(BlockState blockState, World world) {
+        if (!(blockState instanceof Sign sign) || !Config.getConfig(world).SIGN_TEXT) {
+            return null;
+        }
+        try {
+            return SignState.capture(sign);
+        }
+        catch (Exception e) {
+            ErrorReporter.report(e);
+            return null;
+        }
+    }
+
+    private static boolean shouldCreateWaterFromIceBreak(Player player, String user, BlockState blockState, Material blockType) {
+        if (player == null || !BlockUtils.iceBreakCheck(blockState, user, blockType)) {
+            return false;
+        }
+        ItemStack handItem = player.getInventory().getItemInMainHand();
+        boolean silkTouch = handItem != null && handItem.containsEnchantment(Enchantment.SILK_TOUCH);
+        return !player.getGameMode().equals(GameMode.CREATIVE) && !silkTouch;
+    }
+
+    private static ItemStack[] capturePendingContainerContents(Block blockLog, Material blockType, boolean customBlock) {
+        if (customBlock) {
+            return CraftEngineBridge.getCustomBlockStorageContents(blockLog);
+        }
+        return BlockGroup.CONTAINERS.contains(blockType)
+                ? ItemUtils.getContainerContents(blockType, blockLog, blockLog.getLocation())
+                : null;
+    }
+
+    private static void logImmediateContainerAndSign(String user, World world, Block blockLog, BlockState blockState,
+            Material blockType, SignState signState, boolean customBlock) {
+        if (signState != null) {
+            Queue.queueSignText(user, blockState.getLocation(), SignActions.BREAK, signState, true, 5);
+        }
+        if (!customBlock) {
+            Database.containerBreakCheck(user, blockType, blockLog, null, blockLog.getLocation());
+            return;
+        }
+        if (Config.getConfig(world).CONTAINER_TRANSACTIONS) {
+            ItemStack[] ceContents = CraftEngineBridge.getCustomBlockStorageContents(blockLog);
+            if (hasNonEmptyItem(ceContents)) {
+                InventoryChangeListener.queueContainerBreak(user, blockLog.getLocation(), Material.CHEST, ceContents);
+            }
         }
     }
 

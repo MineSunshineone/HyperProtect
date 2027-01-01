@@ -42,49 +42,59 @@ public final class BlockFertilizeListener extends Queue implements Listener {
         Material blockType = block.getType();
         Location location = block.getLocation();
         List<BlockState> blocks = event.getBlocks();
-        boolean singleBlockGrowth = blocks.size() == 1 && blocks.get(0).getLocation().equals(location);
-        boolean mushroomGrowthBlock = isMushroomGrowthBlock(blockType);
-
-        if (mushroomGrowthBlock && (!config.MUSHROOM_GROWTH || singleBlockGrowth)) {
-            return;
-        }
-        if (!mushroomGrowthBlock && Tag.SAPLINGS.isTagged(blockType) && (!config.TREE_GROWTH || singleBlockGrowth)) {
-            return;
-        }
-        if (blockType == Material.AIR && blocks.size() > 1 && Tag.LOGS.isTagged(blocks.get(1).getType()) && !config.TREE_GROWTH) {
+        if (shouldSkipGrowthLogging(config, blockType, location, blocks)) {
             return;
         }
 
-        String user = "#bonemeal";
         Player player = event.getPlayer();
-        if (player != null) {
-            user = player.getName();
-        }
-        else {
-            String key = CacheHandler.locationKey(location);
-            Object[] data = CacheHandler.redstoneCache.remove(key);
-            if (data != null && isWithinDispenserClaimWindow(data, System.nanoTime(), System.currentTimeMillis())) {
-                user = (String) data[1];
-            }
-        }
-
-        // Fix B3: respect both dispensers and dispenser-bonemeal toggles
-        FarmControlConfig farmConfig = FarmControlConfig.active();
-        if ("#dispenser".equals(user) && (!config.DISPENSERS || !farmConfig.isDispenserBonemeal())) {
-            return;
-        }
-
-        // Fix B3: route automated bonemeal growth through 8x8x8 micro-region pulse governance
-        // (players with event.getPlayer() != null NEVER enter suppression).
-        if (player == null && FarmControlEngine.active().evaluateBlockEvent(
-                FarmControlConfig.RuleId.DISPENSER_BONEMEAL, user, block.getWorld(),
-                block.getX(), block.getY(), block.getZ(), blockType) != FarmControlEngine.Decision.ALLOW) {
+        String user = resolveFertilizeActor(player, location);
+        if (isAutomatedFertilizeBlocked(config, block, blockType, player, user)) {
             return;
         }
 
         for (BlockState newBlock : blocks) {
             Queue.queueBlockPlace(user, newBlock, newBlock.getType(), newBlock.getBlock().getState(), newBlock.getType(), -1, 0, newBlock.getBlockData().getAsString());
         }
+    }
+
+    private static boolean shouldSkipGrowthLogging(Config config, Material blockType, Location location, List<BlockState> blocks) {
+        boolean singleBlockGrowth = blocks.size() == 1 && blocks.get(0).getLocation().equals(location);
+        if (isMushroomGrowthBlock(blockType)) {
+            return !config.MUSHROOM_GROWTH || singleBlockGrowth;
+        }
+        if (Tag.SAPLINGS.isTagged(blockType)) {
+            return !config.TREE_GROWTH || singleBlockGrowth;
+        }
+        return isPropaguleTreeGrowth(blockType, blocks) && !config.TREE_GROWTH;
+    }
+
+    private static boolean isPropaguleTreeGrowth(Material blockType, List<BlockState> blocks) {
+        return blockType == Material.AIR && blocks.size() > 1 && Tag.LOGS.isTagged(blocks.get(1).getType());
+    }
+
+    private static String resolveFertilizeActor(Player player, Location location) {
+        if (player != null) {
+            return player.getName();
+        }
+        String key = CacheHandler.locationKey(location);
+        Object[] data = CacheHandler.redstoneCache.remove(key);
+        if (data != null && isWithinDispenserClaimWindow(data, System.nanoTime(), System.currentTimeMillis())) {
+            return (String) data[1];
+        }
+        return "#bonemeal";
+    }
+
+    private static boolean isAutomatedFertilizeBlocked(Config config, Block block, Material blockType, Player player, String user) {
+        // Fix B3: respect both dispensers and dispenser-bonemeal toggles
+        FarmControlConfig farmConfig = FarmControlConfig.active();
+        if ("#dispenser".equals(user) && (!config.DISPENSERS || !farmConfig.isDispenserBonemeal())) {
+            return true;
+        }
+        // Fix B3: route automated bonemeal growth through 8x8x8 micro-region pulse governance
+        // (players with event.getPlayer() != null NEVER enter suppression).
+        return player == null && FarmControlEngine.active().evaluateBlockEvent(
+                FarmControlConfig.RuleId.DISPENSER_BONEMEAL, user, block.getWorld(),
+                block.getX(), block.getY(), block.getZ(), blockType) != FarmControlEngine.Decision.ALLOW;
     }
 
     static boolean isWithinDispenserClaimWindow(Object[] data, long nowNanos, long nowMillis) {

@@ -25,7 +25,7 @@ public final class EntityDamageByBlockListener implements Listener {
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     protected void onEntityDamageByBlock(EntityDamageByBlockEvent event) {
         Entity entity = event.getEntity();
-        if (!(entity instanceof ItemFrame) && !(entity instanceof ArmorStand) && !(entity instanceof EnderCrystal)) {
+        if (!isSupportedEntity(entity)) {
             return;
         }
 
@@ -44,24 +44,44 @@ public final class EntityDamageByBlockListener implements Listener {
             user = "#tnt";
         }
 
+        handleDamagedEntity(event, entity, block, user);
+    }
+
+    private static boolean isSupportedEntity(Entity entity) {
+        return entity instanceof ItemFrame || entity instanceof ArmorStand || entity instanceof EnderCrystal;
+    }
+
+    private static void handleDamagedEntity(EntityDamageByBlockEvent event, Entity entity, Block block, String user) {
         Config worldConfig = Config.getConfig(entity.getWorld());
-        if (entity instanceof ItemFrame && worldConfig.ITEM_TRANSACTIONS && worldConfig.CONTAINER_TRANSACTIONS) {
-            ItemFrame frame = (ItemFrame) entity;
-            if (!frame.isFixed() && event.getCause() != DamageCause.BLOCK_EXPLOSION && event.getCause() != DamageCause.ENTITY_EXPLOSION) {
-                HangingUtil.logFrameItemRemoval(frame, user, false);
-            }
+        if (entity instanceof ItemFrame frame) {
+            handleItemFrameDamage(event, frame, user, worldConfig);
         }
-        else if (entity instanceof ArmorStand && worldConfig.ITEM_TRANSACTIONS && worldConfig.CONTAINER_TRANSACTIONS) {
-            ArmorStand armorStand = (ArmorStand) entity;
-            double finalDamage = event.getFinalDamage();
-            if (finalDamage > 0.0D && finalDamage >= armorStand.getHealth()) {
-                ItemStack[] contents = ItemUtils.getContainerContents(Material.ARMOR_STAND, armorStand, block.getLocation());
-                EntityDeathListener.trackArmorStandBreak(armorStand, event, user, contents);
-            }
+        else if (entity instanceof ArmorStand armorStand) {
+            handleArmorStandDamage(event, armorStand, block, user, worldConfig);
         }
-        else if (entity instanceof EnderCrystal && Config.getConfig(entity.getWorld()).BLOCK_BREAK) {
-            EnderCrystal crystal = (EnderCrystal) event.getEntity();
+        else if (entity instanceof EnderCrystal crystal && Config.getConfig(entity.getWorld()).BLOCK_BREAK) {
             Queue.queueBlockBreak(user, block.getState(), Material.END_CRYSTAL, null, crystal.isShowingBottom() ? 1 : 0);
+        }
+    }
+
+    private static void handleItemFrameDamage(EntityDamageByBlockEvent event, ItemFrame frame, String user, Config worldConfig) {
+        if (!worldConfig.ITEM_TRANSACTIONS || !worldConfig.CONTAINER_TRANSACTIONS) {
+            return;
+        }
+        DamageCause cause = event.getCause();
+        if (!frame.isFixed() && cause != DamageCause.BLOCK_EXPLOSION && cause != DamageCause.ENTITY_EXPLOSION) {
+            HangingUtil.logFrameItemRemoval(frame, user, false);
+        }
+    }
+
+    private static void handleArmorStandDamage(EntityDamageByBlockEvent event, ArmorStand armorStand, Block block, String user, Config worldConfig) {
+        if (!worldConfig.ITEM_TRANSACTIONS || !worldConfig.CONTAINER_TRANSACTIONS) {
+            return;
+        }
+        double finalDamage = event.getFinalDamage();
+        if (finalDamage > 0.0D && finalDamage >= armorStand.getHealth()) {
+            ItemStack[] contents = ItemUtils.getContainerContents(Material.ARMOR_STAND, armorStand, block.getLocation());
+            EntityDeathListener.trackArmorStandBreak(armorStand, event, user, contents);
         }
     }
 

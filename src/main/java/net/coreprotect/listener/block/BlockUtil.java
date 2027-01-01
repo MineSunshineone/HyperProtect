@@ -38,74 +38,88 @@ public class BlockUtil {
         if (!BlockGroup.VERTICAL.contains(scanType)) {
             return false;
         }
-
-        if (scanType != block.getType()) {
-            boolean trackTop = BlockGroup.TRACK_TOP_BOTTOM.contains(scanType) || BlockGroup.TRACK_TOP.contains(scanType);
-            boolean trackBottom = BlockGroup.TRACK_TOP_BOTTOM.contains(scanType) || BlockGroup.TRACK_BOTTOM.contains(scanType);
-            if ((!trackTop && scanMin == TOP) || (!trackBottom && scanMin == BOTTOM)) {
-                return false;
-            }
+        if (scanType != block.getType() && !isTrackedVerticalCrossType(scanType, scanMin)) {
+            return false;
         }
-
-        boolean top = BlockGroup.VERTICAL_TOP_BOTTOM.contains(scanType) || BlockGroup.VERTICAL_TOP.contains(scanType);
-        boolean bottom = BlockGroup.VERTICAL_TOP_BOTTOM.contains(scanType) || BlockGroup.VERTICAL_BOTTOM.contains(scanType);
-        if ((top && scanMin == TOP) || (bottom && scanMin == BOTTOM)) {
-            if (!BlockBreakListener.isAttached(block, scanBlock, scanMin, recordedBlocks, true)) {
-                return false;
-            }
-            if (recordedBlocks != null) {
-                recordedBlocks.add(scanBlock);
-            }
-            BlockBreakListener.processBlockBreak(player, user, scanBlock, true, (scanMin == BOTTOM ? TOP : BOTTOM), recordedBlocks, pendingAdjacent, false);
-            return true;
+        if (!matchesVerticalDirection(scanType, scanMin)
+                || !BlockBreakListener.isAttached(block, scanBlock, scanMin, recordedBlocks, true)) {
+            return false;
         }
+        if (recordedBlocks != null) {
+            recordedBlocks.add(scanBlock);
+        }
+        int oppositeScan = scanMin == BOTTOM ? TOP : BOTTOM;
+        BlockBreakListener.processBlockBreak(player, user, scanBlock, true, oppositeScan, recordedBlocks, pendingAdjacent, false);
+        return true;
+    }
 
+    private static boolean isTrackedVerticalCrossType(Material scanType, int scanMin) {
+        if (scanMin == TOP) {
+            return BlockGroup.TRACK_TOP_BOTTOM.contains(scanType) || BlockGroup.TRACK_TOP.contains(scanType);
+        }
+        if (scanMin == BOTTOM) {
+            return BlockGroup.TRACK_TOP_BOTTOM.contains(scanType) || BlockGroup.TRACK_BOTTOM.contains(scanType);
+        }
+        return true;
+    }
+
+    private static boolean matchesVerticalDirection(Material scanType, int scanMin) {
+        if (scanMin == TOP) {
+            return BlockGroup.VERTICAL_TOP_BOTTOM.contains(scanType) || BlockGroup.VERTICAL_TOP.contains(scanType);
+        }
+        if (scanMin == BOTTOM) {
+            return BlockGroup.VERTICAL_TOP_BOTTOM.contains(scanType) || BlockGroup.VERTICAL_BOTTOM.contains(scanType);
+        }
         return false;
     }
 
     public static Block gravityScan(Location location, Material type, String player) {
         Block block = location.getBlock();
-        if (type.hasGravity() || type == Material.ARMOR_STAND) {
-            int x = location.getBlockX();
-            int y = location.getBlockY();
-            int z = location.getBlockZ();
-            World world = location.getWorld();
-            int yc = y - 1;
-            // user placing sand/gravel. Find the bottom block
-            int bottomfound = 0;
-            while (bottomfound == 0) {
-                if (yc < BukkitAdapter.ADAPTER.getMinHeight(world)) {
-                    block = world.getBlockAt(x, yc + 1, z);
-                    bottomfound = 1;
-                }
-                else {
-                    Block block_down = world.getBlockAt(x, yc, z);
-                    Material down = block_down.getType();
-                    if (!BukkitAdapter.ADAPTER.isInvisible(down) && !down.equals(Material.WATER) && !down.equals(Material.LAVA) && !down.equals(Material.SNOW)) {
-                        block = world.getBlockAt(x, yc + 1, z);
-                        bottomfound = 1;
-                    }
-                    else if (down == Material.WATER && type.name().endsWith("_CONCRETE_POWDER")) {
-                        block = world.getBlockAt(x, yc, z);
-                        bottomfound = 1;
-                    }
-                    else {
-                        Object[] data = CacheHandler.getBlockSource(world, x, yc, z);
-                        if (data != null) {
-                            Material t = (Material) data[2];
-                            if (type.equals(t) && type != Material.ARMOR_STAND) {
-                                block = world.getBlockAt(x, yc + 1, z);
-                                bottomfound = 1;
-                            }
-                        }
-                    }
-                    yc--;
-                }
-            }
-            CacheHandler.recordBlockSource(world, x, block.getY(), z, player, type);
+        if (!type.hasGravity() && type != Material.ARMOR_STAND) {
+            return block;
         }
+        int x = location.getBlockX();
+        int z = location.getBlockZ();
+        World world = location.getWorld();
+        Block landingBlock = findGravityLandingBlock(world, x, location.getBlockY() - 1, z, type);
+        CacheHandler.recordBlockSource(world, x, landingBlock.getY(), z, player, type);
+        return landingBlock;
+    }
 
-        return block;
+    private static Block findGravityLandingBlock(World world, int x, int startY, int z, Material type) {
+        int minHeight = BukkitAdapter.ADAPTER.getMinHeight(world);
+        int yc = startY;
+        // user placing sand/gravel. Find the bottom block
+        while (yc >= minHeight) {
+            Material down = world.getBlockAt(x, yc, z).getType();
+            if (isSolidGravitySupport(down)) {
+                return world.getBlockAt(x, yc + 1, z);
+            }
+            if (down == Material.WATER && type.name().endsWith("_CONCRETE_POWDER")) {
+                return world.getBlockAt(x, yc, z);
+            }
+            if (matchesCachedFallingBlock(world, x, yc, z, type)) {
+                return world.getBlockAt(x, yc + 1, z);
+            }
+            yc--;
+        }
+        return world.getBlockAt(x, yc + 1, z);
+    }
+
+    private static boolean isSolidGravitySupport(Material down) {
+        return !BukkitAdapter.ADAPTER.isInvisible(down)
+                && !down.equals(Material.WATER)
+                && !down.equals(Material.LAVA)
+                && !down.equals(Material.SNOW);
+    }
+
+    private static boolean matchesCachedFallingBlock(World world, int x, int yc, int z, Material type) {
+        Object[] data = CacheHandler.getBlockSource(world, x, yc, z);
+        if (data == null) {
+            return false;
+        }
+        Material cachedType = (Material) data[2];
+        return type.equals(cachedType) && type != Material.ARMOR_STAND;
     }
 
 }

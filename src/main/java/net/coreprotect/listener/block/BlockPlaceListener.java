@@ -41,120 +41,172 @@ import net.coreprotect.utility.ErrorReporter;
 
 public final class BlockPlaceListener extends Queue implements Listener {
 
+    private static final int PRECHECK_PROCEED = 0;
+    private static final int PRECHECK_QUEUED_DELAYED = 1;
+    private static final int PRECHECK_SKIP_ALL = 2;
+
+    private record ResolvedPlacement(BlockState blockState, BlockData blockData, BlockState blockReplaced) {
+    }
+
     @EventHandler(priority = EventPriority.MONITOR)
     protected void onBlockPlace(BlockPlaceEvent event) {
         World world = event.getBlockPlaced().getWorld();
-        if (!event.isCancelled() && Config.getConfig(world).BLOCK_PLACE) {
-            Player player = event.getPlayer();
-            Block blockPlaced = event.getBlockPlaced();
-            if (CraftEngineBridge.isCustomBlock(blockPlaced)) {
-                CraftEngineBridge.recordReplacedBlockState(blockPlaced.getLocation(), event.getBlockReplacedState());
-                return;
+        if (event.isCancelled() || !Config.getConfig(world).BLOCK_PLACE) {
+            return;
+        }
+        Player player = event.getPlayer();
+        Block blockPlaced = event.getBlockPlaced();
+        if (CraftEngineBridge.isCustomBlock(blockPlaced)) {
+            CraftEngineBridge.recordReplacedBlockState(blockPlaced.getLocation(), event.getBlockReplacedState());
+            return;
+        }
+        // Anti-pollution: player placing a block resets any farm suppression slot immediately
+        FarmControlEngine.active().onPlayerBlockMutation(world, blockPlaced.getX(), blockPlaced.getY(), blockPlaced.getZ());
+        BlockState blockReplaced = event.getBlockReplacedState();
+        Material blockType = blockPlaced.getType();
+        List<BlockState> replacedBlockStates = event instanceof BlockMultiPlaceEvent multiPlaceEvent ? multiPlaceEvent.getReplacedBlockStates() : null;
+
+        int precheck = evaluatePrecheck(event, player, blockPlaced, blockType, blockReplaced);
+        if (precheck == PRECHECK_SKIP_ALL) {
+            return;
+        }
+        if (precheck == PRECHECK_PROCEED) {
+            recordDirectPlacement(world, player, blockPlaced, blockType, blockReplaced, replacedBlockStates);
+        }
+        queueFarmlandOrPathConversion(event, world, player, blockPlaced, blockType, replacedBlockStates);
+    }
+
+    private static int evaluatePrecheck(BlockPlaceEvent event, Player player, Block blockPlaced, Material blockType, BlockState blockReplaced) {
+        if (blockType == Material.LECTERN && blockReplaced.getType() == Material.LECTERN) {
+            // Logged by PlayerInteractListener; prevent a false lectern block-place record.
+            return PRECHECK_SKIP_ALL;
+        }
+        if (isDelayedPlaceBlock(blockType)) {
+            queueDelayedPlacement(player, blockPlaced, blockReplaced);
+            return PRECHECK_QUEUED_DELAYED;
+        }
+        if (BlockGroup.FIRE.contains(blockType)) {
+            ItemStack item = event.getItemInHand();
+            return BlockGroup.FIRE.contains(item.getType()) ? PRECHECK_PROCEED : PRECHECK_SKIP_ALL;
+        }
+        if (isLightableStateToggle(blockPlaced, blockType, blockReplaced)) {
+            return PRECHECK_SKIP_ALL;
+        }
+        return PRECHECK_PROCEED;
+    }
+
+    private static boolean isDelayedPlaceBlock(Material blockType) {
+        return BlockGroup.CONTAINERS.contains(blockType)
+                || BlockGroup.DIRECTIONAL_BLOCKS.contains(blockType)
+                || blockType.name().endsWith("_STAIRS");
+    }
+
+    private static void queueDelayedPlacement(Player player, Block blockPlaced, BlockState blockReplaced) {
+        String bBlockData = null;
+        BlockState effectiveReplaced = blockReplaced;
+        Waterlogged waterlogged = BlockUtils.checkWaterlogged(blockPlaced.getBlockData(), effectiveReplaced);
+        if (waterlogged != null) {
+            bBlockData = waterlogged.getAsString();
+            effectiveReplaced = null;
+        }
+        Queue.queueBlockPlaceDelayed(player.getName(), blockPlaced.getLocation(), blockPlaced.getType(), bBlockData, effectiveReplaced, 0);
+    }
+
+    private static boolean isLightableStateToggle(Block blockPlaced, Material blockType, BlockState blockReplaced) {
+        // Lighting blocks is logged in BlockIgniteListener, extinguishing is logged in PlayerInteractListener
+        if (!BlockGroup.LIGHTABLES.contains(blockType) || blockType != blockReplaced.getType()) {
+            return false;
+        }
+        BlockData blockPlacedData = blockPlaced.getBlockData();
+        BlockData blockReplacedData = blockReplaced.getBlockData();
+        return blockPlacedData instanceof Lightable placedLit
+                && blockReplacedData instanceof Lightable replacedLit
+                && placedLit.isLit() != replacedLit.isLit();
+    }
+
+    private static void recordDirectPlacement(World world, Player player, Block blockPlaced, Material blockType, BlockState initialReplaced, List<BlockState> replacedBlockStates) {
+        BlockState initialState = blockPlaced.getState();
+        ResolvedPlacement resolved = resolveBisectedPlacement(world, blockPlaced, blockType, initialState, initialState.getBlockData(), initialReplaced, replacedBlockStates);
+        BlockState blockState = resolved.blockState();
+        BlockData blockData = resolved.blockData();
+        BlockState blockReplaced = resolved.blockReplaced();
+        String bBlockData = null;
+
+        Waterlogged waterlogged = blockReplaced == null ? null : BlockUtils.checkWaterlogged(blockData, blockReplaced);
+        if (waterlogged != null) {
+            bBlockData = waterlogged.getAsString();
+            blockReplaced = null;
+        }
+
+        if (blockType.hasGravity() || BlockUtil.isFloatingScaffolding(blockData)) {
+            CacheHandler.recordBlockSource(world, blockState.getX(), blockState.getY(), blockState.getZ(), player.getName(), blockType);
+        }
+
+        queueBedSecondaryBreaks(player, blockState, blockData, replacedBlockStates);
+        Queue.queueBlockPlace(player.getName(), blockState, blockPlaced.getType(), blockReplaced, null, -1, 0, bBlockData);
+        queuePlacedSignText(world, player, blockState);
+    }
+
+    private static ResolvedPlacement resolveBisectedPlacement(World world, Block blockPlaced, Material blockType, BlockState blockState, BlockData blockData, BlockState blockReplaced, List<BlockState> replacedBlockStates) {
+        if (!isUpperBisectedBlock(world, blockPlaced, blockData)) {
+            return new ResolvedPlacement(blockState, blockData, blockReplaced);
+        }
+        BlockState lower = world.getBlockAt(blockPlaced.getX(), blockPlaced.getY() - 1, blockPlaced.getZ()).getState();
+        BlockData lowerData = lower.getBlockData();
+        if (lower.getType() == blockType && lowerData instanceof Bisected lowerBisected && lowerBisected.getHalf() == Half.BOTTOM) {
+            BlockState lowerReplaced = findMatchingReplacedState(replacedBlockStates, lower.getX(), lower.getY(), lower.getZ());
+            return new ResolvedPlacement(lower, lowerData, lowerReplaced);
+        }
+        return new ResolvedPlacement(blockState, blockData, blockReplaced);
+    }
+
+    private static boolean isUpperBisectedBlock(World world, Block blockPlaced, BlockData blockData) {
+        if (!(blockData instanceof Bisected bisected) || blockData instanceof Stairs || blockData instanceof TrapDoor) {
+            return false;
+        }
+        return bisected.getHalf() == Half.TOP && blockPlaced.getY() > BukkitAdapter.ADAPTER.getMinHeight(world);
+    }
+
+    private static BlockState findMatchingReplacedState(List<BlockState> replacedBlockStates, int x, int y, int z) {
+        if (replacedBlockStates == null) {
+            return null;
+        }
+        for (BlockState replaced : replacedBlockStates) {
+            if (replaced.getX() == x && replaced.getY() == y && replaced.getZ() == z) {
+                return replaced;
             }
-            // Anti-pollution: player placing a block resets any farm suppression slot immediately
-            FarmControlEngine.active().onPlayerBlockMutation(world, blockPlaced.getX(), blockPlaced.getY(), blockPlaced.getZ());
-            String bBlockData = null;
-            BlockState blockReplaced = event.getBlockReplacedState();
-            Material blockType = blockPlaced.getType();
-            List<BlockState> replacedBlockStates = event instanceof BlockMultiPlaceEvent ? ((BlockMultiPlaceEvent) event).getReplacedBlockStates() : null;
-            boolean abort = false;
-            boolean placed = true;
+        }
+        return null;
+    }
 
-            if (blockType == Material.LECTERN && blockReplaced.getType() == Material.LECTERN) {
-                // Logged by PlayerInteractListener; prevent a false lectern block-place record.
-                abort = true;
-                placed = false;
+    private static void queueBedSecondaryBreaks(Player player, BlockState primaryState, BlockData blockData, List<BlockState> replacedBlockStates) {
+        if (!(blockData instanceof Bed) || replacedBlockStates == null) {
+            return;
+        }
+        for (BlockState replaced : replacedBlockStates) {
+            if (isSameCoordinates(replaced, primaryState) || BlockUtils.isAir(replaced.getType())) {
+                continue;
             }
-            else if (BlockGroup.CONTAINERS.contains(blockType) || BlockGroup.DIRECTIONAL_BLOCKS.contains(blockType) || blockType.name().endsWith("_STAIRS")) {
-                BlockData blockData = blockPlaced.getBlockData();
-                Waterlogged waterlogged = BlockUtils.checkWaterlogged(blockData, blockReplaced);
-                if (waterlogged != null) {
-                    bBlockData = waterlogged.getAsString();
-                    blockReplaced = null;
-                }
-                Queue.queueBlockPlaceDelayed(player.getName(), blockPlaced.getLocation(), blockPlaced.getType(), bBlockData, blockReplaced, 0);
-                abort = true;
+            Queue.queueBlockBreak(player.getName(), replaced, replaced.getType(), replaced.getBlockData().getAsString(), 0);
+        }
+    }
+
+    private static boolean isSameCoordinates(BlockState first, BlockState second) {
+        return first.getX() == second.getX() && first.getY() == second.getY() && first.getZ() == second.getZ();
+    }
+
+    private static void queuePlacedSignText(World world, Player player, BlockState blockState) {
+        if (!(blockState instanceof Sign signBlock) || !Config.getConfig(world).SIGN_TEXT) {
+            return;
+        }
+        try {
+            SignState sign = SignState.capture(signBlock);
+            if (sign.hasText()) {
+                Queue.queueSignText(player.getName(), blockState.getLocation(), SignActions.PLACE, sign, true, 0);
             }
-            else if (BlockGroup.FIRE.contains(blockType)) {
-                ItemStack item = event.getItemInHand();
-                Material itemType = item.getType();
-
-                if (!BlockGroup.FIRE.contains(itemType)) {
-                    abort = true;
-                    placed = false;
-                }
-            }
-            else if (BlockGroup.LIGHTABLES.contains(blockType) && blockType == blockReplaced.getType()) {
-                // Lighting blocks is logged in BlockIgniteListener, extinguishing is logged in PlayerInteractListener
-                BlockData blockPlacedData = blockPlaced.getBlockData();
-                BlockData blockReplacedData = blockReplaced.getBlockData();
-                if (blockPlacedData instanceof Lightable && blockReplacedData instanceof Lightable && ((Lightable) blockPlacedData).isLit() != ((Lightable) blockReplacedData).isLit()) {
-                    abort = true;
-                    placed = false;
-                }
-            }
-
-            if (!abort) {
-                BlockState blockState = blockPlaced.getState();
-                BlockData blockData = blockState.getBlockData();
-                if (blockData instanceof Bisected && !(blockData instanceof Stairs || blockData instanceof TrapDoor)
-                        && ((Bisected) blockData).getHalf() == Half.TOP && blockPlaced.getY() > BukkitAdapter.ADAPTER.getMinHeight(world)) {
-                    BlockState lower = world.getBlockAt(blockPlaced.getX(), blockPlaced.getY() - 1, blockPlaced.getZ()).getState();
-                    BlockData lowerData = lower.getBlockData();
-                    if (lower.getType() == blockType && lowerData instanceof Bisected && ((Bisected) lowerData).getHalf() == Half.BOTTOM) {
-                        blockState = lower;
-                        blockData = lowerData;
-                        blockReplaced = null;
-                        if (replacedBlockStates != null) {
-                            for (BlockState replaced : replacedBlockStates) {
-                                if (replaced.getX() == lower.getX() && replaced.getY() == lower.getY() && replaced.getZ() == lower.getZ()) {
-                                    blockReplaced = replaced;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Waterlogged waterlogged = blockReplaced == null ? null : BlockUtils.checkWaterlogged(blockData, blockReplaced);
-                if (waterlogged != null) {
-                    bBlockData = waterlogged.getAsString();
-                    blockReplaced = null;
-                }
-
-                if (blockType.hasGravity() || BlockUtil.isFloatingScaffolding(blockData)) {
-                    CacheHandler.recordBlockSource(world, blockState.getX(), blockState.getY(), blockState.getZ(), player.getName(), blockType);
-                }
-
-                if (blockData instanceof Bed && replacedBlockStates != null) {
-                    for (BlockState replaced : replacedBlockStates) {
-                        if (replaced.getX() == blockState.getX() && replaced.getY() == blockState.getY() && replaced.getZ() == blockState.getZ()) {
-                            continue;
-                        }
-                        if (!BlockUtils.isAir(replaced.getType())) {
-                            Queue.queueBlockBreak(player.getName(), replaced, replaced.getType(), replaced.getBlockData().getAsString(), 0);
-                        }
-                    }
-                }
-
-                Queue.queueBlockPlace(player.getName(), blockState, blockPlaced.getType(), blockReplaced, null, -1, 0, bBlockData);
-
-                if (blockState instanceof Sign && Config.getConfig(world).SIGN_TEXT) {
-                    try {
-                        SignState sign = SignState.capture((Sign) blockState);
-                        if (sign.hasText()) {
-                            Queue.queueSignText(player.getName(), blockState.getLocation(), SignActions.PLACE, sign, true, 0);
-                        }
-                    }
-                    catch (Exception e) {
-                        ErrorReporter.report(e);
-                    }
-                }
-            }
-
-            if (placed) {
-                queueFarmlandOrPathConversion(event, world, player, blockPlaced, blockType, replacedBlockStates);
-            }
+        }
+        catch (Exception e) {
+            ErrorReporter.report(e);
         }
     }
 
@@ -171,11 +223,8 @@ public final class BlockPlaceListener extends Queue implements Listener {
         int minHeight = BukkitAdapter.ADAPTER != null ? BukkitAdapter.ADAPTER.getMinHeight(world) : Integer.MIN_VALUE;
         Boolean solid = null;
         for (BlockState placedState : placedStates) {
-            if (placedState == null || placedState.getY() <= minHeight || !WorldUtils.ownsBlock(world, placedState.getX(), placedState.getZ())) {
-                continue;
-            }
-            Block below = world.getBlockAt(placedState.getX(), placedState.getY() - 1, placedState.getZ());
-            if (below == null || !isFarmlandOrPath(below.getType())) {
+            Block below = getBelowFarmlandOrPath(world, placedState, minHeight);
+            if (below == null) {
                 continue;
             }
             if (solid == null) {
@@ -187,6 +236,17 @@ public final class BlockPlaceListener extends Queue implements Listener {
             BlockState belowState = below.getState();
             Queue.queueBlockPlaceValidate(player.getName(), belowState, below, belowState, Material.DIRT, -1, 0, null, 2);
         }
+    }
+
+    private static Block getBelowFarmlandOrPath(World world, BlockState placedState, int minHeight) {
+        if (placedState == null || placedState.getY() <= minHeight || !WorldUtils.ownsBlock(world, placedState.getX(), placedState.getZ())) {
+            return null;
+        }
+        Block below = world.getBlockAt(placedState.getX(), placedState.getY() - 1, placedState.getZ());
+        if (below == null || !isFarmlandOrPath(below.getType())) {
+            return null;
+        }
+        return below;
     }
 
     private static boolean isFarmlandOrPath(Material type) {

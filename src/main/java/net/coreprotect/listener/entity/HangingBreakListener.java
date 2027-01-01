@@ -26,44 +26,53 @@ public final class HangingBreakListener implements Listener {
         }
         Hanging entity = event.getEntity();
         RemoveCause cause = event.getCause();
-        if (!HangingUtil.isSupportedDecoration(entity) || (cause != RemoveCause.EXPLOSION && cause != RemoveCause.PHYSICS && cause != RemoveCause.OBSTRUCTION)) {
+        if (!HangingUtil.isSupportedDecoration(entity) || !isSupportedRemoveCause(cause)) {
             return;
         }
 
         Block block = entity.getLocation().getBlock();
-        Block attachedBlock = null;
-        String user = "#explosion";
-        boolean logDrops = false;
-        if (cause != RemoveCause.EXPLOSION) {
-            attachedBlock = block.getRelative(entity.getAttachedFace());
-            String removed = Lookup.whoRemovedCache(attachedBlock.getState());
-            if (!removed.isEmpty()) {
-                user = removed;
-                logDrops = true;
-            }
-            else {
-                user = cause == RemoveCause.PHYSICS ? "#physics" : "#obstruction";
-            }
-        }
+        BreakAttribution attribution = resolveBreakAttribution(entity, block, cause);
 
         Config entityWorldConfig = Config.getConfig(entity.getWorld());
         if (entity instanceof ItemFrame && entityWorldConfig.ITEM_TRANSACTIONS && entityWorldConfig.CONTAINER_TRANSACTIONS) {
-            HangingUtil.logFrameItemRemoval((ItemFrame) entity, user, logDrops);
+            HangingUtil.logFrameItemRemoval((ItemFrame) entity, attribution.user(), attribution.logDrops());
         }
         if (Config.getConfig(block.getWorld()).NATURAL_BREAK) {
-            int artId = HangingUtil.getArtId(entity);
-            if (artId < 0 && entity instanceof Painting) {
-                String artName = MaterialUtils.getPaintingArtName((Painting) entity);
-                if (artName != null && !artName.isEmpty()) {
-                    Queue.queueNaturalBlockBreak(user, block.getState(), attachedBlock, HangingUtil.getMaterial(entity), HangingUtil.getFacingData(entity), -1, artName);
-                }
-                else {
-                    Queue.queueNaturalBlockBreak(user, block.getState(), attachedBlock, HangingUtil.getMaterial(entity), HangingUtil.getFacingData(entity), 0);
-                }
-            }
-            else {
-                Queue.queueNaturalBlockBreak(user, block.getState(), attachedBlock, HangingUtil.getMaterial(entity), HangingUtil.getFacingData(entity), artId);
-            }
+            logNaturalHangingBreak(entity, block, attribution.attachedBlock(), attribution.user());
         }
+    }
+
+    private static boolean isSupportedRemoveCause(RemoveCause cause) {
+        return cause == RemoveCause.EXPLOSION || cause == RemoveCause.PHYSICS || cause == RemoveCause.OBSTRUCTION;
+    }
+
+    private static BreakAttribution resolveBreakAttribution(Hanging entity, Block block, RemoveCause cause) {
+        if (cause == RemoveCause.EXPLOSION) {
+            return new BreakAttribution(null, "#explosion", false);
+        }
+        Block attachedBlock = block.getRelative(entity.getAttachedFace());
+        String removed = Lookup.whoRemovedCache(attachedBlock.getState());
+        if (!removed.isEmpty()) {
+            return new BreakAttribution(attachedBlock, removed, true);
+        }
+        String fallbackUser = cause == RemoveCause.PHYSICS ? "#physics" : "#obstruction";
+        return new BreakAttribution(attachedBlock, fallbackUser, false);
+    }
+
+    private static void logNaturalHangingBreak(Hanging entity, Block block, Block attachedBlock, String user) {
+        int artId = HangingUtil.getArtId(entity);
+        if (artId < 0 && entity instanceof Painting) {
+            String artName = MaterialUtils.getPaintingArtName((Painting) entity);
+            if (artName != null && !artName.isEmpty()) {
+                Queue.queueNaturalBlockBreak(user, block.getState(), attachedBlock, HangingUtil.getMaterial(entity), HangingUtil.getFacingData(entity), -1, artName);
+                return;
+            }
+            Queue.queueNaturalBlockBreak(user, block.getState(), attachedBlock, HangingUtil.getMaterial(entity), HangingUtil.getFacingData(entity), 0);
+            return;
+        }
+        Queue.queueNaturalBlockBreak(user, block.getState(), attachedBlock, HangingUtil.getMaterial(entity), HangingUtil.getFacingData(entity), artId);
+    }
+
+    private record BreakAttribution(Block attachedBlock, String user, boolean logDrops) {
     }
 }

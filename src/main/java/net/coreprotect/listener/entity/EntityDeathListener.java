@@ -174,324 +174,390 @@ public final class EntityDeathListener implements Listener {
         if (user == null) {
             EntityDamageEvent damage = entity.getLastDamageCause();
             cause = damage == null ? null : damage.getCause();
-            if (cause == DamageCause.DROWNING && entity.getType().name().equals("GLOW_SQUID")) {
+            if (isGlowSquidDrowning(entity, cause)) {
                 return;
             }
             user = getDamageUser(entity, damage, config);
         }
 
-        if (user == null) {
+        if (!shouldLogKillForUser(user, entity, cause, config)) {
             return;
+        }
+
+        if (entity instanceof Player) {
+            Queue.queuePlayerKill(user, entity.getLocation(), entity.getName());
+            return;
+        }
+
+        List<Object> data = buildEntityKillData(entity);
+        Queue.queueEntityKill(user, entity.getLocation(), data, entity.getType());
+    }
+
+    private static boolean isGlowSquidDrowning(LivingEntity entity, DamageCause cause) {
+        return cause == DamageCause.DROWNING && entity.getType().name().equals("GLOW_SQUID");
+    }
+
+    private static boolean shouldLogKillForUser(String user, LivingEntity entity, DamageCause cause, Config config) {
+        if (user == null) {
+            return false;
         }
         if (shouldSuppressMobFarmKill(user, entity, cause, FarmControlEngine.active())) {
-            return;
+            return false;
         }
         if (config.DUPLICATE_SUPPRESSION && shouldSuppressEntityKill(user, entity, cause)) {
+            return false;
+        }
+        return !user.isEmpty();
+    }
+
+    private static List<Object> buildEntityKillData(LivingEntity entity) {
+        List<Object> data = new ArrayList<>();
+        List<Object> attributes = new ArrayList<>();
+        List<Object> details = LivingEntityDetails.serialize(entity);
+        List<Object> age = serializeAgeable(entity);
+        List<Object> tame = serializeTameable(entity);
+        long baselineBits = serializeAttributes(entity, attributes);
+        List<Object> info = serializeEntityInfo(entity);
+
+        data.add(age);
+        data.add(tame);
+        data.add(info);
+        data.add(entity.isCustomNameVisible());
+        data.add(entity.getCustomName());
+        data.add(attributes);
+        data.add(details);
+        boolean tracked = isTrackedKillEntity(entity);
+        data.add(tracked ? entity.getUniqueId().toString() : null);
+        data.add(null); // kill location, only stored for placed entities
+        data.add(EntityUtil.BASELINE_ATTRIBUTES);
+        data.add(baselineBits);
+        appendChestedHorseInventory(entity, tracked, data);
+        return data;
+    }
+
+    private static boolean isTrackedKillEntity(LivingEntity entity) {
+        return entity instanceof ChestedHorse
+                ? EntitySpawnTracking.isTrackedOrPendingIdentity(entity)
+                : EntitySpawnTracking.isTracked(entity);
+    }
+
+    private static void appendChestedHorseInventory(LivingEntity entity, boolean tracked, List<Object> data) {
+        if (!tracked || !(entity instanceof ChestedHorse)) {
             return;
         }
+        HorseDamage capture = horseDamage.remove(entity.getUniqueId());
+        if (capture != null && capture.event() == entity.getLastDamageCause()) {
+            try {
+                data.add(HorseContainerUtils.encodeKillInventory(capture.contents()));
+            }
+            catch (RuntimeException e) {
+                // Keep the kill audit even if an item cannot be serialized. Combined replay fails closed.
+                ErrorReporter.report(e);
+            }
+        }
+    }
 
-        if (!user.isEmpty()) {
-            if (entity instanceof Player) {
-                Queue.queuePlayerKill(user, entity.getLocation(), entity.getName());
-                return;
-            }
+    private static List<Object> serializeAgeable(LivingEntity entity) {
+        List<Object> age = new ArrayList<>();
+        if (entity instanceof Ageable) {
+            Ageable ageable = (Ageable) entity;
+            age.add(ageable.getAge());
+            age.add(ageable.getAgeLock());
+            age.add(ageable.isAdult());
+            age.add(ageable.canBreed());
+        }
+        return age;
+    }
 
-            List<Object> data = new ArrayList<>();
-            List<Object> age = new ArrayList<>();
-            List<Object> tame = new ArrayList<>();
-            List<Object> attributes = new ArrayList<>();
-            List<Object> details = LivingEntityDetails.serialize(entity);
-            List<Object> info = new ArrayList<>();
+    private static List<Object> serializeTameable(LivingEntity entity) {
+        List<Object> tame = new ArrayList<>();
+        if (!(entity instanceof Tameable)) {
+            return tame;
+        }
+        Tameable tameable = (Tameable) entity;
+        tame.add(tameable.isTamed());
+        AnimalTamer owner = tameable.isTamed() ? tameable.getOwner() : null;
+        if (owner != null) {
+            tame.add(owner.getName());
+            UUID ownerId = owner.getUniqueId();
+            if (ownerId != null) {
+                tame.add(ownerId.toString());
+            }
+        }
+        return tame;
+    }
 
-            if (entity instanceof Ageable) {
-                Ageable ageable = (Ageable) entity;
-                age.add(ageable.getAge());
-                age.add(ageable.getAgeLock());
-                age.add(ageable.isAdult());
-                age.add(ageable.canBreed());
+    private static long serializeAttributes(LivingEntity entity, List<Object> attributes) {
+        long baselineBits = 0;
+        if (!(entity instanceof Attributable)) {
+            return baselineBits;
+        }
+        Attributable attributable = entity;
+        for (Attribute attribute : Registry.ATTRIBUTE) {
+            AttributeInstance attributeInstance = attributable.getAttribute(attribute);
+            if (attributeInstance == null) {
+                continue;
             }
-
-            if (entity instanceof Tameable) {
-                Tameable tameable = (Tameable) entity;
-                tame.add(tameable.isTamed());
-                AnimalTamer owner = tameable.isTamed() ? tameable.getOwner() : null;
-                if (owner != null) {
-                    tame.add(owner.getName());
-                    UUID ownerId = owner.getUniqueId();
-                    if (ownerId != null) {
-                        tame.add(ownerId.toString());
-                    }
-                }
-            }
-
-            long baselineBits = 0;
-            if (entity instanceof Attributable) {
-                Attributable attributable = entity;
-                for (Attribute attribute : Registry.ATTRIBUTE) {
-                    AttributeInstance attributeInstance = attributable.getAttribute(attribute);
-                    if (attributeInstance == null) {
-                        continue;
-                    }
-                    int baselineBit = AttributeUtils.baselineBit(attributeInstance);
-                    if (baselineBit >= 0) {
-                        baselineBits |= 1L << baselineBit;
-                    }
-                    else {
-                        List<Object> attributeData = new ArrayList<>();
-                        List<Object> attributeModifiers = new ArrayList<>();
-                        attributeData.add(BukkitAdapter.ADAPTER.getRegistryKey(attributeInstance.getAttribute()));
-                        attributeData.add(attributeInstance.getBaseValue());
-
-                        for (AttributeModifier modifier : attributeInstance.getModifiers()) {
-                            attributeModifiers.add(modifier.serialize());
-                        }
-
-                        if (!attributeModifiers.isEmpty()) {
-                            attributeData.add(attributeModifiers);
-                        }
-                        attributes.add(attributeData);
-                    }
-                }
-            }
-
-            if (entity instanceof Creeper) {
-                Creeper creeper = (Creeper) entity;
-                info.add(creeper.isPowered());
-            }
-            else if (entity instanceof Enderman) {
-                Enderman enderman = (Enderman) entity;
-                info.add(null);
-
-                BlockData carried = enderman.getCarriedBlock();
-                if (carried != null) {
-                    info.add(carried.getAsString());
-                }
-            }
-            else if (entity instanceof IronGolem) {
-                IronGolem irongolem = (IronGolem) entity;
-                info.add(irongolem.isPlayerCreated());
-            }
-            else if (entity instanceof Cat) {
-                Cat cat = (Cat) entity;
-                info.add(BukkitAdapter.ADAPTER.getRegistryKey(cat.getCatType()));
-                info.add(cat.getCollarColor());
-                info.add(cat.isSitting());
-            }
-            else if (entity instanceof Fox) {
-                Fox fox = (Fox) entity;
-                info.add(fox.getFoxType());
-                info.add(fox.isSitting());
-            }
-            else if (entity instanceof Panda) {
-                Panda panda = (Panda) entity;
-                info.add(panda.getMainGene());
-                info.add(panda.getHiddenGene());
-            }
-            else if (entity instanceof Pig) {
-                Pig pig = (Pig) entity;
-                info.add(pig.hasSaddle());
-                BukkitAdapter.ADAPTER.getEntityMeta(entity, info);
-                PaperAdapter.ADAPTER.getEntityMeta(entity, info);
-            }
-            else if (entity instanceof Sheep) {
-                Sheep sheep = (Sheep) entity;
-                info.add(sheep.isSheared());
-                info.add(sheep.getColor());
-            }
-            else if (entity instanceof MushroomCow) {
-                MushroomCow mushroomCow = (MushroomCow) entity;
-                info.add(mushroomCow.getVariant());
-            }
-            else if (entity instanceof Skeleton) {
-                info.add(null);
-            }
-            else if (entity instanceof Slime) {
-                Slime slime = (Slime) entity;
-                info.add(slime.getSize());
-            }
-            else if (entity instanceof Parrot) {
-                Parrot parrot = (Parrot) entity;
-                info.add(parrot.getVariant());
-            }
-            else if (entity instanceof TropicalFish) {
-                TropicalFish tropicalFish = (TropicalFish) entity;
-                info.add(tropicalFish.getBodyColor());
-                info.add(tropicalFish.getPattern());
-                info.add(tropicalFish.getPatternColor());
-            }
-            else if (entity instanceof Phantom) {
-                Phantom phantom = (Phantom) entity;
-                info.add(phantom.getSize());
-            }
-            else if (entity instanceof AbstractVillager) {
-                AbstractVillager abstractVillager = (AbstractVillager) entity;
-                List<Object> recipes = new ArrayList<>();
-                for (MerchantRecipe merchantRecipe : abstractVillager.getRecipes()) {
-                    List<Object> recipe = new ArrayList<>();
-                    List<Object> ingredients = new ArrayList<>();
-                    List<Object> itemMap = new ArrayList<>();
-                    ItemStack item = merchantRecipe.getResult().clone();
-                    List<List<Map<String, Object>>> metadata = ItemMetaHandler.serialize(item, item.getType(), null, 0);
-                    try {
-                        if (item.hasItemMeta() && item.getItemMeta() != null) {
-                            item.setItemMeta(null);
-                        }
-                    }
-                    catch (Exception ignored) {
-                    }
-                    itemMap.add(item.serialize());
-                    itemMap.add(metadata);
-                    recipe.add(itemMap);
-                    recipe.add(merchantRecipe.getUses());
-                    recipe.add(merchantRecipe.getMaxUses());
-                    recipe.add(merchantRecipe.hasExperienceReward());
-
-                    for (ItemStack ingredient : merchantRecipe.getIngredients()) {
-                        itemMap = new ArrayList<>();
-                        item = ingredient.clone();
-                        metadata = ItemMetaHandler.serialize(item, item.getType(), null, 0);
-                        try {
-                            if (item.hasItemMeta() && item.getItemMeta() != null) {
-                                item.setItemMeta(null);
-                            }
-                        }
-                        catch (Exception ignored) {
-                        }
-                        itemMap.add(item.serialize());
-                        itemMap.add(metadata);
-                        ingredients.add(itemMap);
-                    }
-
-                    recipe.add(ingredients);
-                    recipe.add(merchantRecipe.getVillagerExperience());
-                    recipe.add(merchantRecipe.getPriceMultiplier());
-                    BukkitAdapter.ADAPTER.addMerchantRecipeMeta(merchantRecipe, recipe);
-                    PaperAdapter.ADAPTER.addMerchantRecipeMeta(merchantRecipe, recipe);
-                    recipes.add(recipe);
-                }
-
-                if (abstractVillager instanceof Villager) {
-                    Villager villager = (Villager) abstractVillager;
-                    info.add(BukkitAdapter.ADAPTER.getRegistryKey(villager.getProfession()));
-                    info.add(BukkitAdapter.ADAPTER.getRegistryKey(villager.getVillagerType()));
-                    info.add(recipes);
-                    info.add(villager.getVillagerLevel());
-                    info.add(villager.getVillagerExperience());
-                    info.add(serializeVillagerMemories(villager));
-                    info.add(PaperAdapter.ADAPTER.getVillagerReputations(villager));
-                    info.add(PaperAdapter.ADAPTER.getVillagerRestocksToday(villager));
-                    info.add(PaperAdapter.ADAPTER.getVillagerGossipDecayTime(villager));
-                }
-                else {
-                    info.add(null);
-                    info.add(null);
-                    info.add(recipes);
-                }
-            }
-            else if (entity instanceof Raider) {
-                Raider raider = (Raider) entity;
-                info.add(raider.isPatrolLeader());
-
-                if (entity instanceof Spellcaster) {
-                    Spellcaster spellcaster = (Spellcaster) entity;
-                    info.add(spellcaster.getSpell());
-                }
-            }
-            else if (entity instanceof Wolf) {
-                Wolf wolf = (Wolf) entity;
-                info.add(wolf.isSitting());
-                info.add(wolf.getCollarColor());
-                BukkitAdapter.ADAPTER.getWolfVariant(wolf, info);
-            }
-            else if (entity instanceof ZombieVillager) {
-                ZombieVillager zombieVillager = (ZombieVillager) entity;
-                info.add(zombieVillager.isBaby());
-                info.add(BukkitAdapter.ADAPTER.getRegistryKey(zombieVillager.getVillagerProfession()));
-            }
-            else if (entity instanceof Zombie) {
-                Zombie zombie = (Zombie) entity;
-                info.add(zombie.isBaby());
-                info.add(null);
-                info.add(null);
-            }
-            else if (entity instanceof AbstractHorse) {
-                AbstractHorse abstractHorse = (AbstractHorse) entity;
-                info.add(null);
-                info.add(null);
-                info.add(abstractHorse.getDomestication());
-                info.add(abstractHorse.getJumpStrength());
-                info.add(abstractHorse.getMaxDomestication());
-                info.add(null);
-                Map<String, Object> saddle = ItemUtils.serializeItemStack(abstractHorse.getInventory().getSaddle(), null, 0);
-                info.add(entity instanceof Horse || saddle.isEmpty() ? null : saddle);
-
-                if (entity instanceof Horse) {
-                    Horse horse = (Horse) entity;
-                    info.add(null);
-                    info.add(saddle.isEmpty() ? null : saddle);
-                    info.add(horse.getColor());
-                    info.add(horse.getStyle());
-                    Map<String, Object> armor = ItemUtils.serializeItemStack(horse.getInventory().getArmor(), null, 0);
-                    info.add(armor.isEmpty() ? null : armor);
-                }
-                else if (entity instanceof ChestedHorse) {
-                    ChestedHorse chestedHorse = (ChestedHorse) entity;
-                    info.add(chestedHorse.isCarryingChest());
-
-                    if (entity instanceof Llama) {
-                        Llama llama = (Llama) entity;
-                        Map<String, Object> decor = ItemUtils.serializeItemStack(llama.getInventory().getDecor(), null, 0);
-                        info.add(decor.isEmpty() ? null : decor);
-                        info.add(llama.getColor());
-                    }
-                }
-            }
-            else if (entity instanceof Bee) {
-                Bee bee = (Bee) entity;
-                info.add(bee.getAnger());
-                info.add(bee.hasNectar());
-                info.add(bee.hasStung());
-            }
-            else if (entity instanceof Piglin) {
-                Piglin piglin = (Piglin) entity;
-                info.add(piglin.isBaby());
-            }
-            else if (entity instanceof Zoglin) {
-                Zoglin zoglin = (Zoglin) entity;
-                info.add(zoglin.isBaby());
+            int baselineBit = AttributeUtils.baselineBit(attributeInstance);
+            if (baselineBit >= 0) {
+                baselineBits |= 1L << baselineBit;
             }
             else {
-                BukkitAdapter.ADAPTER.getEntityMeta(entity, info);
-                PaperAdapter.ADAPTER.getEntityMeta(entity, info);
+                attributes.add(serializeAttributeInstance(attributeInstance));
             }
+        }
+        return baselineBits;
+    }
 
-            LivingEntityDetails.trimTrailingNulls(info);
-            data.add(age);
-            data.add(tame);
-            data.add(info);
-            data.add(entity.isCustomNameVisible());
-            data.add(entity.getCustomName());
-            data.add(attributes);
-            data.add(details);
-            boolean tracked = entity instanceof ChestedHorse ? EntitySpawnTracking.isTrackedOrPendingIdentity(entity) : EntitySpawnTracking.isTracked(entity);
-            data.add(tracked ? entity.getUniqueId().toString() : null);
-            data.add(null); // kill location, only stored for placed entities
-            data.add(EntityUtil.BASELINE_ATTRIBUTES);
-            data.add(baselineBits);
-            if (tracked && entity instanceof ChestedHorse) {
-                HorseDamage capture = horseDamage.remove(entity.getUniqueId());
-                if (capture != null && capture.event() == entity.getLastDamageCause()) {
-                    try {
-                        data.add(HorseContainerUtils.encodeKillInventory(capture.contents()));
-                    }
-                    catch (RuntimeException e) {
-                        // Keep the kill audit even if an item cannot be serialized. Combined replay fails closed.
-                        ErrorReporter.report(e);
-                    }
-                }
+    private static List<Object> serializeAttributeInstance(AttributeInstance attributeInstance) {
+        List<Object> attributeData = new ArrayList<>();
+        List<Object> attributeModifiers = new ArrayList<>();
+        attributeData.add(BukkitAdapter.ADAPTER.getRegistryKey(attributeInstance.getAttribute()));
+        attributeData.add(attributeInstance.getBaseValue());
+        for (AttributeModifier modifier : attributeInstance.getModifiers()) {
+            attributeModifiers.add(modifier.serialize());
+        }
+        if (!attributeModifiers.isEmpty()) {
+            attributeData.add(attributeModifiers);
+        }
+        return attributeData;
+    }
+
+    private static List<Object> serializeEntityInfo(LivingEntity entity) {
+        List<Object> info = new ArrayList<>();
+        if (!serializeBasicEntityInfo(entity, info)
+                && !serializeVariantEntityInfo(entity, info)
+                && !serializeUndeadAndMountInfo(entity, info)) {
+            BukkitAdapter.ADAPTER.getEntityMeta(entity, info);
+            PaperAdapter.ADAPTER.getEntityMeta(entity, info);
+        }
+        LivingEntityDetails.trimTrailingNulls(info);
+        return info;
+    }
+
+    private static boolean serializeBasicEntityInfo(LivingEntity entity, List<Object> info) {
+        if (entity instanceof Creeper) {
+            info.add(((Creeper) entity).isPowered());
+            return true;
+        }
+        if (entity instanceof Enderman) {
+            Enderman enderman = (Enderman) entity;
+            info.add(null);
+            BlockData carried = enderman.getCarriedBlock();
+            if (carried != null) {
+                info.add(carried.getAsString());
             }
+            return true;
+        }
+        if (entity instanceof IronGolem) {
+            info.add(((IronGolem) entity).isPlayerCreated());
+            return true;
+        }
+        if (entity instanceof Cat) {
+            Cat cat = (Cat) entity;
+            info.add(BukkitAdapter.ADAPTER.getRegistryKey(cat.getCatType()));
+            info.add(cat.getCollarColor());
+            info.add(cat.isSitting());
+            return true;
+        }
+        if (entity instanceof Fox) {
+            Fox fox = (Fox) entity;
+            info.add(fox.getFoxType());
+            info.add(fox.isSitting());
+            return true;
+        }
+        if (entity instanceof Panda) {
+            Panda panda = (Panda) entity;
+            info.add(panda.getMainGene());
+            info.add(panda.getHiddenGene());
+            return true;
+        }
+        if (entity instanceof Pig) {
+            info.add(((Pig) entity).hasSaddle());
+            BukkitAdapter.ADAPTER.getEntityMeta(entity, info);
+            PaperAdapter.ADAPTER.getEntityMeta(entity, info);
+            return true;
+        }
+        if (entity instanceof Sheep) {
+            Sheep sheep = (Sheep) entity;
+            info.add(sheep.isSheared());
+            info.add(sheep.getColor());
+            return true;
+        }
+        return false;
+    }
 
-            Queue.queueEntityKill(user, entity.getLocation(), data, entity.getType());
+    private static boolean serializeVariantEntityInfo(LivingEntity entity, List<Object> info) {
+        if (entity instanceof MushroomCow) {
+            info.add(((MushroomCow) entity).getVariant());
+            return true;
+        }
+        if (entity instanceof Skeleton) {
+            info.add(null);
+            return true;
+        }
+        if (entity instanceof Slime) {
+            info.add(((Slime) entity).getSize());
+            return true;
+        }
+        if (entity instanceof Parrot) {
+            info.add(((Parrot) entity).getVariant());
+            return true;
+        }
+        if (entity instanceof TropicalFish) {
+            TropicalFish tropicalFish = (TropicalFish) entity;
+            info.add(tropicalFish.getBodyColor());
+            info.add(tropicalFish.getPattern());
+            info.add(tropicalFish.getPatternColor());
+            return true;
+        }
+        if (entity instanceof Phantom) {
+            info.add(((Phantom) entity).getSize());
+            return true;
+        }
+        if (entity instanceof AbstractVillager) {
+            serializeVillagerEntityInfo((AbstractVillager) entity, info);
+            return true;
+        }
+        if (entity instanceof Raider) {
+            info.add(((Raider) entity).isPatrolLeader());
+            if (entity instanceof Spellcaster) {
+                info.add(((Spellcaster) entity).getSpell());
+            }
+            return true;
+        }
+        if (entity instanceof Wolf) {
+            Wolf wolf = (Wolf) entity;
+            info.add(wolf.isSitting());
+            info.add(wolf.getCollarColor());
+            BukkitAdapter.ADAPTER.getWolfVariant(wolf, info);
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean serializeUndeadAndMountInfo(LivingEntity entity, List<Object> info) {
+        if (entity instanceof ZombieVillager) {
+            ZombieVillager zombieVillager = (ZombieVillager) entity;
+            info.add(zombieVillager.isBaby());
+            info.add(BukkitAdapter.ADAPTER.getRegistryKey(zombieVillager.getVillagerProfession()));
+            return true;
+        }
+        if (entity instanceof Zombie) {
+            info.add(((Zombie) entity).isBaby());
+            info.add(null);
+            info.add(null);
+            return true;
+        }
+        if (entity instanceof AbstractHorse) {
+            serializeHorseEntityInfo((AbstractHorse) entity, info);
+            return true;
+        }
+        if (entity instanceof Bee) {
+            Bee bee = (Bee) entity;
+            info.add(bee.getAnger());
+            info.add(bee.hasNectar());
+            info.add(bee.hasStung());
+            return true;
+        }
+        if (entity instanceof Piglin) {
+            info.add(((Piglin) entity).isBaby());
+            return true;
+        }
+        if (entity instanceof Zoglin) {
+            info.add(((Zoglin) entity).isBaby());
+            return true;
+        }
+        return false;
+    }
+
+    private static void serializeVillagerEntityInfo(AbstractVillager abstractVillager, List<Object> info) {
+        List<Object> recipes = new ArrayList<>();
+        for (MerchantRecipe merchantRecipe : abstractVillager.getRecipes()) {
+            recipes.add(serializeMerchantRecipe(merchantRecipe));
+        }
+        if (abstractVillager instanceof Villager) {
+            Villager villager = (Villager) abstractVillager;
+            info.add(BukkitAdapter.ADAPTER.getRegistryKey(villager.getProfession()));
+            info.add(BukkitAdapter.ADAPTER.getRegistryKey(villager.getVillagerType()));
+            info.add(recipes);
+            info.add(villager.getVillagerLevel());
+            info.add(villager.getVillagerExperience());
+            info.add(serializeVillagerMemories(villager));
+            info.add(PaperAdapter.ADAPTER.getVillagerReputations(villager));
+            info.add(PaperAdapter.ADAPTER.getVillagerRestocksToday(villager));
+            info.add(PaperAdapter.ADAPTER.getVillagerGossipDecayTime(villager));
+            return;
+        }
+        info.add(null);
+        info.add(null);
+        info.add(recipes);
+    }
+
+    private static List<Object> serializeMerchantRecipe(MerchantRecipe merchantRecipe) {
+        List<Object> recipe = new ArrayList<>();
+        List<Object> ingredients = new ArrayList<>();
+        recipe.add(serializeRecipeItem(merchantRecipe.getResult()));
+        recipe.add(merchantRecipe.getUses());
+        recipe.add(merchantRecipe.getMaxUses());
+        recipe.add(merchantRecipe.hasExperienceReward());
+        for (ItemStack ingredient : merchantRecipe.getIngredients()) {
+            ingredients.add(serializeRecipeItem(ingredient));
+        }
+        recipe.add(ingredients);
+        recipe.add(merchantRecipe.getVillagerExperience());
+        recipe.add(merchantRecipe.getPriceMultiplier());
+        BukkitAdapter.ADAPTER.addMerchantRecipeMeta(merchantRecipe, recipe);
+        PaperAdapter.ADAPTER.addMerchantRecipeMeta(merchantRecipe, recipe);
+        return recipe;
+    }
+
+    private static List<Object> serializeRecipeItem(ItemStack source) {
+        List<Object> itemMap = new ArrayList<>();
+        ItemStack item = source.clone();
+        List<List<Map<String, Object>>> metadata = ItemMetaHandler.serialize(item, item.getType(), null, 0);
+        try {
+            if (item.hasItemMeta() && item.getItemMeta() != null) {
+                item.setItemMeta(null);
+            }
+        }
+        catch (Exception ignored) {
+            // Ignore meta reset failures on custom item implementations
+        }
+        itemMap.add(item.serialize());
+        itemMap.add(metadata);
+        return itemMap;
+    }
+
+    private static void serializeHorseEntityInfo(AbstractHorse abstractHorse, List<Object> info) {
+        info.add(null);
+        info.add(null);
+        info.add(abstractHorse.getDomestication());
+        info.add(abstractHorse.getJumpStrength());
+        info.add(abstractHorse.getMaxDomestication());
+        info.add(null);
+        Map<String, Object> saddle = ItemUtils.serializeItemStack(abstractHorse.getInventory().getSaddle(), null, 0);
+        Object serializedSaddle = saddle.isEmpty() ? null : saddle;
+        info.add(abstractHorse instanceof Horse ? null : serializedSaddle);
+
+        if (abstractHorse instanceof Horse) {
+            Horse horse = (Horse) abstractHorse;
+            info.add(null);
+            info.add(serializedSaddle);
+            info.add(horse.getColor());
+            info.add(horse.getStyle());
+            Map<String, Object> armor = ItemUtils.serializeItemStack(horse.getInventory().getArmor(), null, 0);
+            info.add(armor.isEmpty() ? null : armor);
+        }
+        else if (abstractHorse instanceof ChestedHorse) {
+            ChestedHorse chestedHorse = (ChestedHorse) abstractHorse;
+            info.add(chestedHorse.isCarryingChest());
+            if (abstractHorse instanceof Llama) {
+                Llama llama = (Llama) abstractHorse;
+                Map<String, Object> decor = ItemUtils.serializeItemStack(llama.getInventory().getDecor(), null, 0);
+                info.add(decor.isEmpty() ? null : decor);
+                info.add(llama.getColor());
+            }
         }
     }
 
@@ -503,11 +569,9 @@ public final class EntityDeathListener implements Listener {
 
         // Fall back to Minecraft's CombatTracker killer for indirect player deaths
         // (Fire Aspect / fire, lava, knockback fall, void, bed/respawn anchor explosions, etc.).
-        if (FarmControlConfig.active().isIndirectPlayerAttribution()) {
-            Player killer = entity == null ? null : entity.getKiller();
-            if (killer != null && killer.getName() != null && !killer.getName().isEmpty()) {
-                return killer.getName();
-            }
+        String indirectKiller = getIndirectKillerName(entity);
+        if (indirectKiller != null) {
+            return indirectKiller;
         }
 
         DamageCause cause = damage == null ? null : damage.getCause();
@@ -515,8 +579,7 @@ public final class EntityDeathListener implements Listener {
             return null;
         }
 
-        boolean protectedEntity = entity != null && (entity.getCustomName() != null || FarmControlEngine.isProtectedEntity(entity, FarmControlConfig.active()));
-        boolean skipGeneric = config.SKIP_GENERIC_DATA && !protectedEntity && (entity instanceof Zombie || entity instanceof AbstractSkeleton);
+        boolean skipGeneric = shouldSkipGenericDeathData(entity, config);
         switch (cause) {
             case FIRE:
                 return "#fire";
@@ -532,6 +595,28 @@ public final class EntityDeathListener implements Listener {
                 String causeName = cause.name();
                 return skipGeneric && causeName.contains("_") ? null : "#" + causeName.toLowerCase(Locale.ROOT);
         }
+    }
+
+    private static String getIndirectKillerName(LivingEntity entity) {
+        if (!FarmControlConfig.active().isIndirectPlayerAttribution() || entity == null) {
+            return null;
+        }
+        Player killer = entity.getKiller();
+        if (killer == null) {
+            return null;
+        }
+        String name = killer.getName();
+        return (name == null || name.isEmpty()) ? null : name;
+    }
+
+    private static boolean shouldSkipGenericDeathData(LivingEntity entity, Config config) {
+        if (!config.SKIP_GENERIC_DATA) {
+            return false;
+        }
+        if (!(entity instanceof Zombie || entity instanceof AbstractSkeleton)) {
+            return false;
+        }
+        return entity.getCustomName() == null && !FarmControlEngine.isProtectedEntity(entity, FarmControlConfig.active());
     }
 
     private static List<Object> serializeVillagerMemories(Villager villager) {

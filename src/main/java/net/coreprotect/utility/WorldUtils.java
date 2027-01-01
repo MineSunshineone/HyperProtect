@@ -77,74 +77,74 @@ public class WorldUtils {
             return -1;
         }
 
-        int id = -1;
         try {
             // Parse wid:# parameter used internally for /co tp click events
             if (name.startsWith("wid:")) {
-                String nameWid = name.substring("wid:".length());
-                if (!isAsciiDigits(nameWid)) {
-                    return -1;
-                }
-                int wid;
-                try {
-                    wid = Integer.parseInt(nameWid);
-                }
-                catch (NumberFormatException e) {
-                    return -1;
-                }
-                String resolved = getWorldName(wid);
-                if (resolved.isEmpty()) {
-                    return -1;
-                }
-                Server server = Bukkit.getServer();
-                if (server == null) {
-                    return -1;
-                }
-                for (World world : server.getWorlds()) {
-                    if (resolved.equals(world.getName())) {
-                        return wid;
-                    }
-                }
-                return -1;
+                return matchWorldByWid(name.substring("wid:".length()));
             }
 
             // Determine closest match on world name
-            String result = "";
-            name = name.replaceFirst("#", "").toLowerCase(java.util.Locale.ROOT).trim();
-            if (name.isEmpty()) {
+            String normalizedName = name.replaceFirst("#", "").toLowerCase(java.util.Locale.ROOT).trim();
+            if (normalizedName.isEmpty()) {
                 return -1;
             }
 
-            Server server = Bukkit.getServer();
-            if (server == null) {
+            String matchedName = findClosestLoadedWorldName(normalizedName);
+            if (matchedName.isEmpty()) {
                 return -1;
             }
-            for (World world : server.getWorlds()) {
-                String worldName = world.getName();
-                if (worldName.toLowerCase(java.util.Locale.ROOT).equals(name)) {
-                    result = world.getName();
-                    break;
-                }
-                else if (worldName.toLowerCase(java.util.Locale.ROOT).endsWith(name)) {
-                    result = world.getName();
-                }
-                else if (worldName.toLowerCase(java.util.Locale.ROOT).replaceAll("[^a-zA-Z0-9]", "").endsWith(name)) {
-                    result = world.getName();
-                }
+            if (CoreProtectRuntime.hasBoundActiveRuntime() && !CoreProtectRuntime.active().isReadyForCommand()) {
+                return ConfigHandler.worlds.getOrDefault(matchedName, -1);
             }
-
-            if (result.length() > 0) {
-                if (CoreProtectRuntime.hasBoundActiveRuntime() && !CoreProtectRuntime.active().isReadyForCommand()) {
-                    return ConfigHandler.worlds.getOrDefault(result, -1);
-                }
-                id = getWorldId(result);
-            }
+            return getWorldId(matchedName);
         }
         catch (Exception e) {
             ErrorReporter.report(e);
+            return -1;
         }
+    }
 
-        return id;
+    private static int matchWorldByWid(String nameWid) {
+        if (!isAsciiDigits(nameWid)) {
+            return -1;
+        }
+        int wid;
+        try {
+            wid = Integer.parseInt(nameWid);
+        }
+        catch (NumberFormatException e) {
+            return -1;
+        }
+        String resolved = getWorldName(wid);
+        Server server = resolved.isEmpty() ? null : Bukkit.getServer();
+        if (server == null) {
+            return -1;
+        }
+        for (World world : server.getWorlds()) {
+            if (resolved.equals(world.getName())) {
+                return wid;
+            }
+        }
+        return -1;
+    }
+
+    private static String findClosestLoadedWorldName(String normalizedTarget) {
+        Server server = Bukkit.getServer();
+        if (server == null) {
+            return "";
+        }
+        String result = "";
+        for (World world : server.getWorlds()) {
+            String worldName = world.getName();
+            String lowerName = worldName.toLowerCase(java.util.Locale.ROOT);
+            if (lowerName.equals(normalizedTarget)) {
+                return worldName;
+            }
+            if (lowerName.endsWith(normalizedTarget) || lowerName.replaceAll("[^a-zA-Z0-9]", "").endsWith(normalizedTarget)) {
+                result = worldName;
+            }
+        }
+        return result;
     }
 
     private static boolean isAsciiDigits(String value) {

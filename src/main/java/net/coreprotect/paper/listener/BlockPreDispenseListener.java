@@ -41,83 +41,96 @@ public final class BlockPreDispenseListener extends Queue implements Listener {
         }
 
         BlockData blockData = block.getBlockData();
-        if (blockData instanceof Dispenser) {
-            boolean isDropper = block.getType() == Material.DROPPER;
-            if (!useForDroppers && isDropper) {
-                useForDroppers = true;
-            }
+        if (!(blockData instanceof Dispenser)) {
+            return;
+        }
 
-            if (!config.CONTAINER_TRANSACTIONS) {
-                return;
-            }
-            // Fix B2: respect dispensers: false and fine-grained dispenser-container / hopper-container-transfer switches
-            FarmControlConfig farmConfig = FarmControlConfig.active();
-            if (isDropper) {
-                if (!config.HOPPER_TRANSACTIONS || !farmConfig.isHopperContainerTransfer()) {
-                    return;
-                }
-            }
-            else {
-                if (!config.DISPENSERS || !farmConfig.isDispenserContainer()) {
-                    return;
-                }
-            }
+        boolean isDropper = block.getType() == Material.DROPPER;
+        if (!useForDroppers && isDropper) {
+            useForDroppers = true;
+        }
 
-            // Safeguard against null items
-            ItemStack item = event.getItemStack();
-            if (item == null) {
-                return;
-            }
+        if (!isTransactionLoggingEnabled(config, isDropper)) {
+            return;
+        }
 
-            if (config.DUPLICATE_SUPPRESSION) {
-                String worldUid = HopperTransactionUtils.getWorldUidString(world);
-                String locationKey = new StringBuilder(worldUid.length() + 24)
-                        .append(worldUid).append('.')
-                        .append(block.getX()).append('.')
-                        .append(block.getY()).append('.')
-                        .append(block.getZ())
-                        .toString();
-                String eventKey = event.getSlot() + "." + item.getType().name() + ":" + item.getAmount();
+        // Safeguard against null items
+        ItemStack item = event.getItemStack();
+        if (item == null) {
+            return;
+        }
 
-                if (item.hasItemMeta()) {
-                    try {
-                        eventKey += ":" + item.getItemMeta().hashCode();
-                    }
-                    catch (Exception e) {
-                    }
-                }
+        if (shouldSuppressDuplicateDispense(block, world, config, event.getSlot(), item)) {
+            return;
+        }
 
-                ConcurrentHashMap<String, Long> locationMap = ConfigHandler.dispenserNoChange.get(locationKey);
-                Long lastNoChangeTime = locationMap != null ? locationMap.get(eventKey) : null;
+        // Process the inventory transaction
+        String user = isDropper ? "#dropper" : "#dispenser";
+        BlockState blockState = PaperAdapter.ADAPTER.getBlockState(block, false);
+        ItemStack[] inventory = ((InventoryHolder) blockState).getInventory().getStorageContents();
+        InventoryChangeListener.inventoryTransaction(user, blockState, inventory);
+    }
 
-                long currentTime = System.currentTimeMillis();
-                if (lastNoChangeTime != null && (currentTime - lastNoChangeTime) < CACHE_EXPIRY_TIME) {
-                    locationMap.put(eventKey, currentTime);
-                    return;
-                }
+    private static boolean isTransactionLoggingEnabled(Config config, boolean isDropper) {
+        if (!config.CONTAINER_TRANSACTIONS) {
+            return false;
+        }
+        // Fix B2: respect dispensers: false and fine-grained dispenser-container / hopper-container-transfer switches
+        FarmControlConfig farmConfig = FarmControlConfig.active();
+        if (isDropper) {
+            return config.HOPPER_TRANSACTIONS && farmConfig.isHopperContainerTransfer();
+        }
+        return config.DISPENSERS && farmConfig.isDispenserContainer();
+    }
 
-                if (locationMap != null) {
-                    ConfigHandler.dispenserNoChange.remove(locationKey);
-                }
-                ConfigHandler.dispenserPending.put(locationKey, new Object[] { eventKey, currentTime, event.getSlot(), item.clone() });
-            }
-            else if (!ConfigHandler.dispenserNoChange.isEmpty() || !ConfigHandler.dispenserPending.isEmpty()) {
-                String worldUid = HopperTransactionUtils.getWorldUidString(world);
-                String locationKey = new StringBuilder(worldUid.length() + 24)
-                        .append(worldUid).append('.')
-                        .append(block.getX()).append('.')
-                        .append(block.getY()).append('.')
-                        .append(block.getZ())
-                        .toString();
+    private static boolean shouldSuppressDuplicateDispense(Block block, World world, Config config, int slot, ItemStack item) {
+        if (!config.DUPLICATE_SUPPRESSION) {
+            if (!ConfigHandler.dispenserNoChange.isEmpty() || !ConfigHandler.dispenserPending.isEmpty()) {
+                String locationKey = buildLocationKey(world, block);
                 ConfigHandler.dispenserNoChange.remove(locationKey);
                 ConfigHandler.dispenserPending.remove(locationKey);
             }
-
-            // Process the inventory transaction
-            String user = isDropper ? "#dropper" : "#dispenser";
-            BlockState blockState = PaperAdapter.ADAPTER.getBlockState(block, false);
-            ItemStack[] inventory = ((InventoryHolder) blockState).getInventory().getStorageContents();
-            InventoryChangeListener.inventoryTransaction(user, blockState, inventory);
+            return false;
         }
+
+        String locationKey = buildLocationKey(world, block);
+        String eventKey = buildEventKey(slot, item);
+        ConcurrentHashMap<String, Long> locationMap = ConfigHandler.dispenserNoChange.get(locationKey);
+        Long lastNoChangeTime = locationMap != null ? locationMap.get(eventKey) : null;
+
+        long currentTime = System.currentTimeMillis();
+        if (lastNoChangeTime != null && (currentTime - lastNoChangeTime) < CACHE_EXPIRY_TIME) {
+            locationMap.put(eventKey, currentTime);
+            return true;
+        }
+
+        if (locationMap != null) {
+            ConfigHandler.dispenserNoChange.remove(locationKey);
+        }
+        ConfigHandler.dispenserPending.put(locationKey, new Object[] { eventKey, currentTime, slot, item.clone() });
+        return false;
+    }
+
+    private static String buildLocationKey(World world, Block block) {
+        String worldUid = HopperTransactionUtils.getWorldUidString(world);
+        return new StringBuilder(worldUid.length() + 24)
+                .append(worldUid).append('.')
+                .append(block.getX()).append('.')
+                .append(block.getY()).append('.')
+                .append(block.getZ())
+                .toString();
+    }
+
+    private static String buildEventKey(int slot, ItemStack item) {
+        String eventKey = slot + "." + item.getType().name() + ":" + item.getAmount();
+        if (item.hasItemMeta()) {
+            try {
+                eventKey += ":" + item.getItemMeta().hashCode();
+            }
+            catch (Exception ignored) {
+                // Best-effort ItemMeta hash differentiation for duplicate suppression.
+            }
+        }
+        return eventKey;
     }
 }

@@ -54,6 +54,19 @@ public final class BlockExplodeListener extends Queue implements Listener {
     }
 
     public static void processBlockExplode(String user, World world, List<Block> blockList, UUID witherUuid) {
+        HashMap<Long, Block> blockMap = collectExplodedBlocks(user, world, blockList, witherUuid);
+        if (blockMap.isEmpty()) {
+            return;
+        }
+        if (Config.getConfig(world).NATURAL_BREAK) {
+            expandNaturalBreakAttachments(user, world, blockMap);
+        }
+        for (Block block : blockMap.values()) {
+            logExplodedBlock(user, world, block);
+        }
+    }
+
+    private static HashMap<Long, Block> collectExplodedBlocks(String user, World world, List<Block> blockList, UUID witherUuid) {
         HashMap<Long, Block> blockMap = new HashMap<>();
         boolean witherExplode = "#wither".equals(user);
         FarmControlEngine farmEngine = witherExplode ? FarmControlEngine.active() : null;
@@ -63,112 +76,145 @@ public final class BlockExplodeListener extends Queue implements Listener {
             if (!WorldUtils.ownsBlock(world, block.getX(), block.getZ())) {
                 continue;
             }
-            if (witherExplode && farmEngine.evaluateBlockEvent(
-                    FarmControlConfig.RuleId.WITHER_CAGE, user, worldName,
-                    block.getX(), block.getY(), block.getZ(), block.getType(),
-                    CraftEngineBridge.getCustomBlockStateString(block), witherUuid) != FarmControlEngine.Decision.ALLOW) {
+            if (witherExplode && isSuppressedWitherBlock(farmEngine, user, worldName, block, witherUuid)) {
                 continue;
             }
             blockMap.put(positionKey(block.getX(), block.getY(), block.getZ()), block);
         }
-        if (blockMap.isEmpty()) {
-            return;
+        return blockMap;
+    }
+
+    private static boolean isSuppressedWitherBlock(FarmControlEngine farmEngine, String user, String worldName, Block block, UUID witherUuid) {
+        return farmEngine.evaluateBlockEvent(
+                FarmControlConfig.RuleId.WITHER_CAGE, user, worldName,
+                block.getX(), block.getY(), block.getZ(), block.getType(),
+                CraftEngineBridge.getCustomBlockStateString(block), witherUuid) != FarmControlEngine.Decision.ALLOW;
+    }
+
+    private static void expandNaturalBreakAttachments(String user, World world, Map<Long, Block> blockMap) {
+        int worldMaxHeight = world.getMaxHeight();
+        int worldMinHeight = BukkitAdapter.ADAPTER.getMinHeight(world);
+        for (Block block : new ArrayList<>(blockMap.values())) {
+            scanAdjacentAttachments(user, world, blockMap, block, worldMinHeight, worldMaxHeight);
         }
+    }
 
-        if (Config.getConfig(world).NATURAL_BREAK) {
-            int worldMaxHeight = world.getMaxHeight();
-            int worldMinHeight = BukkitAdapter.ADAPTER.getMinHeight(world);
-            for (Block block : new ArrayList<>(blockMap.values())) {
-                int x = block.getX();
-                int y = block.getY();
-                int z = block.getZ();
-
-                for (int offset = 0; offset < SCAN_OFFSETS.length; offset += 3) {
-                    int scan = offset / 3 + 1;
-                    int scanY = y + SCAN_OFFSETS[offset + 1];
-                    if (scanY < worldMinHeight || scanY >= worldMaxHeight) {
-                        continue;
-                    }
-
-                    int scanX = x + SCAN_OFFSETS[offset];
-                    int scanZ = z + SCAN_OFFSETS[offset + 2];
-                    long key = positionKey(scanX, scanY, scanZ);
-                    if (blockMap.containsKey(key) || !WorldUtils.ownsBlock(world, scanX, scanZ)) {
-                        continue;
-                    }
-
-                    Block scanBlock = world.getBlockAt(scanX, scanY, scanZ);
-                    Material scanType = scanBlock.getType();
-                    if (scanType == Material.SCAFFOLDING) {
-                        if (scan == BlockUtil.TOP || (scan < BlockUtil.TOP && block.getType() == Material.SCAFFOLDING)) {
-                            BlockFadeListener.trackScaffoldingBreak(user, world, scanX, scanY, scanZ);
-                        }
-                        continue;
-                    }
-                    if (!tracksAttachment(scanType, scan) && !followsColumn(block.getType(), scanType, scan)) {
-                        continue;
-                    }
-
-                    BlockData blockData = scanBlock.getBlockData();
-                    if (scanType == Material.PISTON_HEAD && block.getType() != Material.PISTON && block.getType() != Material.STICKY_PISTON) {
-                        continue;
-                    }
-                    if (!BlockBreakListener.isAttached(block, scanBlock, blockData, scan) || !allFacesLoseSupport(blockMap, scanBlock, blockData)) {
-                        continue;
-                    }
-                    blockMap.put(key, scanBlock);
-                    if (extendsColumn(scanType, scan)) {
-                        appendColumn(blockMap, scanBlock, scan, worldMinHeight, worldMaxHeight);
-                    }
-
-                    if (blockData instanceof Bisected && !BukkitAdapter.ADAPTER.isSingleBlockPitcherCrop(blockData)) {
-                        Half half = ((Bisected) blockData).getHalf();
-                        int bisectY = half == Half.TOP ? scanY - 1 : scanY + 1;
-                        long bisectKey = positionKey(scanX, bisectY, scanZ);
-                        if (bisectY >= worldMinHeight && bisectY < worldMaxHeight && !blockMap.containsKey(bisectKey)) {
-                            Block partner = world.getBlockAt(scanX, bisectY, scanZ);
-                            BlockData partnerData = partner.getType() == scanType ? partner.getBlockData() : null;
-                            if (partnerData instanceof Bisected && ((Bisected) partnerData).getHalf() != half) {
-                                blockMap.put(bisectKey, partner);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        for (Map.Entry<Long, Block> entry : blockMap.entrySet()) {
-            Block block = entry.getValue();
-            Material blockType = block.getType();
-            BlockState blockState = block.getState();
-            String customBlockState = CraftEngineBridge.getCustomBlockStateString(block);
-            if (customBlockState != null) {
-                if (Config.getConfig(world).CONTAINER_TRANSACTIONS) {
-                    ItemStack[] ceContents = CraftEngineBridge.getCustomBlockStorageContents(block);
-                    if (ceContents != null) {
-                        for (ItemStack stack : ceContents) {
-                            if (stack != null && !BlockUtils.isAir(stack.getType()) && stack.getAmount() > 0) {
-                                InventoryChangeListener.queueContainerBreak(user, block.getLocation(), Material.CHEST, ceContents);
-                                break;
-                            }
-                        }
-                    }
-                }
-                Queue.queueBlockBreak(user, blockState, null, customBlockState, 0);
+    private static void scanAdjacentAttachments(String user, World world, Map<Long, Block> blockMap, Block block,
+            int worldMinHeight, int worldMaxHeight) {
+        int x = block.getX();
+        int y = block.getY();
+        int z = block.getZ();
+        for (int offset = 0; offset < SCAN_OFFSETS.length; offset += 3) {
+            int scan = offset / 3 + 1;
+            int scanY = y + SCAN_OFFSETS[offset + 1];
+            if (scanY < worldMinHeight || scanY >= worldMaxHeight) {
                 continue;
             }
-            if (blockState instanceof Sign && Config.getConfig(world).SIGN_TEXT) {
-                try {
-                    Queue.queueSignText(user, blockState.getLocation(), SignActions.BREAK, SignState.capture((Sign) blockState), true, 5);
-                }
-                catch (Exception e) {
-                    ErrorReporter.report(e);
-                }
-            }
-
-            Database.containerBreakCheck(user, blockType, block, null, block.getLocation());
-            Queue.queueBlockBreak(user, blockState, blockType, blockState.getBlockData().getAsString(), 0);
+            int scanX = x + SCAN_OFFSETS[offset];
+            int scanZ = z + SCAN_OFFSETS[offset + 2];
+            processAdjacentCandidate(user, world, blockMap, block, scan, scanX, scanY, scanZ, worldMinHeight, worldMaxHeight);
         }
+    }
+
+    private static void processAdjacentCandidate(String user, World world, Map<Long, Block> blockMap, Block block,
+            int scan, int scanX, int scanY, int scanZ, int worldMinHeight, int worldMaxHeight) {
+        long key = positionKey(scanX, scanY, scanZ);
+        if (blockMap.containsKey(key) || !WorldUtils.ownsBlock(world, scanX, scanZ)) {
+            return;
+        }
+        Block scanBlock = world.getBlockAt(scanX, scanY, scanZ);
+        Material scanType = scanBlock.getType();
+        if (scanType == Material.SCAFFOLDING) {
+            trackScaffoldingExplosion(user, world, block, scan, scanX, scanY, scanZ);
+            return;
+        }
+        if (!tracksAttachment(scanType, scan) && !followsColumn(block.getType(), scanType, scan)) {
+            return;
+        }
+        BlockData blockData = scanBlock.getBlockData();
+        if (!isAttachedExplosionBreak(blockMap, block, scanBlock, scanType, blockData, scan)) {
+            return;
+        }
+        blockMap.put(key, scanBlock);
+        if (extendsColumn(scanType, scan)) {
+            appendColumn(blockMap, scanBlock, scan, worldMinHeight, worldMaxHeight);
+        }
+        appendBisectedPartner(world, blockMap, blockData, scanType, scanX, scanY, scanZ, worldMinHeight, worldMaxHeight);
+    }
+
+    private static void trackScaffoldingExplosion(String user, World world, Block supportBlock, int scan, int scanX, int scanY, int scanZ) {
+        if (scan == BlockUtil.TOP || (scan < BlockUtil.TOP && supportBlock.getType() == Material.SCAFFOLDING)) {
+            BlockFadeListener.trackScaffoldingBreak(user, world, scanX, scanY, scanZ);
+        }
+    }
+
+    private static boolean isAttachedExplosionBreak(Map<Long, Block> blockMap, Block block, Block scanBlock,
+            Material scanType, BlockData blockData, int scan) {
+        if (scanType == Material.PISTON_HEAD && block.getType() != Material.PISTON && block.getType() != Material.STICKY_PISTON) {
+            return false;
+        }
+        return BlockBreakListener.isAttached(block, scanBlock, blockData, scan)
+                && allFacesLoseSupport(blockMap, scanBlock, blockData);
+    }
+
+    private static void appendBisectedPartner(World world, Map<Long, Block> blockMap, BlockData blockData, Material scanType,
+            int scanX, int scanY, int scanZ, int worldMinHeight, int worldMaxHeight) {
+        if (!(blockData instanceof Bisected bisected) || BukkitAdapter.ADAPTER.isSingleBlockPitcherCrop(blockData)) {
+            return;
+        }
+        Half half = bisected.getHalf();
+        int bisectY = half == Half.TOP ? scanY - 1 : scanY + 1;
+        long bisectKey = positionKey(scanX, bisectY, scanZ);
+        if (bisectY < worldMinHeight || bisectY >= worldMaxHeight || blockMap.containsKey(bisectKey)) {
+            return;
+        }
+        Block partner = world.getBlockAt(scanX, bisectY, scanZ);
+        BlockData partnerData = partner.getType() == scanType ? partner.getBlockData() : null;
+        if (partnerData instanceof Bisected partnerBisected && partnerBisected.getHalf() != half) {
+            blockMap.put(bisectKey, partner);
+        }
+    }
+
+    private static void logExplodedBlock(String user, World world, Block block) {
+        Material blockType = block.getType();
+        BlockState blockState = block.getState();
+        String customBlockState = CraftEngineBridge.getCustomBlockStateString(block);
+        if (customBlockState != null) {
+            logCustomExplodedBlock(user, world, block, blockState, customBlockState);
+            return;
+        }
+        if (blockState instanceof Sign sign && Config.getConfig(world).SIGN_TEXT) {
+            try {
+                Queue.queueSignText(user, blockState.getLocation(), SignActions.BREAK, SignState.capture(sign), true, 5);
+            }
+            catch (Exception e) {
+                ErrorReporter.report(e);
+            }
+        }
+        Database.containerBreakCheck(user, blockType, block, null, block.getLocation());
+        Queue.queueBlockBreak(user, blockState, blockType, blockState.getBlockData().getAsString(), 0);
+    }
+
+    private static void logCustomExplodedBlock(String user, World world, Block block, BlockState blockState, String customBlockState) {
+        if (Config.getConfig(world).CONTAINER_TRANSACTIONS) {
+            ItemStack[] ceContents = CraftEngineBridge.getCustomBlockStorageContents(block);
+            if (hasNonEmptyStack(ceContents)) {
+                InventoryChangeListener.queueContainerBreak(user, block.getLocation(), Material.CHEST, ceContents);
+            }
+        }
+        Queue.queueBlockBreak(user, blockState, null, customBlockState, 0);
+    }
+
+    private static boolean hasNonEmptyStack(ItemStack[] stacks) {
+        if (stacks == null) {
+            return false;
+        }
+        for (ItemStack stack : stacks) {
+            if (stack != null && !BlockUtils.isAir(stack.getType()) && stack.getAmount() > 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean allFacesLoseSupport(Map<Long, Block> blockMap, Block block, BlockData data) {
@@ -284,6 +330,13 @@ public final class BlockExplodeListener extends Queue implements Listener {
         if (!Config.getConfig(world).EXPLOSIONS || !BukkitAdapter.ADAPTER.shouldLogExplosion(event)) {
             return;
         }
+        BlockState explodedState = resolveExplodedBlockState(event, world);
+        String user = resolveExplosionUser(explodedState);
+        logPreRemovedExplodedOrigin(event, user, explodedState);
+        processBlockExplode(user, world, event.blockList());
+    }
+
+    private static BlockState resolveExplodedBlockState(BlockExplodeEvent event, World world) {
         BlockState explodedState;
         try {
             explodedState = event.getExplodedBlockState();
@@ -296,44 +349,55 @@ public final class BlockExplodeListener extends Queue implements Listener {
             DetonatorKey key = new DetonatorKey(world.getUID(), origin.getX(), origin.getY(), origin.getZ(), Material.RESPAWN_ANCHOR);
             Detonator cached = BLOCK_DETONATORS.getIfPresent(key);
             if (cached != null && cached.tick() == world.getGameTime()) {
-                explodedState = cached.anchor();
+                return cached.anchor();
             }
         }
-        Material eventMaterial = explodedState == null ? null : explodedState.getType();
+        return explodedState;
+    }
+
+    private static String resolveExplosionUser(BlockState explodedState) {
         String detonator = consumeBlockDetonator(explodedState);
         String user = shouldAttributeExplosionToPlayer() ? detonator : null;
-        if (user == null || user.isEmpty()) {
-            user = "#explosion";
-            if (eventMaterial != null && !BlockUtils.isAir(eventMaterial)) {
-                String name = eventMaterial.name().toLowerCase(Locale.ROOT);
-                if (eventMaterial == Material.RESPAWN_ANCHOR) {
-                    user = "#respawn_anchor";
-                }
-                else if (name.endsWith("_bed")) {
-                    user = "#bed";
-                }
-            }
+        if (user != null && !user.isEmpty()) {
+            return user;
         }
+        Material eventMaterial = explodedState == null ? null : explodedState.getType();
+        if (eventMaterial == null || BlockUtils.isAir(eventMaterial)) {
+            return "#explosion";
+        }
+        if (eventMaterial == Material.RESPAWN_ANCHOR) {
+            return "#respawn_anchor";
+        }
+        if (eventMaterial.name().toLowerCase(Locale.ROOT).endsWith("_bed")) {
+            return "#bed";
+        }
+        return "#explosion";
+    }
+
+    private static void logPreRemovedExplodedOrigin(BlockExplodeEvent event, String user, BlockState explodedState) {
         // Vanilla removes the exploded Bed / Respawn Anchor before firing BlockExplodeEvent,
         // so log its pre-explosion BlockState if it is not already present in blockList().
         try {
-            if (explodedState != null && !BlockUtils.isAir(explodedState.getType())) {
-                Block explodedBlock = event.getBlock();
-                boolean alreadyInList = false;
-                for (Block b : event.blockList()) {
-                    if (b.getX() == explodedBlock.getX() && b.getY() == explodedBlock.getY() && b.getZ() == explodedBlock.getZ()) {
-                        alreadyInList = true;
-                        break;
-                    }
-                }
-                if (!alreadyInList) {
-                    Queue.queueBlockBreak(user, explodedState, explodedState.getType(), explodedState.getBlockData().getAsString(), 0);
-                }
+            if (explodedState != null && !BlockUtils.isAir(explodedState.getType())
+                    && !containsBlockAtOrigin(event.blockList(), event.getBlock())) {
+                Queue.queueBlockBreak(user, explodedState, explodedState.getType(), explodedState.getBlockData().getAsString(), 0);
             }
         }
         catch (NoSuchMethodError | UnsupportedOperationException ignored) {
+            // Older server implementations may not support pre-explosion BlockState inspection
         }
-        processBlockExplode(user, world, event.blockList());
+    }
+
+    private static boolean containsBlockAtOrigin(List<Block> blocks, Block origin) {
+        int ox = origin.getX();
+        int oy = origin.getY();
+        int oz = origin.getZ();
+        for (Block b : blocks) {
+            if (b.getX() == ox && b.getY() == oy && b.getZ() == oz) {
+                return true;
+            }
+        }
+        return false;
     }
 
 }
