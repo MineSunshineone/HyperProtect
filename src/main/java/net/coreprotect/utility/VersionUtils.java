@@ -238,52 +238,42 @@ public class VersionUtils {
     }
 
     private static boolean validWorldEditVersion(String version) {
-        boolean validVersion = true;
         try {
             if (version.contains(";") || version.contains("+")) {
-                if (version.contains("-beta-")) {
-                    version = version.split(";")[0];
-                    version = version.split("-beta-")[1];
-                    long value = Long.parseLong(version.replaceAll("[^0-9]", ""));
-                    if (value < 6) {
-                        validVersion = false;
-                    }
-                }
-                else {
-                    if (version.contains("+")) {
-                        version = version.split("\\+")[1];
-                    }
-                    else {
-                        version = version.split(";")[1];
-                    }
-
-                    if (version.contains("-")) {
-                        long value = Long.parseLong(((version.split("-"))[0]).replaceAll("[^0-9]", ""));
-                        if (value > 0 && value < 4268) {
-                            validVersion = false;
-                        }
-                    }
-                }
+                return isValidBuildTaggedWorldEdit(version);
             }
-            else if (version.contains(".")) {
-                String[] worldEditVersion = version.split("-|\\.");
-                if (worldEditVersion.length >= 2) {
-                    worldEditVersion[0] = worldEditVersion[0].replaceAll("[^0-9]", "");
-                    worldEditVersion[1] = worldEditVersion[1].replaceAll("[^0-9]", "");
-                    if (worldEditVersion[0].length() == 0 || worldEditVersion[1].length() == 0 || newVersion(worldEditVersion[0] + "." + worldEditVersion[1], "7.1")) {
-                        validVersion = false;
-                    }
-                }
+            if (version.contains(".")) {
+                return isValidReleaseWorldEdit(version);
             }
-            else {
-                validVersion = false;
-            }
+            return false;
         }
         catch (Exception e) {
-            validVersion = false;
+            return false;
         }
+    }
 
-        return validVersion;
+    private static boolean isValidBuildTaggedWorldEdit(String version) {
+        if (version.contains("-beta-")) {
+            String betaPart = version.split(";")[0].split("-beta-")[1];
+            long value = Long.parseLong(betaPart.replaceAll("[^0-9]", ""));
+            return value >= 6;
+        }
+        String buildSegment = version.contains("+") ? version.split("\\+")[1] : version.split(";")[1];
+        if (!buildSegment.contains("-")) {
+            return true;
+        }
+        long value = Long.parseLong(buildSegment.split("-")[0].replaceAll("[^0-9]", ""));
+        return value <= 0 || value >= 4268;
+    }
+
+    private static boolean isValidReleaseWorldEdit(String version) {
+        String[] worldEditVersion = version.split("-|\\.");
+        if (worldEditVersion.length < 2) {
+            return true;
+        }
+        String major = worldEditVersion[0].replaceAll("[^0-9]", "");
+        String minor = worldEditVersion[1].replaceAll("[^0-9]", "");
+        return !major.isEmpty() && !minor.isEmpty() && !newVersion(major + "." + minor, "7.1");
     }
 
     private static boolean isFastAsyncWorldEdit(Plugin plugin) {

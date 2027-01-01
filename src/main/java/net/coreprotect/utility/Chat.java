@@ -1,7 +1,5 @@
 package net.coreprotect.utility;
 
-import java.net.URI;
-import java.net.URISyntaxException;
 import java.util.Locale;
 import java.util.logging.Level;
 import java.util.regex.Matcher;
@@ -33,6 +31,15 @@ public final class Chat {
     public static final String COMPONENT_ESCAPE = "<ESC/>";
     private static final String LINK_TARGET_TOKEN = "\u0007__CP_LINK_TARGET__\u0007";
     private static final Pattern DARK_AQUA_HEX_PATTERN = Pattern.compile("(?i)§x§3§1§b§0§e§8");
+    private static final String[][] ESCAPE_TAG_RULES = {
+            { COMPONENT_ESCAPE, COMPONENT_ESCAPE + "E" },
+            { COMPONENT_TAG_OPEN, COMPONENT_TAG_OPEN_ESCAPED },
+            { COMPONENT_TAG_CLOSE, COMPONENT_TAG_CLOSE_ESCAPED },
+            { COMPONENT_TAG_OPEN_ESCAPED, COMPONENT_ESCAPE + "O" },
+            { COMPONENT_TAG_CLOSE_ESCAPED, COMPONENT_ESCAPE + "C" },
+            { COMPONENT_PIPE, COMPONENT_ESCAPE + "P" },
+            { COMPONENT_NEWLINE, COMPONENT_ESCAPE + "N" }
+    };
 
     private Chat() {
         throw new IllegalStateException("Utility class");
@@ -58,66 +65,48 @@ public final class Chat {
         if (text == null || text.isEmpty()) {
             return "";
         }
-        if (text.indexOf('<') < 0 && (!escapeDelimiters || (text.indexOf('|') < 0 && text.indexOf('\n') < 0))) {
+        if (!needsEscaping(text, escapeDelimiters)) {
             return text;
         }
         StringBuilder out = new StringBuilder(text.length());
         int i = 0;
         while (i < text.length()) {
             char ch = text.charAt(i);
-            if (ch == '<') {
-                if (text.startsWith(COMPONENT_ESCAPE, i)) {
-                    out.append(COMPONENT_ESCAPE).append('E');
-                    i += COMPONENT_ESCAPE.length();
-                    continue;
-                }
-                if (text.startsWith(COMPONENT_TAG_OPEN, i)) {
-                    out.append(COMPONENT_TAG_OPEN_ESCAPED);
-                    i += COMPONENT_TAG_OPEN.length();
-                    continue;
-                }
-                if (text.startsWith(COMPONENT_TAG_CLOSE, i)) {
-                    out.append(COMPONENT_TAG_CLOSE_ESCAPED);
-                    i += COMPONENT_TAG_CLOSE.length();
-                    continue;
-                }
-                if (text.startsWith(COMPONENT_TAG_OPEN_ESCAPED, i)) {
-                    out.append(COMPONENT_ESCAPE).append('O');
-                    i += COMPONENT_TAG_OPEN_ESCAPED.length();
-                    continue;
-                }
-                if (text.startsWith(COMPONENT_TAG_CLOSE_ESCAPED, i)) {
-                    out.append(COMPONENT_ESCAPE).append('C');
-                    i += COMPONENT_TAG_CLOSE_ESCAPED.length();
-                    continue;
-                }
-                if (text.startsWith(COMPONENT_PIPE, i)) {
-                    out.append(COMPONENT_ESCAPE).append('P');
-                    i += COMPONENT_PIPE.length();
-                    continue;
-                }
-                if (text.startsWith(COMPONENT_NEWLINE, i)) {
-                    out.append(COMPONENT_ESCAPE).append('N');
-                    i += COMPONENT_NEWLINE.length();
-                    continue;
-                }
+            int consumed = ch == '<' ? tryEscapeTag(text, i, out) : 0;
+            if (consumed > 0) {
+                i += consumed;
             }
-            else if (escapeDelimiters) {
-                if (ch == '|') {
-                    out.append(COMPONENT_PIPE);
-                    i++;
-                    continue;
-                }
-                if (ch == '\n') {
-                    out.append(COMPONENT_NEWLINE);
-                    i++;
-                    continue;
-                }
+            else if (escapeDelimiters && ch == '|') {
+                out.append(COMPONENT_PIPE);
+                i++;
             }
-            out.append(ch);
-            i++;
+            else if (escapeDelimiters && ch == '\n') {
+                out.append(COMPONENT_NEWLINE);
+                i++;
+            }
+            else {
+                out.append(ch);
+                i++;
+            }
         }
         return out.toString();
+    }
+
+    private static boolean needsEscaping(String text, boolean escapeDelimiters) {
+        if (text.indexOf('<') >= 0) {
+            return true;
+        }
+        return escapeDelimiters && (text.indexOf('|') >= 0 || text.indexOf('\n') >= 0);
+    }
+
+    private static int tryEscapeTag(String text, int index, StringBuilder out) {
+        for (String[] rule : ESCAPE_TAG_RULES) {
+            if (text.startsWith(rule[0], index)) {
+                out.append(rule[1]);
+                return rule[0].length();
+            }
+        }
+        return 0;
     }
 
     private static String unescape(String text, boolean unescapeDelimiters) {
@@ -131,59 +120,73 @@ public final class Chat {
         int i = 0;
         while (i < text.length()) {
             char ch = text.charAt(i);
-            if (ch == '<') {
-                if (text.startsWith(COMPONENT_ESCAPE, i)) {
-                    int codeIndex = i + COMPONENT_ESCAPE.length();
-                    if (codeIndex < text.length()) {
-                        char code = text.charAt(codeIndex);
-                        String decoded = null;
-                        if (code == 'E') {
-                            decoded = COMPONENT_ESCAPE;
-                        }
-                        else if (code == 'O') {
-                            decoded = COMPONENT_TAG_OPEN_ESCAPED;
-                        }
-                        else if (code == 'C') {
-                            decoded = COMPONENT_TAG_CLOSE_ESCAPED;
-                        }
-                        else if (code == 'P') {
-                            decoded = COMPONENT_PIPE;
-                        }
-                        else if (code == 'N') {
-                            decoded = COMPONENT_NEWLINE;
-                        }
-                        if (decoded != null) {
-                            out.append(decoded);
-                            i = codeIndex + 1;
-                            continue;
-                        }
-                    }
-                }
-                if (text.startsWith(COMPONENT_TAG_OPEN_ESCAPED, i)) {
-                    out.append(COMPONENT_TAG_OPEN);
-                    i += COMPONENT_TAG_OPEN_ESCAPED.length();
-                    continue;
-                }
-                if (text.startsWith(COMPONENT_TAG_CLOSE_ESCAPED, i)) {
-                    out.append(COMPONENT_TAG_CLOSE);
-                    i += COMPONENT_TAG_CLOSE_ESCAPED.length();
-                    continue;
-                }
-                if (unescapeDelimiters && text.startsWith(COMPONENT_PIPE, i)) {
-                    out.append('|');
-                    i += COMPONENT_PIPE.length();
-                    continue;
-                }
-                if (unescapeDelimiters && text.startsWith(COMPONENT_NEWLINE, i)) {
-                    out.append('\n');
-                    i += COMPONENT_NEWLINE.length();
-                    continue;
-                }
+            int consumed = ch == '<' ? tryUnescapeTag(text, i, unescapeDelimiters, out) : 0;
+            if (consumed > 0) {
+                i += consumed;
             }
-            out.append(ch);
-            i++;
+            else {
+                out.append(ch);
+                i++;
+            }
         }
         return out.toString();
+    }
+
+    private static int tryUnescapeTag(String text, int index, boolean unescapeDelimiters, StringBuilder out) {
+        int escapedLen = tryUnescapeCode(text, index, out);
+        if (escapedLen > 0) {
+            return escapedLen;
+        }
+        if (text.startsWith(COMPONENT_TAG_OPEN_ESCAPED, index)) {
+            out.append(COMPONENT_TAG_OPEN);
+            return COMPONENT_TAG_OPEN_ESCAPED.length();
+        }
+        if (text.startsWith(COMPONENT_TAG_CLOSE_ESCAPED, index)) {
+            out.append(COMPONENT_TAG_CLOSE);
+            return COMPONENT_TAG_CLOSE_ESCAPED.length();
+        }
+        if (unescapeDelimiters && text.startsWith(COMPONENT_PIPE, index)) {
+            out.append('|');
+            return COMPONENT_PIPE.length();
+        }
+        if (unescapeDelimiters && text.startsWith(COMPONENT_NEWLINE, index)) {
+            out.append('\n');
+            return COMPONENT_NEWLINE.length();
+        }
+        return 0;
+    }
+
+    private static int tryUnescapeCode(String text, int index, StringBuilder out) {
+        if (!text.startsWith(COMPONENT_ESCAPE, index)) {
+            return 0;
+        }
+        int codeIndex = index + COMPONENT_ESCAPE.length();
+        if (codeIndex >= text.length()) {
+            return 0;
+        }
+        String decoded = decodeEscapeCode(text.charAt(codeIndex));
+        if (decoded == null) {
+            return 0;
+        }
+        out.append(decoded);
+        return COMPONENT_ESCAPE.length() + 1;
+    }
+
+    private static String decodeEscapeCode(char code) {
+        switch (code) {
+            case 'E':
+                return COMPONENT_ESCAPE;
+            case 'O':
+                return COMPONENT_TAG_OPEN_ESCAPED;
+            case 'C':
+                return COMPONENT_TAG_CLOSE_ESCAPED;
+            case 'P':
+                return COMPONENT_PIPE;
+            case 'N':
+                return COMPONENT_NEWLINE;
+            default:
+                return null;
+        }
     }
 
     public static String translateColorCodes(String text) {
@@ -455,45 +458,7 @@ public final class Chat {
     }
 
     private static boolean isValidHttpUrl(String url) {
-        if (url == null) {
-            return false;
-        }
-        String value = url.trim();
-        if (value.isEmpty()) {
-            return false;
-        }
-        boolean wasWww = value.regionMatches(true, 0, "www.", 0, 4);
-        if (wasWww) {
-            value = "https://" + value;
-        }
-        try {
-            URI uri = new URI(value);
-            String scheme = uri.getScheme();
-            String host = uri.getHost();
-            if (scheme == null || (!scheme.equalsIgnoreCase("http") && !scheme.equalsIgnoreCase("https"))
-                    || host == null || host.isEmpty()) {
-                return false;
-            }
-            boolean hasAlnum = false;
-            for (int i = 0; i < host.length(); i++) {
-                char ch = host.charAt(i);
-                if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) {
-                    hasAlnum = true;
-                    break;
-                }
-            }
-            if (!hasAlnum) {
-                return false;
-            }
-            if (wasWww) {
-                int dotAfterWww = host.indexOf('.', 4);
-                return dotAfterWww > 4 && dotAfterWww < host.length() - 1;
-            }
-            return true;
-        }
-        catch (URISyntaxException e) {
-            return false;
-        }
+        return ChatComponentParser.parseHttpUri(url) != null;
     }
 
     public static void console(String string) {

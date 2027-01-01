@@ -296,7 +296,8 @@ public class BukkitAdapter implements BukkitInterface {
                 try {
                     return EntityType.valueOf(name);
                 }
-                catch (IllegalArgumentException unsupportedVariant) {
+                catch (IllegalArgumentException ignore) {
+                    // Unsupported boat variant on this server version; fall back to OAK below.
                 }
             }
             try {
@@ -379,68 +380,84 @@ public class BukkitAdapter implements BukkitInterface {
         }
 
         if (entity instanceof Frog) {
-            Frog frog = (Frog) entity;
-            if (count == 0) {
-                if (value instanceof String) {
-                    String key = (String) value;
-                    value = BukkitAdapter.ADAPTER.getRegistryValue(key, Frog.Variant.class);
-                    if (value == null) {
-                        int separator = key.indexOf(':');
-                        String name = separator < 0 ? key : key.substring(separator + 1).toUpperCase(Locale.ROOT).replace('.', '_').replace('-', '_');
-                        value = BukkitAdapter.getLegacyEnumValue(Frog.Variant.class, name);
-                    }
-                    if (!(value instanceof Frog.Variant)) {
-                        return false;
-                    }
-                }
-                frog.setVariant((Frog.Variant) value);
-                return true;
-            }
+            return setFrogMeta((Frog) entity, value, count);
         }
-        else if (entity instanceof Tadpole) {
-            Tadpole tadpole = (Tadpole) entity;
-            if (count == 0 && value instanceof Number) {
-                tadpole.setAge(((Number) value).intValue());
-                return true;
-            }
+        if (entity instanceof Tadpole) {
+            return setTadpoleMeta((Tadpole) entity, value, count);
         }
-        else if (entity instanceof Goat) {
-            if (!(value instanceof Boolean)) {
-                return false;
-            }
-            Goat goat = (Goat) entity;
-            boolean boolValue = (Boolean) value;
-            switch (count) {
-                case 0:
-                    goat.setScreaming(boolValue);
-                    return true;
-                case 1:
-                    goat.setLeftHorn(boolValue);
-                    return true;
-                case 2:
-                    goat.setRightHorn(boolValue);
-                    return true;
-                default:
-                    return false;
-            }
+        if (entity instanceof Goat) {
+            return setGoatMeta((Goat) entity, value, count);
         }
-        else if (entity instanceof Axolotl) {
-            Axolotl axolotl = (Axolotl) entity;
-            if (count == 0) {
-                try {
-                    Axolotl.Variant variant = value instanceof String
-                            ? Axolotl.Variant.valueOf((String) value)
-                            : (Axolotl.Variant) value;
-                    axolotl.setVariant(variant);
-                    return true;
-                }
-                catch (IllegalArgumentException | ClassCastException exception) {
-                    return false;
-                }
-            }
+        if (entity instanceof Axolotl) {
+            return setAxolotlMeta((Axolotl) entity, value, count);
         }
 
         return false;
+    }
+
+    private static boolean setFrogMeta(Frog frog, Object value, int count) {
+        if (count != 0) {
+            return false;
+        }
+        Object resolved = value;
+        if (resolved instanceof String) {
+            String key = (String) resolved;
+            resolved = BukkitAdapter.ADAPTER.getRegistryValue(key, Frog.Variant.class);
+            if (resolved == null) {
+                int separator = key.indexOf(':');
+                String name = separator < 0 ? key : key.substring(separator + 1).toUpperCase(Locale.ROOT).replace('.', '_').replace('-', '_');
+                resolved = BukkitAdapter.getLegacyEnumValue(Frog.Variant.class, name);
+            }
+            if (!(resolved instanceof Frog.Variant)) {
+                return false;
+            }
+        }
+        frog.setVariant((Frog.Variant) resolved);
+        return true;
+    }
+
+    private static boolean setTadpoleMeta(Tadpole tadpole, Object value, int count) {
+        if (count == 0 && value instanceof Number) {
+            tadpole.setAge(((Number) value).intValue());
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean setGoatMeta(Goat goat, Object value, int count) {
+        if (!(value instanceof Boolean)) {
+            return false;
+        }
+        boolean boolValue = (Boolean) value;
+        switch (count) {
+            case 0:
+                goat.setScreaming(boolValue);
+                return true;
+            case 1:
+                goat.setLeftHorn(boolValue);
+                return true;
+            case 2:
+                goat.setRightHorn(boolValue);
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static boolean setAxolotlMeta(Axolotl axolotl, Object value, int count) {
+        if (count != 0) {
+            return false;
+        }
+        try {
+            Axolotl.Variant variant = value instanceof String
+                    ? Axolotl.Variant.valueOf((String) value)
+                    : (Axolotl.Variant) value;
+            axolotl.setVariant(variant);
+            return true;
+        }
+        catch (IllegalArgumentException | ClassCastException exception) {
+            return false;
+        }
     }
 
     public static boolean getRegistryVariant(BukkitInterface adapter, Entity entity, List<Object> info, String getterName) {
@@ -530,7 +547,8 @@ public class BukkitAdapter implements BukkitInterface {
                 }
             }
         }
-        catch (ReflectiveOperationException | LinkageError e) {
+        catch (ReflectiveOperationException | LinkageError ignored) {
+            // Optional NMS brain refresh is best-effort across server versions.
         }
     }
 

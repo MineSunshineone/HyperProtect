@@ -236,87 +236,107 @@ public class NetworkHandler implements Runnable {
     @Override
     public void run() {
         try {
-            if (isAborted() || !ConfigHandler.serverRunning) {
+            if (!canContinueRunning()) {
                 return;
             }
 
             Path dataDirectory = resolveDataDirectory();
-            if (translate) {
-                try {
-                    LanguageService.translateIfNeeded(
-                            dataDirectory,
-                            Config.getGlobal().LANGUAGE,
-                            null,
-                            this::isTranslationAborted,
-                            translateUrl);
-                    translate = false;
-                }
-                catch (Exception e) {
-                    if (isAborted()) {
-                        return;
-                    }
-                    ErrorReporter.report(e);
-                }
-            }
-
-            if (isAborted() || !ConfigHandler.serverRunning) {
+            if (!runInitialTranslation(dataDirectory) || !canContinueRunning()) {
                 return;
             }
 
-            boolean checkUpdates = Config.getGlobal().CHECK_UPDATES;
-            String initialVersion = VersionUtils.getPluginVersion();
-            UpdateCheckService.ensureConfigured(checkUpdates, initialVersion);
-            if (!checkUpdates) {
+            if (!initializeUpdateChecks()) {
                 return;
             }
 
-            if (startup && !sleepInterruptibly(1000L)) {
-                return;
-            }
-
-            while (!isAborted() && ConfigHandler.serverRunning) {
-                if (!Config.getGlobal().CHECK_UPDATES) {
-                    UpdateCheckService.configure(false, VersionUtils.getPluginVersion());
-                    return;
-                }
-
-                String version = VersionUtils.getPluginVersion();
-                UpdateCheckService.ensureConfigured(true, version);
-                boolean startupBanner = startup;
-                startup = false;
-                UpdateCheckService.runPeriodicCheck(
-                        startupBanner,
-                        () -> isAborted() || !ConfigHandler.serverRunning || !Config.getGlobal().CHECK_UPDATES);
-
-                if (isAborted() || !ConfigHandler.serverRunning) {
-                    return;
-                }
-
-                if (background && !isAborted() && ConfigHandler.serverRunning) {
-                    long time = System.currentTimeMillis();
-                    long sleepTime = time + 3600000; // 1 hour
-
-                    while (!isAborted() && ConfigHandler.serverRunning && (time < sleepTime)) {
-                        time = System.currentTimeMillis();
-                        if (!sleepInterruptibly(1000L)) {
-                            return;
-                        }
-                    }
-                }
-                else {
-                    break;
-                }
-            }
+            runUpdateCheckLoop();
         }
         catch (Exception e) {
-            if (e instanceof ClosedByInterruptException || e instanceof InterruptedException || isAborted()) {
-                if (e instanceof InterruptedException) {
-                    Thread.currentThread().interrupt();
-                }
+            handleRunException(e);
+        }
+    }
+
+    private boolean canContinueRunning() {
+        return !isAborted() && ConfigHandler.serverRunning;
+    }
+
+    private boolean runInitialTranslation(Path dataDirectory) {
+        if (!translate) {
+            return true;
+        }
+        try {
+            LanguageService.translateIfNeeded(
+                    dataDirectory,
+                    Config.getGlobal().LANGUAGE,
+                    null,
+                    this::isTranslationAborted,
+                    translateUrl);
+            translate = false;
+            return true;
+        }
+        catch (Exception e) {
+            if (isAborted()) {
+                return false;
+            }
+            ErrorReporter.report(e);
+            return true;
+        }
+    }
+
+    private boolean initializeUpdateChecks() {
+        boolean checkUpdates = Config.getGlobal().CHECK_UPDATES;
+        String initialVersion = VersionUtils.getPluginVersion();
+        UpdateCheckService.ensureConfigured(checkUpdates, initialVersion);
+        if (!checkUpdates) {
+            return false;
+        }
+        return !startup || sleepInterruptibly(1000L);
+    }
+
+    private void runUpdateCheckLoop() {
+        while (canContinueRunning()) {
+            if (!Config.getGlobal().CHECK_UPDATES) {
+                UpdateCheckService.configure(false, VersionUtils.getPluginVersion());
                 return;
             }
-            Chat.console(Phrase.build(Phrase.UPDATE_ERROR));
-            ErrorReporter.report(e);
+
+            String version = VersionUtils.getPluginVersion();
+            UpdateCheckService.ensureConfigured(true, version);
+            boolean startupBanner = startup;
+            startup = false;
+            UpdateCheckService.runPeriodicCheck(
+                    startupBanner,
+                    () -> !canContinueRunning() || !Config.getGlobal().CHECK_UPDATES);
+
+            if (!canContinueRunning() || !background) {
+                return;
+            }
+            if (!awaitNextBackgroundCycle()) {
+                return;
+            }
         }
+    }
+
+    private boolean awaitNextBackgroundCycle() {
+        long time = System.currentTimeMillis();
+        long sleepTime = time + 3600000; // 1 hour
+        while (canContinueRunning() && (time < sleepTime)) {
+            time = System.currentTimeMillis();
+            if (!sleepInterruptibly(1000L)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void handleRunException(Exception e) {
+        if (e instanceof ClosedByInterruptException || e instanceof InterruptedException || isAborted()) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            return;
+        }
+        Chat.console(Phrase.build(Phrase.UPDATE_ERROR));
+        ErrorReporter.report(e);
     }
 }

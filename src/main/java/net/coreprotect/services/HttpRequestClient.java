@@ -47,117 +47,31 @@ public final class HttpRequestClient {
 
     public static HttpResult execute(String initialUrl, String method, String userAgent, String contentType, byte[] postBody, boolean readFullBody, BooleanSupplier aborted) throws IOException {
         BooleanSupplier abortCheck = aborted != null ? aborted : () -> false;
-        String currentUrl = initialUrl;
-        String requestMethod = method;
-        byte[] requestBody = postBody;
+        RequestSpec spec = new RequestSpec(initialUrl, method, postBody);
 
         for (int redirectCount = 0; redirectCount <= MAX_HTTP_REDIRECTS; redirectCount++) {
-            if (isAborted(abortCheck)) {
-                throw new ClosedByInterruptException();
-            }
-
-            URL url = URI.create(currentUrl).toURL();
-            String currentScheme = url.getProtocol() == null ? "" : url.getProtocol().toLowerCase(Locale.ROOT);
-            if (!"http".equals(currentScheme) && !"https".equals(currentScheme)) {
-                throw new IOException("Unsupported HTTP scheme: " + currentScheme);
-            }
+            requireNotAborted(abortCheck);
+            URL url = parseHttpUrl(spec.url);
 
             HttpURLConnection connection = (HttpURLConnection) url.openConnection();
             try {
-                connection.setRequestMethod(requestMethod);
-                connection.setRequestProperty("Accept-Charset", "UTF-8");
-                connection.setRequestProperty("User-Agent", userAgent);
-                connection.setInstanceFollowRedirects(false);
-                connection.setUseCaches(false);
-                connection.setConnectTimeout(HTTP_TIMEOUT_MILLIS);
-                connection.setReadTimeout(HTTP_TIMEOUT_MILLIS);
-
-                if (requestBody != null && "POST".equals(requestMethod)) {
-                    connection.setRequestProperty("Content-Type", contentType);
-                    connection.setRequestProperty("Content-Length", Integer.toString(requestBody.length));
-                    connection.setDoOutput(true);
-                    try (DataOutputStream outputStream = new DataOutputStream(connection.getOutputStream())) {
-                        outputStream.write(requestBody);
-                    }
-                }
-                else {
-                    connection.connect();
-                }
-
+                sendRequest(connection, spec, userAgent, contentType);
                 int status = connection.getResponseCode();
-                if (isAborted(abortCheck)) {
-                    throw new ClosedByInterruptException();
-                }
+                requireNotAborted(abortCheck);
 
-                if (status == HttpURLConnection.HTTP_MOVED_PERM
-                        || status == HttpURLConnection.HTTP_MOVED_TEMP
-                        || status == HttpURLConnection.HTTP_SEE_OTHER
-                        || status == 307
-                        || status == 308) {
+                if (isRedirectStatus(status)) {
                     String location = connection.getHeaderField("Location");
                     if (location == null || location.trim().isEmpty() || redirectCount == MAX_HTTP_REDIRECTS) {
                         return new HttpResult(status, null);
                     }
-                    URI nextUri;
-                    try {
-                        nextUri = url.toURI().resolve(location.trim());
-                    }
-                    catch (Exception e) {
-                        throw new IOException("Invalid redirect URI", e);
-                    }
-                    String nextScheme = nextUri.getScheme() == null ? "" : nextUri.getScheme().toLowerCase(Locale.ROOT);
-                    if (!"http".equals(nextScheme) && !"https".equals(nextScheme)) {
-                        throw new IOException("Unsupported redirect scheme: " + nextScheme);
-                    }
-                    if ("https".equals(currentScheme) && "http".equals(nextScheme)) {
-                        throw new IOException("Refusing HTTPS to HTTP downgrade redirect");
-                    }
-                    if (status == HttpURLConnection.HTTP_SEE_OTHER && "POST".equals(requestMethod)) {
-                        requestMethod = "GET";
-                        requestBody = null;
-                    }
-                    URL target = nextUri.toURL();
-                    if (!isLocalOrPrivateHost(url.getHost()) && isLocalOrPrivateHost(target.getHost())) {
-                        throw new IOException("Refusing external redirect to private or loopback address");
-                    }
-                    if (requestBody != null && (!currentScheme.equals(nextScheme) || !url.getHost().equalsIgnoreCase(target.getHost())
-                            || effectivePort(url) != effectivePort(target))) {
-                        throw new IOException("Refusing cross-origin request body redirect");
-                    }
-                    currentUrl = nextUri.toString();
+                    spec = resolveRedirect(url, status, location, spec);
                     continue;
                 }
 
-                String body = null;
-                if (status == HttpURLConnection.HTTP_OK) {
-                    if (readFullBody && connection.getContentLengthLong() > MAX_RESPONSE_BYTES) throw new IOException("HTTP response too large");
-                    try (BufferedReader reader = new BufferedReader(new InputStreamReader(
-                            limitedStream(connection.getInputStream(), abortCheck), StandardCharsets.UTF_8))) {
-                        if (readFullBody) {
-                            StringBuilder responseBuilder = new StringBuilder();
-                            String line;
-                            while ((line = reader.readLine()) != null) {
-                                if (isAborted(abortCheck)) {
-                                    throw new ClosedByInterruptException();
-                                }
-                                String trimmedLine = line.trim();
-                                if (!trimmedLine.isEmpty()) {
-                                    if (responseBuilder.length() > 0) {
-                                        responseBuilder.append('\n');
-                                    }
-                                    responseBuilder.append(trimmedLine);
-                                }
-                            }
-                            body = responseBuilder.toString();
-                        }
-                        else {
-                            body = reader.readLine();
-                        }
-                    }
-                }
-                if (isAborted(abortCheck)) {
-                    throw new ClosedByInterruptException();
-                }
+                String body = status == HttpURLConnection.HTTP_OK
+                        ? readResponseBody(connection, readFullBody, abortCheck)
+                        : null;
+                requireNotAborted(abortCheck);
                 return new HttpResult(status, body);
             }
             finally {
@@ -165,6 +79,145 @@ public final class HttpRequestClient {
             }
         }
         throw new IOException("Too many redirects");
+    }
+
+    private static void requireNotAborted(BooleanSupplier abortCheck) throws ClosedByInterruptException {
+        if (isAborted(abortCheck)) {
+            throw new ClosedByInterruptException();
+        }
+    }
+
+    private static URL parseHttpUrl(String rawUrl) throws IOException {
+        URL url = URI.create(rawUrl).toURL();
+        String scheme = normalizeScheme(url.getProtocol());
+        if (!isHttpScheme(scheme)) {
+            throw new IOException("Unsupported HTTP scheme: " + scheme);
+        }
+        return url;
+    }
+
+    private static String normalizeScheme(String scheme) {
+        return scheme == null ? "" : scheme.toLowerCase(Locale.ROOT);
+    }
+
+    private static boolean isHttpScheme(String scheme) {
+        return "http".equals(scheme) || "https".equals(scheme);
+    }
+
+    private static void sendRequest(HttpURLConnection connection, RequestSpec spec, String userAgent, String contentType) throws IOException {
+        connection.setRequestMethod(spec.method);
+        connection.setRequestProperty("Accept-Charset", "UTF-8");
+        connection.setRequestProperty("User-Agent", userAgent);
+        connection.setInstanceFollowRedirects(false);
+        connection.setUseCaches(false);
+        connection.setConnectTimeout(HTTP_TIMEOUT_MILLIS);
+        connection.setReadTimeout(HTTP_TIMEOUT_MILLIS);
+
+        if (spec.body != null && "POST".equals(spec.method)) {
+            connection.setRequestProperty("Content-Type", contentType);
+            connection.setRequestProperty("Content-Length", Integer.toString(spec.body.length));
+            connection.setDoOutput(true);
+            try (DataOutputStream outputStream = new DataOutputStream(connection.getOutputStream())) {
+                outputStream.write(spec.body);
+            }
+        }
+        else {
+            connection.connect();
+        }
+    }
+
+    private static boolean isRedirectStatus(int status) {
+        return status == HttpURLConnection.HTTP_MOVED_PERM
+                || status == HttpURLConnection.HTTP_MOVED_TEMP
+                || status == HttpURLConnection.HTTP_SEE_OTHER
+                || status == 307
+                || status == 308;
+    }
+
+    private static RequestSpec resolveRedirect(URL currentUrl, int status, String location, RequestSpec currentSpec) throws IOException {
+        URI nextUri = resolveRedirectUri(currentUrl, location);
+        String currentScheme = normalizeScheme(currentUrl.getProtocol());
+        String nextScheme = normalizeScheme(nextUri.getScheme());
+        if (!isHttpScheme(nextScheme)) {
+            throw new IOException("Unsupported redirect scheme: " + nextScheme);
+        }
+        if ("https".equals(currentScheme) && "http".equals(nextScheme)) {
+            throw new IOException("Refusing HTTPS to HTTP downgrade redirect");
+        }
+        String nextMethod = currentSpec.method;
+        byte[] nextBody = currentSpec.body;
+        if (status == HttpURLConnection.HTTP_SEE_OTHER && "POST".equals(nextMethod)) {
+            nextMethod = "GET";
+            nextBody = null;
+        }
+        URL target = nextUri.toURL();
+        validateRedirectTarget(currentUrl, currentScheme, target, nextScheme, nextBody != null);
+        return new RequestSpec(nextUri.toString(), nextMethod, nextBody);
+    }
+
+    private static URI resolveRedirectUri(URL currentUrl, String location) throws IOException {
+        try {
+            return currentUrl.toURI().resolve(location.trim());
+        }
+        catch (Exception e) {
+            throw new IOException("Invalid redirect URI", e);
+        }
+    }
+
+    private static void validateRedirectTarget(URL source, String sourceScheme, URL target, String targetScheme, boolean hasRequestBody) throws IOException {
+        if (!isLocalOrPrivateHost(source.getHost()) && isLocalOrPrivateHost(target.getHost())) {
+            throw new IOException("Refusing external redirect to private or loopback address");
+        }
+        if (hasRequestBody && !isSameOrigin(source, sourceScheme, target, targetScheme)) {
+            throw new IOException("Refusing cross-origin request body redirect");
+        }
+    }
+
+    private static boolean isSameOrigin(URL source, String sourceScheme, URL target, String targetScheme) {
+        return sourceScheme.equals(targetScheme)
+                && source.getHost().equalsIgnoreCase(target.getHost())
+                && effectivePort(source) == effectivePort(target);
+    }
+
+    private static String readResponseBody(HttpURLConnection connection, boolean readFullBody, BooleanSupplier abortCheck) throws IOException {
+        if (readFullBody && connection.getContentLengthLong() > MAX_RESPONSE_BYTES) {
+            throw new IOException("HTTP response too large");
+        }
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                limitedStream(connection.getInputStream(), abortCheck), StandardCharsets.UTF_8))) {
+            if (!readFullBody) {
+                return reader.readLine();
+            }
+            return readTrimmedLines(reader, abortCheck);
+        }
+    }
+
+    private static String readTrimmedLines(BufferedReader reader, BooleanSupplier abortCheck) throws IOException {
+        StringBuilder responseBuilder = new StringBuilder();
+        String line;
+        while ((line = reader.readLine()) != null) {
+            requireNotAborted(abortCheck);
+            String trimmedLine = line.trim();
+            if (!trimmedLine.isEmpty()) {
+                if (responseBuilder.length() > 0) {
+                    responseBuilder.append('\n');
+                }
+                responseBuilder.append(trimmedLine);
+            }
+        }
+        return responseBuilder.toString();
+    }
+
+    private static final class RequestSpec {
+        private final String url;
+        private final String method;
+        private final byte[] body;
+
+        private RequestSpec(String url, String method, byte[] body) {
+            this.url = url;
+            this.method = method;
+            this.body = body;
+        }
     }
 
     private static int effectivePort(URL url) {

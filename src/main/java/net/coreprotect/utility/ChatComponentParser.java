@@ -9,6 +9,10 @@ public final class ChatComponentParser {
 
     public static final char COLOR_CHAR = '\u00A7';
     public static final Pattern URL_PATTERN = Pattern.compile("(?i)\\b((?:https?://[a-z0-9.-]+|www\\.[a-z0-9-]+(?:\\.[a-z0-9-]+)+)(?::\\d+)?(?:[/?#][^\\s§]*)?)");
+    private static final String TRAILING_URL_PUNCTUATION = ".,;:!?]}\"'>";
+
+    private record StyleToken(int advance, LegacyStyle nextStyle, boolean updateStyle) {
+    }
 
     private ChatComponentParser() {
         throw new IllegalStateException("Utility class");
@@ -25,62 +29,8 @@ public final class ChatComponentParser {
                     currentStyle = appendLegacyText(Chat.unescapeComponentTags(builder.toString()), linkUrls, currentStyle, true, sink);
                     builder.setLength(0);
                 }
-
-                int firstPipe = value.indexOf('|');
-                if (firstPipe <= 0) {
-                    builder.append(Chat.COMPONENT_TAG_OPEN).append(value).append(Chat.COMPONENT_TAG_CLOSE);
-                    continue;
-                }
-
-                String tagType = value.substring(0, firstPipe);
-                String payload = value.substring(firstPipe + 1);
-                if (tagType.equals(Chat.COMPONENT_COMMAND) || tagType.equals(Chat.COMPONENT_CLICK)) {
-                    String[] parts = payload.split("\\|", 2);
-                    if (parts.length == 2) {
-                        sink.appendCommand(parts[0], parts[1], tagType.equals(Chat.COMPONENT_COMMAND));
-                    }
-                    else {
-                        builder.append(Chat.COMPONENT_TAG_OPEN).append(value).append(Chat.COMPONENT_TAG_CLOSE);
-                    }
-                }
-                else if (tagType.equals(Chat.COMPONENT_POPUP)) {
-                    String[] parts = payload.split("\\|", 2);
-                    if (parts.length == 2) {
-                        sink.appendPopup(parts[0], parts[1]);
-                    }
-                    else {
-                        builder.append(Chat.COMPONENT_TAG_OPEN).append(value).append(Chat.COMPONENT_TAG_CLOSE);
-                    }
-                }
-                else if (tagType.equals(Chat.COMPONENT_TRANSLATE)) {
-                    String[] parts = payload.split("\\|", -1);
-                    if (parts.length >= 2) {
-                        String rawKey = parts[0];
-                        String rawFallback = parts[1];
-                        String rawHover = parts.length >= 3 ? parts[2] : "";
-                        String rawSuggest = parts.length >= 4 ? parts[3] : "";
-                        String rawConsole = parts.length >= 5 ? parts[4] : "";
-                        sink.appendTranslate(rawKey, rawFallback, rawHover, rawSuggest, rawConsole, currentStyle);
-                    }
-                    else {
-                        builder.append(Chat.COMPONENT_TAG_OPEN).append(value).append(Chat.COMPONENT_TAG_CLOSE);
-                    }
-                }
-                else if (tagType.equals(Chat.COMPONENT_SUGGEST)) {
-                    String[] parts = payload.split("\\|", -1);
-                    if (parts.length >= 3) {
-                        String rawCommand = parts[0];
-                        String rawHover = parts[1];
-                        String rawDisplay = parts[2];
-                        String rawConsole = parts.length >= 4 ? parts[3] : "";
-                        sink.appendSuggest(rawCommand, rawHover, rawDisplay, rawConsole, currentStyle);
-                    }
-                    else {
-                        builder.append(Chat.COMPONENT_TAG_OPEN).append(value).append(Chat.COMPONENT_TAG_CLOSE);
-                    }
-                }
-                else {
-                    builder.append(Chat.COMPONENT_TAG_OPEN).append(value).append(Chat.COMPONENT_TAG_CLOSE);
+                if (!dispatchComponentTag(value, currentStyle, sink)) {
+                    appendLiteralTag(builder, value);
                 }
             }
             else {
@@ -97,98 +47,117 @@ public final class ChatComponentParser {
         }
     }
 
+    private static void appendLiteralTag(StringBuilder builder, String value) {
+        builder.append(Chat.COMPONENT_TAG_OPEN).append(value).append(Chat.COMPONENT_TAG_CLOSE);
+    }
+
+    private static boolean dispatchComponentTag(String value, LegacyStyle currentStyle, ComponentSink sink) {
+        int firstPipe = value.indexOf('|');
+        if (firstPipe <= 0) {
+            return false;
+        }
+
+        String tagType = value.substring(0, firstPipe);
+        String payload = value.substring(firstPipe + 1);
+        if (tagType.equals(Chat.COMPONENT_COMMAND) || tagType.equals(Chat.COMPONENT_CLICK)) {
+            return dispatchCommandTag(payload, tagType.equals(Chat.COMPONENT_COMMAND), sink);
+        }
+        if (tagType.equals(Chat.COMPONENT_POPUP)) {
+            return dispatchPopupTag(payload, sink);
+        }
+        if (tagType.equals(Chat.COMPONENT_TRANSLATE)) {
+            return dispatchTranslateTag(payload, currentStyle, sink);
+        }
+        if (tagType.equals(Chat.COMPONENT_SUGGEST)) {
+            return dispatchSuggestTag(payload, currentStyle, sink);
+        }
+        return false;
+    }
+
+    private static boolean dispatchCommandTag(String payload, boolean showHover, ComponentSink sink) {
+        String[] parts = payload.split("\\|", 2);
+        if (parts.length != 2) {
+            return false;
+        }
+        sink.appendCommand(parts[0], parts[1], showHover);
+        return true;
+    }
+
+    private static boolean dispatchPopupTag(String payload, ComponentSink sink) {
+        String[] parts = payload.split("\\|", 2);
+        if (parts.length != 2) {
+            return false;
+        }
+        sink.appendPopup(parts[0], parts[1]);
+        return true;
+    }
+
+    private static boolean dispatchTranslateTag(String payload, LegacyStyle currentStyle, ComponentSink sink) {
+        String[] parts = payload.split("\\|", -1);
+        if (parts.length < 2) {
+            return false;
+        }
+        String rawHover = parts.length >= 3 ? parts[2] : "";
+        String rawSuggest = parts.length >= 4 ? parts[3] : "";
+        String rawConsole = parts.length >= 5 ? parts[4] : "";
+        sink.appendTranslate(parts[0], parts[1], rawHover, rawSuggest, rawConsole, currentStyle);
+        return true;
+    }
+
+    private static boolean dispatchSuggestTag(String payload, LegacyStyle currentStyle, ComponentSink sink) {
+        String[] parts = payload.split("\\|", -1);
+        if (parts.length < 3) {
+            return false;
+        }
+        String rawConsole = parts.length >= 4 ? parts[3] : "";
+        sink.appendSuggest(parts[0], parts[1], parts[2], rawConsole, currentStyle);
+        return true;
+    }
+
     /**
      * Parses any leading legacy color/format codes on {@code text}, layering them on top of
      * {@code initialStyle}, and returns both the resulting {@link LegacyStyle} and the
      * remaining plain text with formatting codes stripped.
      */
     public static StyledText extractLeadingStyle(String text, LegacyStyle initialStyle, boolean allowObfuscated) {
-        LegacyStyle style = initialStyle == null ? LegacyStyle.EMPTY : (allowObfuscated ? initialStyle : initialStyle.withoutObfuscated());
+        LegacyStyle style = normalizeInitialStyle(initialStyle, allowObfuscated);
         if (text == null || text.isEmpty()) {
             return new StyledText("", style);
         }
         StringBuilder plain = new StringBuilder(text.length());
         for (int i = 0; i < text.length(); i++) {
-            char ch = text.charAt(i);
-            if (ch == COLOR_CHAR && i + 1 < text.length()) {
-                if (isHexColor(text, i)) {
-                    if (plain.length() == 0) {
-                        style = LegacyStyle.withHexColor(extractHexDigits(text, i));
-                    }
-                    i += 13;
-                    continue;
+            StyleToken token = parseStyleToken(text, i, style, allowObfuscated);
+            if (token != null) {
+                if (plain.length() == 0 && token.updateStyle()) {
+                    style = token.nextStyle();
                 }
-                char code = Character.toLowerCase(text.charAt(i + 1));
-                if (code == 'r') {
-                    if (plain.length() == 0) {
-                        style = LegacyStyle.EMPTY;
-                    }
-                    i++;
-                    continue;
-                }
-                if ((code >= '0' && code <= '9') || (code >= 'a' && code <= 'f')) {
-                    if (plain.length() == 0) {
-                        style = LegacyStyle.withLegacyColor(code);
-                    }
-                    i++;
-                    continue;
-                }
-                if (code == 'k' || code == 'l' || code == 'm' || code == 'n' || code == 'o') {
-                    if (plain.length() == 0 && (code != 'k' || allowObfuscated)) {
-                        style = style.withFormat(code);
-                    }
-                    i++;
-                    continue;
-                }
+                i += token.advance();
+                continue;
             }
-            plain.append(ch);
+            plain.append(text.charAt(i));
         }
         return new StyledText(plain.toString(), style);
     }
 
     public static LegacyStyle appendLegacyText(String text, boolean linkUrls, LegacyStyle initialStyle, boolean allowObfuscated, SegmentSink sink) {
-        LegacyStyle style = initialStyle == null ? LegacyStyle.EMPTY : (allowObfuscated ? initialStyle : initialStyle.withoutObfuscated());
+        LegacyStyle style = normalizeInitialStyle(initialStyle, allowObfuscated);
         if (text == null || text.isEmpty()) {
             return style;
         }
 
         StringBuilder current = new StringBuilder();
         for (int i = 0; i < text.length(); i++) {
-            char ch = text.charAt(i);
-            if (ch == COLOR_CHAR && i + 1 < text.length()) {
-                if (isHexColor(text, i)) {
+            StyleToken token = parseStyleToken(text, i, style, allowObfuscated);
+            if (token != null) {
+                if (token.updateStyle()) {
                     flushSegment(current, style, linkUrls, sink);
-                    style = LegacyStyle.withHexColor(extractHexDigits(text, i));
-                    i += 13;
-                    continue;
+                    style = token.nextStyle();
                 }
-                char code = Character.toLowerCase(text.charAt(i + 1));
-                if (code == 'r') {
-                    flushSegment(current, style, linkUrls, sink);
-                    style = LegacyStyle.EMPTY;
-                    i++;
-                    continue;
-                }
-                if ((code >= '0' && code <= '9') || (code >= 'a' && code <= 'f')) {
-                    flushSegment(current, style, linkUrls, sink);
-                    style = LegacyStyle.withLegacyColor(code);
-                    i++;
-                    continue;
-                }
-                if (code == 'k' || code == 'l' || code == 'm' || code == 'n' || code == 'o') {
-                    if (code == 'k' && !allowObfuscated) {
-                        i++;
-                        continue;
-                    }
-                    flushSegment(current, style, linkUrls, sink);
-                    style = style.withFormat(code);
-                    i++;
-                    continue;
-                }
+                i += token.advance();
+                continue;
             }
-            if (!allowObfuscated && Character.toLowerCase(ch) == 'k'
-                    && current.length() > 0 && current.charAt(current.length() - 1) == COLOR_CHAR) {
-                current.setLength(current.length() - 1);
+            char ch = text.charAt(i);
+            if (stripBlockedObfuscatedPrefix(current, ch, allowObfuscated)) {
                 continue;
             }
             current.append(ch);
@@ -196,6 +165,49 @@ public final class ChatComponentParser {
 
         flushSegment(current, style, linkUrls, sink);
         return style;
+    }
+
+    private static LegacyStyle normalizeInitialStyle(LegacyStyle initialStyle, boolean allowObfuscated) {
+        if (initialStyle == null) {
+            return LegacyStyle.EMPTY;
+        }
+        return allowObfuscated ? initialStyle : initialStyle.withoutObfuscated();
+    }
+
+    private static StyleToken parseStyleToken(String text, int index, LegacyStyle currentStyle, boolean allowObfuscated) {
+        if (text.charAt(index) != COLOR_CHAR || index + 1 >= text.length()) {
+            return null;
+        }
+        if (isHexColor(text, index)) {
+            return new StyleToken(13, LegacyStyle.withHexColor(extractHexDigits(text, index)), true);
+        }
+        char code = Character.toLowerCase(text.charAt(index + 1));
+        if (code == 'r') {
+            return new StyleToken(1, LegacyStyle.EMPTY, true);
+        }
+        if (isLegacyColorCode(code)) {
+            return new StyleToken(1, LegacyStyle.withLegacyColor(code), true);
+        }
+        if (code >= 'k' && code <= 'o') {
+            if (code == 'k' && !allowObfuscated) {
+                return new StyleToken(1, currentStyle, false);
+            }
+            return new StyleToken(1, currentStyle.withFormat(code), true);
+        }
+        return null;
+    }
+
+    private static boolean isLegacyColorCode(char code) {
+        return (code >= '0' && code <= '9') || (code >= 'a' && code <= 'f');
+    }
+
+    private static boolean stripBlockedObfuscatedPrefix(StringBuilder current, char ch, boolean allowObfuscated) {
+        if (!allowObfuscated && Character.toLowerCase(ch) == 'k'
+                && current.length() > 0 && current.charAt(current.length() - 1) == COLOR_CHAR) {
+            current.setLength(current.length() - 1);
+            return true;
+        }
+        return false;
     }
 
     private static void flushSegment(StringBuilder current, LegacyStyle style, boolean linkUrls, SegmentSink sink) {
@@ -260,8 +272,7 @@ public final class ChatComponentParser {
     private static int trimUrlEnd(String text, int start, int end) {
         while (end > start) {
             char ch = text.charAt(end - 1);
-            if (ch == '.' || ch == ',' || ch == ';' || ch == ':' || ch == '!' || ch == '?'
-                    || ch == ']' || ch == '}' || ch == '"' || ch == '\'' || ch == '>') {
+            if (TRAILING_URL_PUNCTUATION.indexOf(ch) >= 0) {
                 end--;
             }
             else if (ch == ')' && hasUnmatchedClosingParen(text, start, end)) {
@@ -302,23 +313,25 @@ public final class ChatComponentParser {
         }
         try {
             URI uri = new URI(value);
-            String scheme = uri.getScheme();
-            String host = uri.getHost();
-            if (scheme == null || (!scheme.equalsIgnoreCase("http") && !scheme.equalsIgnoreCase("https"))
-                    || host == null || host.isEmpty() || !hasAlphanumeric(host)) {
-                return null;
-            }
-            if (wasWww) {
-                int dotAfterWww = host.indexOf('.', 4);
-                if (dotAfterWww <= 4 || dotAfterWww >= host.length() - 1) {
-                    return null;
-                }
-            }
-            return uri;
+            return isValidHttpTarget(uri.getScheme(), uri.getHost(), wasWww) ? uri : null;
         }
         catch (URISyntaxException e) {
             return null;
         }
+    }
+
+    private static boolean isValidHttpTarget(String scheme, String host, boolean wasWww) {
+        if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
+            return false;
+        }
+        if (host == null || host.isEmpty() || !hasAlphanumeric(host)) {
+            return false;
+        }
+        if (!wasWww) {
+            return true;
+        }
+        int dotAfterWww = host.indexOf('.', 4);
+        return dotAfterWww > 4 && dotAfterWww < host.length() - 1;
     }
 
     private static boolean hasAlphanumeric(String value) {

@@ -53,112 +53,128 @@ public final class PaperComponentChat {
         boolean hoverEvents = !isConsole && (Config.getGlobal() == null || Config.getGlobal().HOVER_EVENTS);
 
         TextComponent.Builder root = Component.text();
-        ChatComponentParser.parseComponentMessage(resolvedMessage, resolvedBypass, linkUrls, new ChatComponentParser.ComponentSink() {
-            @Override
-            public void appendText(String text, LegacyStyle style) {
-                root.append(applyStyle(Component.text(text), style));
-            }
-
-            @Override
-            public void appendUrl(String displayText, String url, LegacyStyle style) {
-                root.append(applyStyle(Component.text(displayText), style).clickEvent(ClickEvent.openUrl(url)));
-            }
-
-            @Override
-            public void appendCommand(String rawCommand, String rawDisplay) {
-                appendCommand(rawCommand, rawDisplay, true);
-            }
-
-            @Override
-            public void appendCommand(String rawCommand, String rawDisplay, boolean showHover) {
-                String command = Chat.unescapeComponent(rawCommand);
-                String displayText = Chat.unescapeComponent(rawDisplay);
-                Component component = buildLegacyComponent(displayText, null, true);
-                if (!isConsole) {
-                    component = component.clickEvent(ClickEvent.runCommand(command));
-                    if (hoverEvents && showHover) {
-                        component = component.hoverEvent(HoverEvent.showText(buildLegacyComponent(StringUtils.hoverCommandFilter(command), null, false)));
-                    }
-                }
-                root.append(component);
-            }
-
-            @Override
-            public void appendPopup(String rawHover, String rawDisplay) {
-                String hoverText = Chat.unescapeComponent(rawHover);
-                String displayText = Chat.unescapeComponent(rawDisplay);
-                Component component = buildLegacyComponent(displayText, null, true);
-                if (hoverEvents && !hoverText.isEmpty()) {
-                    component = component.hoverEvent(HoverEvent.showText(buildLegacyComponent(hoverText, null, false)));
-                }
-                root.append(component);
-            }
-
-            @Override
-            public void appendTranslate(String rawKey, String rawFallback, String rawHover, String rawSuggestCmd, String rawConsoleFallback, LegacyStyle inheritedStyle) {
-                String key = Chat.unescapeComponent(rawKey);
-                String fallback = Chat.unescapeComponent(rawFallback);
-                String hoverText = Chat.unescapeComponent(rawHover);
-                String suggestCmd = Chat.unescapeComponent(rawSuggestCmd);
-                String consoleFallback = Chat.unescapeComponent(rawConsoleFallback);
-
-                if (isConsole) {
-                    String consoleText = !consoleFallback.isEmpty() ? consoleFallback : fallback;
-                    root.append(buildLegacyComponent(consoleText, inheritedStyle, true));
-                    return;
-                }
-
-                ChatComponentParser.StyledText styledFallback = ChatComponentParser.extractLeadingStyle(fallback, inheritedStyle, true);
-                Component component = applyStyle(Component.translatable(key, styledFallback.text()), styledFallback.style());
-                if (hoverEvents && !hoverText.isEmpty()) {
-                    component = component.hoverEvent(HoverEvent.showText(buildLegacyComponent(hoverText, null, false)));
-                }
-                if (!suggestCmd.isEmpty()) {
-                    component = component.clickEvent(ClickEvent.suggestCommand(suggestCmd));
-                }
-                root.append(component);
-            }
-
-            @Override
-            public void appendSuggest(String rawCommand, String rawHover, String rawDisplay, String rawConsoleDisplay, LegacyStyle inheritedStyle) {
-                String command = Chat.unescapeComponent(rawCommand);
-                String hoverText = Chat.unescapeComponent(rawHover);
-                String displayText = Chat.unescapeComponent(rawDisplay);
-                String consoleDisplay = Chat.unescapeComponent(rawConsoleDisplay);
-
-                if (isConsole) {
-                    String consoleText = !consoleDisplay.isEmpty() ? consoleDisplay : displayText;
-                    root.append(buildLegacyComponent(consoleText, inheritedStyle, true));
-                    return;
-                }
-
-                Component component = buildLegacyComponent(displayText, inheritedStyle, true);
-                if (!command.isEmpty()) {
-                    component = component.clickEvent(ClickEvent.suggestCommand(command));
-                }
-                if (hoverEvents && !hoverText.isEmpty()) {
-                    component = component.hoverEvent(HoverEvent.showText(buildLegacyComponent(hoverText, null, false)));
-                }
-                root.append(component);
-            }
-
-            @Override
-            public void appendBypass(String bypassText) {
-                root.append(Component.text(bypassText));
-            }
-
-            @Override
-            public void appendBypass(String text, boolean strike) {
-                // Sign text stays literal; never interpret its embedded tags or links.
-                root.append(Component.text(text).decoration(TextDecoration.STRIKETHROUGH, strike));
-            }
-        });
+        ChatComponentParser.parseComponentMessage(
+                resolvedMessage,
+                resolvedBypass,
+                linkUrls,
+                new AdventureComponentSink(root, isConsole, hoverEvents));
 
         // Use asComponent() instead of build() for Adventure 4.x (Paper/Leaves/Purpur 1.21.x)
         // and Adventure 5.x (Paper/Folia 26.x) binary compatibility: Adventure 5 changed
         // ComponentBuilder.build() erasure from BuildableComponent to Component, whereas
         // asComponent() keeps descriptor ()Lnet/kyori/adventure/text/Component; in both.
         return root.asComponent();
+    }
+
+    private static final class AdventureComponentSink implements ChatComponentParser.ComponentSink {
+        private final TextComponent.Builder root;
+        private final boolean isConsole;
+        private final boolean hoverEvents;
+
+        private AdventureComponentSink(TextComponent.Builder root, boolean isConsole, boolean hoverEvents) {
+            this.root = root;
+            this.isConsole = isConsole;
+            this.hoverEvents = hoverEvents;
+        }
+
+        @Override
+        public void appendText(String text, LegacyStyle style) {
+            root.append(applyStyle(Component.text(text), style));
+        }
+
+        @Override
+        public void appendUrl(String displayText, String url, LegacyStyle style) {
+            root.append(applyStyle(Component.text(displayText), style).clickEvent(ClickEvent.openUrl(url)));
+        }
+
+        @Override
+        public void appendCommand(String rawCommand, String rawDisplay) {
+            appendCommand(rawCommand, rawDisplay, true);
+        }
+
+        @Override
+        public void appendCommand(String rawCommand, String rawDisplay, boolean showHover) {
+            String command = Chat.unescapeComponent(rawCommand);
+            String displayText = Chat.unescapeComponent(rawDisplay);
+            Component component = buildLegacyComponent(displayText, null, true);
+            if (!isConsole) {
+                component = component.clickEvent(ClickEvent.runCommand(command));
+                if (hoverEvents && showHover) {
+                    component = component.hoverEvent(HoverEvent.showText(buildLegacyComponent(StringUtils.hoverCommandFilter(command), null, false)));
+                }
+            }
+            root.append(component);
+        }
+
+        @Override
+        public void appendPopup(String rawHover, String rawDisplay) {
+            String hoverText = Chat.unescapeComponent(rawHover);
+            String displayText = Chat.unescapeComponent(rawDisplay);
+            Component component = buildLegacyComponent(displayText, null, true);
+            if (hoverEvents && !hoverText.isEmpty()) {
+                component = component.hoverEvent(HoverEvent.showText(buildLegacyComponent(hoverText, null, false)));
+            }
+            root.append(component);
+        }
+
+        @Override
+        public void appendTranslate(String rawKey, String rawFallback, String rawHover, String rawSuggestCmd, String rawConsoleFallback, LegacyStyle inheritedStyle) {
+            String key = Chat.unescapeComponent(rawKey);
+            String fallback = Chat.unescapeComponent(rawFallback);
+            String hoverText = Chat.unescapeComponent(rawHover);
+            String suggestCmd = Chat.unescapeComponent(rawSuggestCmd);
+            String consoleFallback = Chat.unescapeComponent(rawConsoleFallback);
+
+            if (isConsole) {
+                String consoleText = !consoleFallback.isEmpty() ? consoleFallback : fallback;
+                root.append(buildLegacyComponent(consoleText, inheritedStyle, true));
+                return;
+            }
+
+            ChatComponentParser.StyledText styledFallback = ChatComponentParser.extractLeadingStyle(fallback, inheritedStyle, true);
+            Component component = applyStyle(Component.translatable(key, styledFallback.text()), styledFallback.style());
+            if (hoverEvents && !hoverText.isEmpty()) {
+                component = component.hoverEvent(HoverEvent.showText(buildLegacyComponent(hoverText, null, false)));
+            }
+            if (!suggestCmd.isEmpty()) {
+                component = component.clickEvent(ClickEvent.suggestCommand(suggestCmd));
+            }
+            root.append(component);
+        }
+
+        @Override
+        public void appendSuggest(String rawCommand, String rawHover, String rawDisplay, String rawConsoleDisplay, LegacyStyle inheritedStyle) {
+            String command = Chat.unescapeComponent(rawCommand);
+            String hoverText = Chat.unescapeComponent(rawHover);
+            String displayText = Chat.unescapeComponent(rawDisplay);
+            String consoleDisplay = Chat.unescapeComponent(rawConsoleDisplay);
+
+            if (isConsole) {
+                String consoleText = !consoleDisplay.isEmpty() ? consoleDisplay : displayText;
+                root.append(buildLegacyComponent(consoleText, inheritedStyle, true));
+                return;
+            }
+
+            Component component = buildLegacyComponent(displayText, inheritedStyle, true);
+            if (!command.isEmpty()) {
+                component = component.clickEvent(ClickEvent.suggestCommand(command));
+            }
+            if (hoverEvents && !hoverText.isEmpty()) {
+                component = component.hoverEvent(HoverEvent.showText(buildLegacyComponent(hoverText, null, false)));
+            }
+            root.append(component);
+        }
+
+        @Override
+        public void appendBypass(String bypassText) {
+            root.append(Component.text(bypassText));
+        }
+
+        @Override
+        public void appendBypass(String text, boolean strike) {
+            // Sign text stays literal; never interpret its embedded tags or links.
+            root.append(Component.text(text).decoration(TextDecoration.STRIKETHROUGH, strike));
+        }
     }
 
     static boolean sendMessage(CommandSender sender, String message) {

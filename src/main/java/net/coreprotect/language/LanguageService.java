@@ -40,6 +40,8 @@ public final class LanguageService {
     private static final Gson GSON = new Gson();
     private static final Object LOCK = ConfigFile.LANGUAGE_LOCK;
     private static final Set<TranslationRequest> IN_FLIGHT = new HashSet<>();
+    private static final Set<String> ZH_CN_ALIASES = Set.of("zh", "zh-cn", "zh-hans", "zh-sg", "cn", "chs");
+    private static final Set<String> ZH_TW_ALIASES = Set.of("zh-tw", "zh-hk", "zh-mo", "zh-hant", "tw", "cht");
     private static volatile String activeLanguage = "";
 
     private LanguageService() {
@@ -63,20 +65,10 @@ public final class LanguageService {
         if (normalized.isEmpty() || normalized.equals("en") || normalized.startsWith("en-")) {
             return "en";
         }
-        if (normalized.equals("zh")
-                || normalized.equals("zh-cn")
-                || normalized.equals("zh-hans")
-                || normalized.equals("zh-sg")
-                || normalized.equals("cn")
-                || normalized.equals("chs")) {
+        if (ZH_CN_ALIASES.contains(normalized)) {
             return "zh-cn";
         }
-        if (normalized.equals("zh-tw")
-                || normalized.equals("zh-hk")
-                || normalized.equals("zh-mo")
-                || normalized.equals("zh-hant")
-                || normalized.equals("tw")
-                || normalized.equals("cht")) {
+        if (ZH_TW_ALIASES.contains(normalized)) {
             return "zh-tw";
         }
         return normalized;
@@ -222,106 +214,137 @@ public final class LanguageService {
         TranslationRequest currentRequest = null;
 
         try {
-            Set<String> phraseNames;
-            Map<String, String> requestPhrases;
-            synchronized (LOCK) {
-                if (isAborted(abortCheck)) {
-                    return;
-                }
-                activeLanguage = languageCode;
-                if (languageCode.startsWith("en") || languageCode.length() < 2) {
-                    ConfigFile.resetCache(normalizedDir, ConfigFile.LANGUAGE_CACHE, ConfigFile.LANGUAGE);
-                    return;
-                }
-                // Bundled languages are loaded 100% offline with zero network calls to coreprotect.net
-                if (applyBundledLanguage(languageCode, logger)) {
-                    return;
-                }
-                if (isValidCache(normalizedDir, pluginVersion, languageCode)) {
-                    return;
-                }
-                if (isAborted(abortCheck)) {
-                    return;
-                }
-                TranslationRequest request = new TranslationRequest(normalizedDir, languageCode, ConfigFile.getLanguageEpoch());
-                if (!IN_FLIGHT.add(request)) {
-                    return;
-                }
-                currentRequest = request;
-
-                phraseNames = new HashSet<>();
-                requestPhrases = new LinkedHashMap<>();
-                for (Phrase phrase : Phrase.values()) {
-                    phraseNames.add(phrase.name());
-                    String userPhrase = phrase.getUserPhrase();
-                    requestPhrases.put(phrase.name(), userPhrase == null ? "" : userPhrase);
-                }
-                requestPhrases.put("DATA_VERSION", pluginVersion == null ? "" : pluginVersion);
-                requestPhrases.put("DATA_LANGUAGE", languageCode);
-            }
-
-            if (isAborted(abortCheck)) {
+            PreparedTranslation prepared = prepareTranslationRequest(normalizedDir, languageCode, pluginVersion, logger, abortCheck);
+            if (prepared == null) {
                 return;
             }
+            currentRequest = prepared.request;
 
-            Map<Phrase, String> translated = requestTranslation(endpointUrl, requestPhrases, phraseNames, abortCheck);
-            if (!translated.isEmpty() && !isAborted(abortCheck)) {
-                synchronized (LOCK) {
-                    if (isAborted(abortCheck) || ConfigFile.getLanguageEpoch() != currentRequest.generation) {
-                        return;
-                    }
-                    for (Map.Entry<Phrase, String> entry : translated.entrySet()) {
-                        Phrase phrase = entry.getKey();
-                        if (Objects.equals(phrase.getPhrase(), phrase.getUserPhrase())) {
-                            Language.setTranslatedPhrase(phrase, entry.getValue());
-                        }
-                    }
-                    writeCache(normalizedDir.resolve(ConfigFile.LANGUAGE_CACHE), pluginVersion, languageCode, translated);
-                }
+            if (!isAborted(abortCheck)) {
+                Map<Phrase, String> translated = requestTranslation(endpointUrl, prepared.requestPhrases, prepared.phraseNames, abortCheck);
+                applyTranslatedPhrases(normalizedDir, pluginVersion, languageCode, currentRequest, translated, abortCheck);
             }
         }
-        catch (ClosedByInterruptException e) {
-            return;
+        catch (ClosedByInterruptException ignored) {
+            // Interrupted while reading or writing translation data
         }
         catch (Exception e) {
-            if (isAborted(abortCheck) || Thread.currentThread().isInterrupted()) {
-                return;
-            }
-            ErrorReporter.report(e);
-            if (logger != null) {
-                logger.log(Level.WARNING, "Unable to translate HyperProtect language phrases.", e);
-            }
+            reportTranslationFailure(e, logger, abortCheck);
         }
         finally {
-            if (currentRequest != null) {
-                synchronized (LOCK) {
-                    IN_FLIGHT.remove(currentRequest);
+            releaseInFlightRequest(currentRequest);
+        }
+    }
+
+    private static PreparedTranslation prepareTranslationRequest(
+            Path normalizedDir,
+            String languageCode,
+            String pluginVersion,
+            Logger logger,
+            BooleanSupplier abortCheck) throws IOException {
+        synchronized (LOCK) {
+            if (isAborted(abortCheck)) {
+                return null;
+            }
+            activeLanguage = languageCode;
+            if (isEnglishOrShortCode(languageCode)) {
+                ConfigFile.resetCache(normalizedDir, ConfigFile.LANGUAGE_CACHE, ConfigFile.LANGUAGE);
+                return null;
+            }
+            // Bundled languages are loaded 100% offline with zero network calls to coreprotect.net
+            if (applyBundledLanguage(languageCode, logger)
+                    || isValidCache(normalizedDir, pluginVersion, languageCode)
+                    || isAborted(abortCheck)) {
+                return null;
+            }
+            TranslationRequest request = new TranslationRequest(normalizedDir, languageCode, ConfigFile.getLanguageEpoch());
+            if (!IN_FLIGHT.add(request)) {
+                return null;
+            }
+            boolean completed = false;
+            try {
+                PreparedTranslation prepared = buildPreparedTranslation(request, pluginVersion, languageCode);
+                completed = true;
+                return prepared;
+            }
+            finally {
+                if (!completed) {
+                    IN_FLIGHT.remove(request);
                 }
             }
         }
     }
 
+    private static boolean isEnglishOrShortCode(String languageCode) {
+        return languageCode.startsWith("en") || languageCode.length() < 2;
+    }
+
+    private static PreparedTranslation buildPreparedTranslation(TranslationRequest request, String pluginVersion, String languageCode) {
+        Set<String> phraseNames = new HashSet<>();
+        Map<String, String> requestPhrases = new LinkedHashMap<>();
+        for (Phrase phrase : Phrase.values()) {
+            phraseNames.add(phrase.name());
+            String userPhrase = phrase.getUserPhrase();
+            requestPhrases.put(phrase.name(), userPhrase == null ? "" : userPhrase);
+        }
+        requestPhrases.put("DATA_VERSION", pluginVersion == null ? "" : pluginVersion);
+        requestPhrases.put("DATA_LANGUAGE", languageCode);
+        return new PreparedTranslation(request, phraseNames, requestPhrases);
+    }
+
+    private static void applyTranslatedPhrases(
+            Path normalizedDir,
+            String pluginVersion,
+            String languageCode,
+            TranslationRequest currentRequest,
+            Map<Phrase, String> translated,
+            BooleanSupplier abortCheck) throws IOException {
+        if (translated.isEmpty() || isAborted(abortCheck)) {
+            return;
+        }
+        synchronized (LOCK) {
+            if (isAborted(abortCheck) || ConfigFile.getLanguageEpoch() != currentRequest.generation) {
+                return;
+            }
+            for (Map.Entry<Phrase, String> entry : translated.entrySet()) {
+                Phrase phrase = entry.getKey();
+                if (Objects.equals(phrase.getPhrase(), phrase.getUserPhrase())) {
+                    Language.setTranslatedPhrase(phrase, entry.getValue());
+                }
+            }
+            writeCache(normalizedDir.resolve(ConfigFile.LANGUAGE_CACHE), pluginVersion, languageCode, translated);
+        }
+    }
+
+    private static void reportTranslationFailure(Exception e, Logger logger, BooleanSupplier abortCheck) {
+        if (isAborted(abortCheck)) {
+            return;
+        }
+        ErrorReporter.report(e);
+        if (logger != null) {
+            logger.log(Level.WARNING, "Unable to translate HyperProtect language phrases.", e);
+        }
+    }
+
+    private static void releaseInFlightRequest(TranslationRequest currentRequest) {
+        if (currentRequest != null) {
+            synchronized (LOCK) {
+                IN_FLIGHT.remove(currentRequest);
+            }
+        }
+    }
+
     static boolean isValidCache(Path dataDirectory, String pluginVersion, String languageCode) throws IOException {
-        if (dataDirectory == null || pluginVersion == null || pluginVersion.isEmpty() || languageCode == null || languageCode.isEmpty()) {
+        if (dataDirectory == null || isNullOrEmpty(pluginVersion) || isNullOrEmpty(languageCode)) {
             return false;
         }
         Path languagePath = dataDirectory.resolve(ConfigFile.LANGUAGE);
         Path languageCachePath = dataDirectory.resolve(ConfigFile.LANGUAGE_CACHE);
-        if (!Files.isRegularFile(languagePath) || !Files.isReadable(languagePath)
-                || !Files.isRegularFile(languageCachePath) || !Files.isReadable(languageCachePath)) {
+        if (!isReadableRegularFile(languagePath) || !isReadableRegularFile(languageCachePath)) {
             return false;
         }
         try {
-            String headerString;
-            try (BufferedReader reader = Files.newBufferedReader(languageCachePath, StandardCharsets.UTF_8)) {
-                headerString = reader.readLine();
-            }
-            if (headerString == null) {
-                return false;
-            }
-            if (!headerString.isEmpty() && headerString.charAt(0) == '\uFEFF') {
-                headerString = headerString.substring(1);
-            }
+            String headerString = readCacheHeaderLine(languageCachePath);
             String expectedHeader = "# HyperProtect v" + pluginVersion + " Language Cache (" + languageCode + ")";
             if (!expectedHeader.equals(headerString)) {
                 return false;
@@ -331,6 +354,25 @@ public final class LanguageService {
         catch (IOException e) {
             return false;
         }
+    }
+
+    private static boolean isNullOrEmpty(String value) {
+        return value == null || value.isEmpty();
+    }
+
+    private static boolean isReadableRegularFile(Path path) {
+        return Files.isRegularFile(path) && Files.isReadable(path);
+    }
+
+    private static String readCacheHeaderLine(Path languageCachePath) throws IOException {
+        String headerString;
+        try (BufferedReader reader = Files.newBufferedReader(languageCachePath, StandardCharsets.UTF_8)) {
+            headerString = reader.readLine();
+        }
+        if (headerString != null && !headerString.isEmpty() && headerString.charAt(0) == '\uFEFF') {
+            return headerString.substring(1);
+        }
+        return headerString;
     }
 
     private static void writeCache(Path cachePath, String pluginVersion, String languageCode, Map<Phrase, String> translated) throws IOException {
@@ -397,21 +439,26 @@ public final class LanguageService {
             if (!phraseNames.contains(entry.getKey())) {
                 continue;
             }
-            JsonElement element = entry.getValue();
-            if (element == null || !element.isJsonPrimitive() || !element.getAsJsonPrimitive().isString()) {
-                continue;
-            }
-            String value = element.getAsString().trim();
-            if (value.isEmpty()) {
+            String value = extractNonEmptyJsonString(entry.getValue());
+            if (value == null) {
                 continue;
             }
             try {
                 translated.put(Phrase.valueOf(entry.getKey()), value);
             }
             catch (IllegalArgumentException ignored) {
+                // Ignore unknown phrase keys returned by remote translator
             }
         }
         return translated;
+    }
+
+    private static String extractNonEmptyJsonString(JsonElement element) {
+        if (element == null || !element.isJsonPrimitive() || !element.getAsJsonPrimitive().isString()) {
+            return null;
+        }
+        String value = element.getAsString().trim();
+        return value.isEmpty() ? null : value;
     }
 
     private static String normalizeLanguage(String language) {
@@ -420,6 +467,18 @@ public final class LanguageService {
 
     private static boolean isAborted(BooleanSupplier abortCheck) {
         return abortCheck.getAsBoolean() || Thread.currentThread().isInterrupted();
+    }
+
+    private static final class PreparedTranslation {
+        private final TranslationRequest request;
+        private final Set<String> phraseNames;
+        private final Map<String, String> requestPhrases;
+
+        private PreparedTranslation(TranslationRequest request, Set<String> phraseNames, Map<String, String> requestPhrases) {
+            this.request = request;
+            this.phraseNames = phraseNames;
+            this.requestPhrases = requestPhrases;
+        }
     }
 
     private static final class TranslationRequest {

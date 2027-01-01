@@ -157,54 +157,23 @@ public final class UpdateCheckService {
     public static void runPeriodicCheck(boolean startup, BooleanSupplier aborted) {
         BooleanSupplier abortCheck = aborted != null ? aborted : () -> false;
         long capturedEpoch = EPOCH.get();
-        if (isAborted(abortCheck) || capturedEpoch != EPOCH.get() || !enabled.get()) {
-            return;
-        }
-        if (currentVersion.isEmpty()) {
+        if (shouldAbortCheck(capturedEpoch, abortCheck) || currentVersion.isEmpty()) {
             return;
         }
 
         CompletableFuture<Void> marker = new CompletableFuture<>();
         InFlightCheck check = new InFlightCheck(capturedEpoch, marker);
-        boolean registered = false;
-        InFlightCheck existingCheck = null;
-        while (true) {
-            if (isAborted(abortCheck) || capturedEpoch != EPOCH.get() || !enabled.get()) {
-                marker.complete(null);
-                return;
-            }
-            InFlightCheck existing = inFlight.get();
-            if (existing != null && existing.epoch == capturedEpoch && !existing.future.isDone()) {
-                existingCheck = existing;
-                break;
-            }
-            if (inFlight.compareAndSet(existing, check)) {
-                registered = true;
-                break;
-            }
+        InFlightCheck active = tryRegisterPeriodicCheck(capturedEpoch, check, abortCheck);
+        if (active == null) {
+            marker.complete(null);
+            return;
         }
 
+        boolean registered = active == check;
         if (!registered) {
             marker.complete(null);
             if (!startup) {
-                if (existingCheck != null) {
-                    while (!existingCheck.future.isDone() && !isAborted(abortCheck)
-                            && capturedEpoch == EPOCH.get() && enabled.get()) {
-                        try {
-                            existingCheck.future.get(50L, TimeUnit.MILLISECONDS);
-                        }
-                        catch (java.util.concurrent.TimeoutException e) {
-                            // Continue waiting until the active check finishes or is aborted
-                        }
-                        catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
-                            break;
-                        }
-                        catch (Exception e) {
-                            break;
-                        }
-                    }
-                }
+                awaitExistingCheck(active, capturedEpoch, abortCheck);
                 return;
             }
         }
@@ -216,6 +185,39 @@ public final class UpdateCheckService {
             marker.complete(null);
             if (registered) {
                 inFlight.compareAndSet(check, null);
+            }
+        }
+    }
+
+    private static InFlightCheck tryRegisterPeriodicCheck(long capturedEpoch, InFlightCheck check, BooleanSupplier abortCheck) {
+        while (true) {
+            if (shouldAbortCheck(capturedEpoch, abortCheck)) {
+                return null;
+            }
+            InFlightCheck existing = inFlight.get();
+            if (existing != null && existing.epoch == capturedEpoch && !existing.future.isDone()) {
+                return existing;
+            }
+            if (inFlight.compareAndSet(existing, check)) {
+                return check;
+            }
+        }
+    }
+
+    private static void awaitExistingCheck(InFlightCheck existingCheck, long capturedEpoch, BooleanSupplier abortCheck) {
+        while (!existingCheck.future.isDone() && !shouldAbortCheck(capturedEpoch, abortCheck)) {
+            try {
+                existingCheck.future.get(50L, TimeUnit.MILLISECONDS);
+            }
+            catch (java.util.concurrent.TimeoutException ignored) {
+                // Continue waiting until the active check finishes or is aborted
+            }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+            catch (Exception e) {
+                break;
             }
         }
     }
@@ -265,64 +267,84 @@ public final class UpdateCheckService {
         long capturedEpoch = EPOCH.get();
         Object identity = alertIdentity(user);
 
-        if (knownLatest != null || (knownEdge != null && !communityEdition)) {
-            if (alerted.add(identity)) {
-                if (onAlertRecorded != null) {
-                    onAlertRecorded.run();
-                }
-                scheduleAlert(user, knownLatest, knownEdge, communityEdition, capturedEpoch, identity, onAlertCleared);
+        if (hasApplicableUpdate(knownLatest, knownEdge, communityEdition)) {
+            recordAndScheduleAlert(user, knownLatest, knownEdge, communityEdition, capturedEpoch, identity, onAlertRecorded, onAlertCleared);
+            return;
+        }
+
+        if (!enabled.get() || !isStale() || !tryClaimPendingAlert(identity, capturedEpoch)) {
+            return;
+        }
+
+        requestAsyncCheck(capturedEpoch).whenComplete((ignored, error) ->
+                completePendingCommandAlert(user, identity, capturedEpoch, error, onAlertRecorded, onAlertCleared));
+    }
+
+    private static boolean hasApplicableUpdate(String latest, String edge, boolean communityEdition) {
+        return latest != null || (edge != null && !communityEdition);
+    }
+
+    private static void recordAndScheduleAlert(
+            CommandSender user,
+            String latest,
+            String edge,
+            boolean communityEdition,
+            long capturedEpoch,
+            Object identity,
+            Runnable onAlertRecorded,
+            Runnable onAlertCleared) {
+        if (alerted.add(identity)) {
+            if (onAlertRecorded != null) {
+                onAlertRecorded.run();
             }
-            return;
+            scheduleAlert(user, latest, edge, communityEdition, capturedEpoch, identity, onAlertCleared);
         }
+    }
 
-        if (!enabled.get() || !isStale()) {
-            return;
-        }
-
+    private static boolean tryClaimPendingAlert(Object identity, long capturedEpoch) {
         while (true) {
-            if (capturedEpoch != EPOCH.get() || !enabled.get()) {
-                return;
+            if (!isEpochActive(capturedEpoch)) {
+                return false;
             }
             Long existingEpoch = pendingAlerts.putIfAbsent(identity, capturedEpoch);
             if (existingEpoch == null) {
                 break;
             }
             if (existingEpoch.longValue() >= capturedEpoch) {
-                return;
+                return false;
             }
             if (pendingAlerts.replace(identity, existingEpoch, capturedEpoch)) {
                 break;
             }
         }
 
-        if (capturedEpoch != EPOCH.get() || !enabled.get()) {
+        if (!isEpochActive(capturedEpoch)) {
             pendingAlerts.remove(identity, capturedEpoch);
+            return false;
+        }
+        return true;
+    }
+
+    private static void completePendingCommandAlert(
+            CommandSender user,
+            Object identity,
+            long capturedEpoch,
+            Throwable error,
+            Runnable onAlertRecorded,
+            Runnable onAlertCleared) {
+        if (!pendingAlerts.remove(identity, capturedEpoch) || !isEpochActive(capturedEpoch)) {
             return;
         }
-
-        requestAsyncCheck(capturedEpoch).whenComplete((ignored, error) -> {
-            if (!pendingAlerts.remove(identity, capturedEpoch) || capturedEpoch != EPOCH.get()) {
-                return;
-            }
-            if (error != null || !enabled.get() || explicitlyDisabled.get()) {
-                return;
-            }
-            if (!isSenderConnected(user)) {
-                return;
-            }
-            String latest = latestVersion();
-            String edge = latestEdgeVersion.get();
-            boolean isCe = VersionUtils.isCommunityEdition();
-            if (latest == null && (edge == null || isCe)) {
-                return;
-            }
-            if (alerted.add(identity)) {
-                if (onAlertRecorded != null) {
-                    onAlertRecorded.run();
-                }
-                scheduleAlert(user, latest, edge, isCe, capturedEpoch, identity, onAlertCleared);
-            }
-        });
+        if (error != null || explicitlyDisabled.get() || !isSenderConnected(user)) {
+            return;
+        }
+        String latest = latestVersion();
+        String edge = latestEdgeVersion.get();
+        boolean isCe = VersionUtils.isCommunityEdition();
+        if (!hasApplicableUpdate(latest, edge, isCe)) {
+            return;
+        }
+        recordAndScheduleAlert(user, latest, edge, isCe, capturedEpoch, identity, onAlertRecorded, onAlertCleared);
     }
 
     public static String parseRemoteVersion(String response) {
@@ -383,6 +405,7 @@ public final class UpdateCheckService {
             }
         }
         catch (Exception ignored) {
+            // Fall back to default GitHub releases URL on malformed JSON
         }
         return GITHUB_RELEASES_URL;
     }
@@ -396,31 +419,8 @@ public final class UpdateCheckService {
             JsonArray versions = root.getAsJsonArray();
             String bestRelease = null;
             for (JsonElement element : versions) {
-                if (!element.isJsonObject()) {
-                    continue;
-                }
-                JsonObject obj = element.getAsJsonObject();
-                JsonElement statusEl = obj.get("status");
-                if (statusEl != null && !statusEl.isJsonNull()) {
-                    String status = statusEl.getAsString();
-                    if (!"listed".equalsIgnoreCase(status)) {
-                        continue;
-                    }
-                }
-                JsonElement typeEl = obj.get("version_type");
-                String versionType = (typeEl != null && !typeEl.isJsonNull()) ? typeEl.getAsString() : "release";
-                if (!"release".equalsIgnoreCase(versionType)) {
-                    continue;
-                }
-                JsonElement numberEl = obj.get("version_number");
-                if (numberEl == null || numberEl.isJsonNull()) {
-                    continue;
-                }
-                String normalized = normalizePlainVersion(numberEl.getAsString());
-                if (normalized == null) {
-                    continue;
-                }
-                if (bestRelease == null || VersionUtils.newVersion(bestRelease, normalized)) {
+                String normalized = extractListedReleaseVersion(element);
+                if (normalized != null && (bestRelease == null || VersionUtils.newVersion(bestRelease, normalized))) {
                     bestRelease = normalized;
                 }
             }
@@ -431,43 +431,59 @@ public final class UpdateCheckService {
         }
     }
 
+    private static String extractListedReleaseVersion(JsonElement element) {
+        if (!element.isJsonObject()) {
+            return null;
+        }
+        JsonObject obj = element.getAsJsonObject();
+        JsonElement statusEl = obj.get("status");
+        if (statusEl != null && !statusEl.isJsonNull() && !"listed".equalsIgnoreCase(statusEl.getAsString())) {
+            return null;
+        }
+        JsonElement typeEl = obj.get("version_type");
+        String versionType = (typeEl != null && !typeEl.isJsonNull()) ? typeEl.getAsString() : "release";
+        if (!"release".equalsIgnoreCase(versionType)) {
+            return null;
+        }
+        JsonElement numberEl = obj.get("version_number");
+        return (numberEl == null || numberEl.isJsonNull()) ? null : normalizePlainVersion(numberEl.getAsString());
+    }
+
     private static String normalizePlainVersion(String raw) {
         if (raw == null) {
             return null;
         }
         String trimmed = raw.trim();
-        if (trimmed.isEmpty()) {
-            return null;
-        }
         if (trimmed.startsWith("v") || trimmed.startsWith("V")) {
             trimmed = trimmed.substring(1).trim();
         }
-        int dashIndex = trimmed.indexOf('-');
-        int plusIndex = trimmed.indexOf('+');
-        int cutIndex = -1;
-        if (dashIndex >= 0 && plusIndex >= 0) {
-            cutIndex = Math.min(dashIndex, plusIndex);
-        }
-        else if (dashIndex >= 0) {
-            cutIndex = dashIndex;
-        }
-        else if (plusIndex >= 0) {
-            cutIndex = plusIndex;
-        }
+        int cutIndex = findVersionSuffixCutIndex(trimmed);
         if (cutIndex >= 0) {
-            String suffix = trimmed.substring(cutIndex + 1);
-            for (int i = 0; i < suffix.length(); i++) {
-                char c = suffix.charAt(i);
-                if (Character.isWhitespace(c) || c == '<' || c == '>') {
-                    return null;
-                }
+            if (!isValidVersionSuffix(trimmed.substring(cutIndex + 1))) {
+                return null;
             }
             trimmed = trimmed.substring(0, cutIndex).trim();
         }
-        if (!VERSION_BASE_PATTERN.matcher(trimmed).matches()) {
-            return null;
+        return VERSION_BASE_PATTERN.matcher(trimmed).matches() ? trimmed : null;
+    }
+
+    private static int findVersionSuffixCutIndex(String version) {
+        int dashIndex = version.indexOf('-');
+        int plusIndex = version.indexOf('+');
+        if (dashIndex >= 0 && plusIndex >= 0) {
+            return Math.min(dashIndex, plusIndex);
         }
-        return trimmed;
+        return dashIndex >= 0 ? dashIndex : plusIndex;
+    }
+
+    private static boolean isValidVersionSuffix(String suffix) {
+        for (int i = 0; i < suffix.length(); i++) {
+            char c = suffix.charAt(i);
+            if (Character.isWhitespace(c) || c == '<' || c == '>') {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean isStale() {
@@ -476,16 +492,12 @@ public final class UpdateCheckService {
     }
 
     private static CompletableFuture<Void> requestAsyncCheck(long capturedEpoch) {
-        if (capturedEpoch != EPOCH.get() || !enabled.get()) {
-            return CompletableFuture.completedFuture(null);
-        }
-        String version = currentVersion;
-        if (version.isEmpty()) {
+        if (!isEpochActive(capturedEpoch) || currentVersion.isEmpty()) {
             return CompletableFuture.completedFuture(null);
         }
 
         while (true) {
-            if (capturedEpoch != EPOCH.get() || !enabled.get()) {
+            if (!isEpochActive(capturedEpoch)) {
                 return CompletableFuture.completedFuture(null);
             }
             InFlightCheck existing = inFlight.get();
@@ -495,87 +507,112 @@ public final class UpdateCheckService {
             CompletableFuture<Void> placeholder = new CompletableFuture<>();
             InFlightCheck next = new InFlightCheck(capturedEpoch, placeholder);
             if (inFlight.compareAndSet(existing, next)) {
-                if (capturedEpoch != EPOCH.get() || !enabled.get()) {
-                    inFlight.compareAndSet(next, null);
-                    placeholder.cancel(false);
-                    return placeholder;
-                }
-                CompletableFuture.runAsync(() -> {
-                    try {
-                        performCheck(false, capturedEpoch, () -> capturedEpoch != EPOCH.get() || !enabled.get());
-                        placeholder.complete(null);
-                    }
-                    catch (Throwable t) {
-                        placeholder.completeExceptionally(t);
-                    }
-                    finally {
-                        inFlight.compareAndSet(next, null);
-                    }
-                });
-                return placeholder;
+                return startAsyncCheckTask(capturedEpoch, next);
             }
         }
     }
 
+    private static CompletableFuture<Void> startAsyncCheckTask(long capturedEpoch, InFlightCheck next) {
+        CompletableFuture<Void> placeholder = next.future;
+        if (!isEpochActive(capturedEpoch)) {
+            inFlight.compareAndSet(next, null);
+            placeholder.cancel(false);
+            return placeholder;
+        }
+        CompletableFuture.runAsync(() -> {
+            try {
+                performCheck(false, capturedEpoch, () -> !isEpochActive(capturedEpoch));
+                placeholder.complete(null);
+            }
+            catch (Throwable t) {
+                placeholder.completeExceptionally(t);
+            }
+            finally {
+                inFlight.compareAndSet(next, null);
+            }
+        });
+        return placeholder;
+    }
+
     private static void performCheck(boolean startup, long capturedEpoch, BooleanSupplier abortCheck) {
         String version = currentVersion;
-        if (version.isEmpty() || isAborted(abortCheck) || capturedEpoch != EPOCH.get() || !enabled.get()) {
+        if (version.isEmpty() || shouldAbortCheck(capturedEpoch, abortCheck)) {
             return;
         }
         String userAgent = "HyperProtect/" + version + " (+https://github.com/MineSunshineone/HyperProtect)";
 
-        FetchOutcome releaseOutcome = fetchChannelUpdate(updateUrl, userAgent, version, MODRINTH_PROJECT_URL, abortCheck);
-        if (isAborted(abortCheck) || capturedEpoch != EPOCH.get() || !enabled.get()) {
+        FetchOutcome releaseOutcome = fetchReleaseOutcome(userAgent, version, capturedEpoch, abortCheck);
+        if (releaseOutcome == null) {
             return;
         }
-        if (releaseOutcome.kind == OutcomeKind.TRANSIENT_FAILURE
-                && fallbackUpdateUrl != null && !fallbackUpdateUrl.isBlank()) {
-            releaseOutcome = fetchChannelUpdate(fallbackUpdateUrl, userAgent, version, GITHUB_RELEASES_URL, abortCheck);
-            if (isAborted(abortCheck) || capturedEpoch != EPOCH.get() || !enabled.get()) {
-                return;
-            }
-        }
 
-        boolean edgeConfigured = updateEdgeUrl != null && !updateEdgeUrl.isBlank();
+        boolean edgeConfigured = isConfiguredEndpoint(updateEdgeUrl);
         FetchOutcome edgeOutcome = edgeConfigured
                 ? fetchChannelUpdate(updateEdgeUrl, userAgent, version, MODRINTH_PROJECT_URL, abortCheck)
                 : FetchOutcome.upToDate();
-        if (isAborted(abortCheck) || capturedEpoch != EPOCH.get() || !enabled.get()) {
+        if (shouldAbortCheck(capturedEpoch, abortCheck)) {
             return;
         }
 
-        boolean releaseSucceeded = releaseOutcome.kind != OutcomeKind.TRANSIENT_FAILURE;
-        if (releaseSucceeded) {
-            boolean upgrade = releaseOutcome.kind == OutcomeKind.UPDATE_AVAILABLE;
-            String downloadUrl = releaseOutcome.downloadUrl != null ? releaseOutcome.downloadUrl : GITHUB_RELEASES_URL;
-            latestDownloadUrl.set(downloadUrl);
-            releaseStatus = ReleaseStatus.checked(releaseOutcome.version, upgrade);
-            if (startup && upgrade) {
-                Chat.console("--------------------");
-                Chat.console(Phrase.build(Phrase.VERSION_NOTICE, releaseOutcome.version));
-                Chat.console(downloadSourceLabel(downloadUrl) + ": " + downloadUrl);
-                Chat.console("--------------------");
+        boolean releaseSucceeded = applyReleaseOutcome(startup, releaseOutcome);
+        applyEdgeOutcome(edgeOutcome);
+
+        boolean edgeSucceeded = edgeConfigured && edgeOutcome.kind != OutcomeKind.TRANSIENT_FAILURE;
+        long retryInterval = (releaseSucceeded || edgeSucceeded) ? REFRESH_INTERVAL_MILLIS : FAILURE_RETRY_INTERVAL_MILLIS;
+        nextCheckEligibleAt.set(System.currentTimeMillis() + retryInterval);
+    }
+
+    private static FetchOutcome fetchReleaseOutcome(String userAgent, String version, long capturedEpoch, BooleanSupplier abortCheck) {
+        FetchOutcome releaseOutcome = fetchChannelUpdate(updateUrl, userAgent, version, MODRINTH_PROJECT_URL, abortCheck);
+        if (shouldAbortCheck(capturedEpoch, abortCheck)) {
+            return null;
+        }
+        if (releaseOutcome.kind == OutcomeKind.TRANSIENT_FAILURE && isConfiguredEndpoint(fallbackUpdateUrl)) {
+            releaseOutcome = fetchChannelUpdate(fallbackUpdateUrl, userAgent, version, GITHUB_RELEASES_URL, abortCheck);
+            if (shouldAbortCheck(capturedEpoch, abortCheck)) {
+                return null;
             }
         }
-        else {
-            releaseStatus = releaseStatus.failed();
-        }
+        return releaseOutcome;
+    }
 
+    private static boolean applyReleaseOutcome(boolean startup, FetchOutcome releaseOutcome) {
+        if (releaseOutcome.kind == OutcomeKind.TRANSIENT_FAILURE) {
+            releaseStatus = releaseStatus.failed();
+            return false;
+        }
+        boolean upgrade = releaseOutcome.kind == OutcomeKind.UPDATE_AVAILABLE;
+        String downloadUrl = releaseOutcome.downloadUrl != null ? releaseOutcome.downloadUrl : GITHUB_RELEASES_URL;
+        latestDownloadUrl.set(downloadUrl);
+        releaseStatus = ReleaseStatus.checked(releaseOutcome.version, upgrade);
+        if (startup && upgrade) {
+            Chat.console("--------------------");
+            Chat.console(Phrase.build(Phrase.VERSION_NOTICE, releaseOutcome.version));
+            Chat.console(downloadSourceLabel(downloadUrl) + ": " + downloadUrl);
+            Chat.console("--------------------");
+        }
+        return true;
+    }
+
+    private static void applyEdgeOutcome(FetchOutcome edgeOutcome) {
         if (edgeOutcome.kind == OutcomeKind.UPDATE_AVAILABLE) {
             latestEdgeVersion.set(edgeOutcome.version);
         }
         else if (edgeOutcome.kind == OutcomeKind.UP_TO_DATE) {
             latestEdgeVersion.set(null);
         }
+    }
 
-        boolean edgeSucceeded = edgeConfigured && edgeOutcome.kind != OutcomeKind.TRANSIENT_FAILURE;
-        long now = System.currentTimeMillis();
-        if (releaseSucceeded || edgeSucceeded) {
-            nextCheckEligibleAt.set(now + REFRESH_INTERVAL_MILLIS);
-        }
-        else {
-            nextCheckEligibleAt.set(now + FAILURE_RETRY_INTERVAL_MILLIS);
-        }
+    private static boolean isConfiguredEndpoint(String url) {
+        return url != null && !url.isBlank();
+    }
+
+    private static boolean isEpochActive(long capturedEpoch) {
+        return capturedEpoch == EPOCH.get() && enabled.get();
+    }
+
+    private static boolean shouldAbortCheck(long capturedEpoch, BooleanSupplier abortCheck) {
+        return isAborted(abortCheck) || !isEpochActive(capturedEpoch);
     }
 
     private static FetchOutcome fetchChannelUpdate(

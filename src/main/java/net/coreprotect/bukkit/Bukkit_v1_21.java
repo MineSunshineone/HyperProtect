@@ -261,7 +261,8 @@ public class Bukkit_v1_21 extends BukkitAdapter {
                 return normalizePaintingArtKey(key.toString());
             }
         }
-        catch (Exception | LinkageError e) {
+        catch (Exception | LinkageError ignored) {
+            // Fall back to legacy painting art lookup when Registry.ART is unavailable.
         }
 
         return normalizePaintingArtKey(super.getPaintingArtKey(painting));
@@ -281,7 +282,8 @@ public class Bukkit_v1_21 extends BukkitAdapter {
                     return art;
                 }
             }
-            catch (Exception | LinkageError e) {
+            catch (Exception | LinkageError ignored) {
+                // Fall back to super.getPaintingArt when registry resolution fails.
             }
         }
 
