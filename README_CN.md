@@ -110,7 +110,7 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm;
 
 | 插件 | 支持版本 | 说明 |
 | :--- | :--- | :--- |
-| **CraftEngine** | `26.5 – 26.12+` | 自定义方块、家具、物品、虚拟容器与中文名；旧版 `0.0.x` 自动降级无操作 |
+| **CraftEngine** | `26.5 – 26.12.3` | 支持自定义方块、家具、物品、虚拟容器与中文名。使用 `26.12.2` API 编译，已核对 `26.12.3` 统一版 JAR 的接口。旧版 `0.0.x` 不启用联动。 |
 | **WorldEdit** | `7.3+` | 选区修改与方块实体记录（最低 API 校验 `7.1+`） |
 | **FastAsyncWorldEdit (FAWE)** | `2.11+` | 异步批处理记录（2.x 系列；编译基线 `2.15.0`） |
 
@@ -138,7 +138,7 @@ HyperProtect 通过 [bStats](https://bstats.org/plugin/bukkit/HyperProtect/35912
 
 ## 从源码构建
 
-编译依赖 `paper-api:26.4.1.build.81-alpha`，需要 **JDK 25**（`--release 21` 输出 Java 21 字节码）：
+编译依赖 `paper-api:26.4.1.build.94-beta`，需要 **JDK 25**（`--release 21` 输出 Java 21 字节码）：
 
 ```bash
 mvn test     # 运行单元测试

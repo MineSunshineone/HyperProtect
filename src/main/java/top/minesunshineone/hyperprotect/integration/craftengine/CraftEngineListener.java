@@ -49,7 +49,7 @@ import net.momirealms.craftengine.core.block.ImmutableBlockState;
 import net.momirealms.craftengine.core.item.Item;
 
 /**
- * CraftEngine 26.11 event listener handling reload cache refresh, custom blocks, custom furniture,
+ * CraftEngine event listener handling reload cache refresh, custom blocks, custom furniture,
  * {@code /co i} inspection interception (with 100ms paired Bukkit event absorption), and display/dye tracking.
  */
 public final class CraftEngineListener implements Listener {

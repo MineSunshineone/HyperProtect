@@ -110,7 +110,7 @@ If your current setup runs well, upgrading is optional. To upgrade: stop cleanly
 
 | Plugin | Supported Versions | Notes |
 | :--- | :--- | :--- |
-| **CraftEngine** | `26.5 – 26.12+` | Custom blocks, furniture, items, virtual containers, localized names; `0.0.x` safely no-ops |
+| **CraftEngine** | `26.5 – 26.12.3` | Custom blocks, furniture, items, virtual containers and localized names. Built against the `26.12.2` API; checked with the unified `26.12.3` JAR. Legacy `0.0.x` integration stays disabled. |
 | **WorldEdit** | `7.3+` | Edit sessions and block entities (min API check `7.1+`) |
 | **FastAsyncWorldEdit (FAWE)** | `2.11+` | Async batch logging (2.x line; built against `2.15.0`) |
 
@@ -138,7 +138,7 @@ HyperProtect sends anonymous usage stats (backend, Paper/Folia platform, CraftEn
 
 ## Building
 
-Requires **JDK 25** to compile against `paper-api:26.4.1.build.81-alpha` (`--release 21` produces Java 21 bytecode):
+Requires **JDK 25** to compile against `paper-api:26.4.1.build.94-beta` (`--release 21` produces Java 21 bytecode):
 
 ```bash
 mvn test     # Run unit tests

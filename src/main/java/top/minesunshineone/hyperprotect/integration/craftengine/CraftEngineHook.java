@@ -63,7 +63,7 @@ import net.momirealms.craftengine.core.world.CEWorld;
 import net.momirealms.craftengine.core.world.WorldPosition;
 
 /**
- * CraftEngine 26.5+ provider implementation (verified through 26.12).
+ * CraftEngine provider with fallbacks for the 26.5 API.
  *
  * <p>Only this class and {@link CraftEngineListener} are permitted to import
  * {@code net.momirealms.craftengine.*}. Zero NMS and zero {@code net.momirealms.craftengine.libraries.*}
