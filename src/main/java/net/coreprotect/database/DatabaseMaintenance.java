@@ -24,7 +24,6 @@ import net.coreprotect.utility.OperationTiming;
 import top.minesunshineone.hyperprotect.database.PurgeLease;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresColdChunkMerge;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresCopyWriteBatch;
-import top.minesunshineone.hyperprotect.database.postgres.PostgresPurgeExecutor;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresSchema;
 
 /** Serializes optional maintenance for one database owner. Retired workers never borrow from a replacement. */
@@ -51,11 +50,15 @@ public final class DatabaseMaintenance {
     private final AtomicLong lastColdMergeUtcDay = new AtomicLong(Long.MIN_VALUE);
     private final AtomicBoolean coldMergeRunning = new AtomicBoolean();
 
+    private boolean scheduledMaintenanceAllowed() {
+        return isCurrent() && ConfigHandler.serverRunning && !manualMaintenance && !indexWorkerRunning
+                && !ConfigHandler.purgeRunning && !ConfigHandler.converterRunning && !ConfigHandler.migrationRunning
+                && !Database.isMigrationLeaseActive() && !Consumer.isDatabaseReloadBlocked() && !Consumer.isPersistenceHalted();
+    }
+
     private boolean coldMergeAllowed() {
-        return isCurrent() && ConfigHandler.serverRunning && ConfigHandler.databaseType == DatabaseType.POSTGRESQL_TIMESCALEDB
-                && !ConfigHandler.purgeRunning && !autoPurgeRunning.get() && !ConfigHandler.converterRunning
-                && !ConfigHandler.migrationRunning && !Database.isMigrationLeaseActive() && !indexWorkerRunning && !manualMaintenance
-                && !Consumer.isDatabaseReloadBlocked() && !Consumer.isPersistenceHalted();
+        return ConfigHandler.databaseType == DatabaseType.POSTGRESQL_TIMESCALEDB
+                && !autoPurgeRunning.get() && scheduledMaintenanceAllowed();
     }
 
     /** Called by the expiry worker once a minute; database work is always asynchronous. */
@@ -158,61 +161,15 @@ public final class DatabaseMaintenance {
     }
 
     public void runAutoPurgeIfEnabled() {
-        Config global = Config.getGlobal();
-        long retentionSeconds = global != null ? global.autoPurgeRetentionSeconds() : 0L;
-        DatabaseType dbType = ConfigHandler.databaseType;
-        if (!isCurrent() || manualMaintenance || indexWorkerRunning || coldMergeRunning.get()
-                || retentionSeconds < Config.MIN_AUTO_PURGE_RETENTION_SECONDS || dbType == null
-                || Database.isMigrationLeaseActive()
-                || !ConfigHandler.serverRunning
-                || ConfigHandler.purgeRunning
-                || ConfigHandler.converterRunning
-                || ConfigHandler.migrationRunning
-                || Consumer.isPersistenceHalted()
-                || Consumer.isDatabaseReloadBlocked()) {
-            return;
-        }
+        Config config = Config.getGlobal();
+        long retention = config != null ? config.autoPurgeRetentionSeconds() : 0L;
         long now = System.currentTimeMillis() / 1000L;
-        if (retentionSeconds >= now || !autoPurgeRunning.compareAndSet(false, true)) {
-            return;
-        }
-        var pool = owner.snapshot().write();
-        PurgeFilter filter = new PurgeFilter(0, now - retentionSeconds, 0, null, List.of(), List.of(), List.of(), false);
-        try (PurgeLease lease = PurgeLease.acquire(dbType, filter)) {
-            if (!lease.acquired() || !lease.online() || !isCurrent() || manualMaintenance || coldMergeRunning.get()
-                    || dbType != ConfigHandler.databaseType || pool != owner.snapshot().write() || indexWorkerRunning
-                    || global != Config.getGlobal() || !ConfigHandler.serverRunning) return;
-            try (Connection connection = Database.openOnlinePurgeConnection(owner);
-                    Database.LockBinding binding = Database.bindLockConnection(connection);
-                    RelationalDatabaseLock.LeaseScope scope = connection == null ? null : Database.beginInProcessLeaseWork()) {
-                if (connection == null) {
-                    return;
-                }
-                long autoPurgeStart = System.nanoTime();
-                PostgresPurgeExecutor.PurgeSummary summary = Database.runAutoPurge(
-                        connection,
-                        dbType,
-                        ConfigHandler.prefix,
-                        retentionSeconds,
-                        now,
-                        global.AUTO_PURGE_POLICY,
-                        () -> {
-                            if (!isCurrent() || !ConfigHandler.serverRunning || Consumer.isPersistenceHalted()
-                                    || Thread.currentThread().isInterrupted()) {
-                                throw new InterruptedException("Scheduled auto-purge interrupted");
-                            }
-                        });
-                if (scope != null) scope.close(connection);
-                if (summary != null) {
-                    long rows = summary.rowsDeleted() + summary.rollbackStateRowsDeleted();
-                    long slices = summary.chunksOrPartitionsDropped();
-                    if (rows > 0 || slices > 0) {
-                        ConfigHandler.autoPurgeRowsPurged.addAndGet(rows);
-                        LOGGER.info("[HyperProtect] Auto-purge completed: dropped " + slices + " expired slices, deleted " + rows + " rows.");
-                    }
-                    OperationTiming.reportConsole("auto-purge", autoPurgeStart);
-                }
-            }
+        DatabaseType type = ConfigHandler.databaseType;
+        if (type == null || retention < Config.MIN_AUTO_PURGE_RETENTION_SECONDS || retention >= now) return;
+        if (!scheduledMaintenanceAllowed() || coldMergeRunning.get() || !autoPurgeRunning.compareAndSet(false, true)) return;
+
+        try {
+            runScheduledPurge(config, type, retention, now);
         }
         catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
@@ -222,6 +179,47 @@ public final class DatabaseMaintenance {
         }
         finally {
             autoPurgeRunning.set(false);
+        }
+    }
+
+    private void runScheduledPurge(Config config, DatabaseType type, long retention, long now)
+            throws SQLException, InterruptedException {
+        var pool = owner.snapshot().write();
+        PurgeFilter cutoff = new PurgeFilter(0, now - retention, 0, null, List.of(), List.of(), List.of(), false);
+        try (PurgeLease lease = PurgeLease.acquire(type, cutoff)) {
+            if (!lease.acquired() || !lease.online()) return;
+            // A reload or another maintenance job may have won while we waited for the lease.
+            if (!scheduledMaintenanceAllowed() || coldMergeRunning.get() || config != Config.getGlobal()
+                    || type != ConfigHandler.databaseType || pool != owner.snapshot().write()) return;
+            try (Connection connection = Database.openOnlinePurgeConnection(owner)) {
+                if (connection != null) executeAutoPurge(connection, config, type, retention, now);
+            }
+        }
+    }
+
+    private void executeAutoPurge(Connection connection, Config config, DatabaseType type, long retention, long now)
+            throws SQLException, InterruptedException {
+        try (var binding = Database.bindLockConnection(connection);
+                var scope = Database.beginInProcessLeaseWork()) {
+            long start = System.nanoTime();
+            var summary = Database.runAutoPurge(connection, type, ConfigHandler.prefix, retention, now,
+                    config.AUTO_PURGE_POLICY, this::checkAutoPurgeActive);
+            if (scope != null) scope.close(connection);
+            if (summary == null) return;
+
+            long rows = summary.rowsDeleted() + summary.rollbackStateRowsDeleted();
+            long slices = summary.chunksOrPartitionsDropped();
+            if (rows > 0 || slices > 0) {
+                ConfigHandler.autoPurgeRowsPurged.addAndGet(rows);
+                LOGGER.info("[HyperProtect] Auto-purge completed: dropped " + slices + " expired slices, deleted " + rows + " rows.");
+            }
+            OperationTiming.reportConsole("auto-purge", start);
+        }
+    }
+
+    private void checkAutoPurgeActive() throws InterruptedException {
+        if (!isCurrent() || !ConfigHandler.serverRunning || Consumer.isPersistenceHalted() || Thread.currentThread().isInterrupted()) {
+            throw new InterruptedException("Scheduled auto-purge interrupted");
         }
     }
 
