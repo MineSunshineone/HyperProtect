@@ -15,7 +15,7 @@ import top.minesunshineone.hyperprotect.database.capability.DatabaseCatalogProbe
 import top.minesunshineone.hyperprotect.database.capability.JdbcSavepoints;
 import top.minesunshineone.hyperprotect.database.postgres.TimescaleStorageSql;
 
-/** Read-only, on-demand observations. Only called on the status worker, never on the tick thread. */
+/** Read-only, on-demand observations. JDBC probes run on lookup workers, never on the tick or status thread. */
 public record StorageStatus(Long firstVersionTime, Long databaseBytes, Compression last, Schedule schedule) {
     public record Compression(Long createdAt, Long beforeBytes, Long afterBytes) {}
     public record Schedule(int policies, int paused, int failed, Long nextCheck, Long firstCold,

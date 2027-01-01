@@ -148,7 +148,7 @@ public final class DatabaseCommand {
             return;
         }
         progress = Phrase.build(Phrase.DB_SCANNING);
-        if (!CommandExecutorPool.submitStatus(sender, () -> executeMaintenance(sender, root, owner, pool, request, check, preview))) {
+        if (!CommandExecutorPool.submitLookup(sender, () -> executeMaintenance(sender, root, owner, pool, request, check, preview))) {
             progress = Phrase.build(Phrase.POOL_BUSY);
             running.set(false);
         }

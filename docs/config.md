@@ -45,7 +45,7 @@ Both default to `0` (off). Invalid values fail closed. Do not enable both as a b
 
 ## Status and Update Checks
 
-- **`/hp status`** (`/co status`): Shows installed version, latest stable release, earliest recorded plugin version in the DB, storage backend, queues, pools, logical CPUs, heap, memory budgets, and integrations. Renders from background state without blocking on the network. With `check-updates: true`, queries Modrinth and falls back to GitHub Releases; pending, unavailable, cached, and disabled states are labeled. Spill, drop, retry, and reserve counters appear only when non-zero.
+- **`/hp status`** (`/co status`): Shows installed version, latest stable release, earliest recorded plugin version in the DB, storage backend, queues, pools, logical CPUs, heap, memory budgets, and integrations. Status has its own worker. A cold storage cache gets up to 200 ms to refresh in the background; if the database is slow or offline, local metrics still appear. Database health reflects normal traffic, not a live ping. With `check-updates: true`, queries Modrinth and falls back to GitHub Releases; pending, unavailable, cached, and disabled states are labeled. Spill, drop, retry, and reserve counters appear only when non-zero.
 - **`/hp status detail`** (`/hp status 2`):
   - **Age & DB size**: Age starts from the earliest valid HP version record under the active prefix; DB size covers the whole database (cached 5 minutes).
   - **HP memory estimate**: Covers the in-memory queue, spill buffers, dedup weights, farm arrays, and sampled active rollback data—not total JVM heap or exact retained plugin size.

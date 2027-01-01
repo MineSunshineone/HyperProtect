@@ -17,7 +17,7 @@ import net.coreprotect.utility.Color;
 
 /**
  * Bounded command executor pools replacing unbounded {@code new Thread().start()} spawns.
- * Isolates read-heavy lookup/status tasks from rollback/restore maintenance tasks and fails
+ * Isolates status rendering, database lookups and rollback/restore maintenance tasks. Fails
  * fast with {@code DATABASE_BUSY} under saturation.
  */
 public final class CommandExecutorPool {
@@ -26,6 +26,7 @@ public final class CommandExecutorPool {
     private static final int DEFAULT_ROLLBACK_QUEUE_CAPACITY = 16;
 
     private static final Object LIFECYCLE_LOCK = new Object();
+    private static ThreadPoolExecutor statusExecutor;
     private static volatile ThreadPoolExecutor lookupExecutor;
     private static volatile ThreadPoolExecutor rollbackExecutor;
     private static final AtomicLong REJECTED_LOOKUP_TASKS = new AtomicLong(0);
@@ -57,7 +58,24 @@ public final class CommandExecutorPool {
     }
 
     public static boolean submitStatus(CommandSender sender, Runnable task) {
-        return submitLookup(sender, task);
+        // Status must remain available even when every lookup worker is waiting on JDBC.
+        ThreadPoolExecutor executor;
+        synchronized (LIFECYCLE_LOCK) {
+            if (statusExecutor == null) {
+                statusExecutor = createExecutor("HyperProtect-Status", 1, 1, 16);
+            }
+            executor = statusExecutor;
+        }
+        try {
+            executor.execute(task);
+            return true;
+        }
+        catch (RejectedExecutionException busy) {
+            if (sender != null) {
+                Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.POOL_BUSY));
+            }
+            return false;
+        }
     }
 
     public static boolean submitRollback(Runnable task) {
@@ -84,6 +102,8 @@ public final class CommandExecutorPool {
 
     public static void shutdown() {
         synchronized (LIFECYCLE_LOCK) {
+            shutdownExecutor(statusExecutor);
+            statusExecutor = null;
             shutdownExecutor(lookupExecutor);
             lookupExecutor = null;
             shutdownExecutor(rollbackExecutor);

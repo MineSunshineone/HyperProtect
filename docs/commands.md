@@ -72,6 +72,7 @@ Deletes historical records (never world blocks or live entities). **Back up your
 ### `/hp status`
 
 - `/hp status`: Installed/latest versions, initial DB version, engine, queue, pools, CPU, heap, memory budgets, and integrations.
+- Local status stays available when lookups stall. If storage statistics are unavailable, retry after the background refresh or once the database recovers.
 - `/hp status detail` (or `/hp status 2`): Database age, total size, estimated HP memory, and TimescaleDB compression status (see [docs/config.md](config.md#status-and-update-checks)).
 
 ### `/hp database`

@@ -422,6 +422,15 @@ public class Database extends Queue {
     }
 
     public static Connection getReadOnlyConnection(boolean force) {
+        return getReadOnlyConnection(force, true);
+    }
+
+    /** Optional status probes must not change the last known health of normal traffic. */
+    public static Connection getStatusConnection() {
+        return getReadOnlyConnection(false, false);
+    }
+
+    private static Connection getReadOnlyConnection(boolean force, boolean updateHealth) {
         if (!databaseAccessAllowed(force)) {
             return null;
         }
@@ -456,7 +465,7 @@ public class Database extends Queue {
                         return null;
                     }
                     owner.register(connection);
-                    if (runtime == CoreProtectRuntime.installed()) ConfigHandler.databaseReachable = true;
+                    if (updateHealth && runtime == CoreProtectRuntime.installed()) ConfigHandler.databaseReachable = true;
                     if (preLease != null) {
                         wrapped = true;
                         return CoreProtectRuntime.wrapReadConnection(connection, preLease);
@@ -469,7 +478,7 @@ public class Database extends Queue {
             }
         }
         catch (Exception exception) {
-            if (runtime == CoreProtectRuntime.installed()) ConfigHandler.databaseReachable = false;
+            if (updateHealth && runtime == CoreProtectRuntime.installed()) ConfigHandler.databaseReachable = false;
             ErrorReporter.report(exception);
             return null;
         }

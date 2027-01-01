@@ -31,7 +31,8 @@ public final class CommandThrottle {
 
         private void forget(Object key) {
             lookup.remove(key);
-            lookup.remove(new StatusDetailKey(key));
+            lookup.remove(new StatusKey(key, false));
+            lookup.remove(new StatusKey(key, true));
             teleport.remove(key);
         }
     }
@@ -43,13 +44,13 @@ public final class CommandThrottle {
     private CommandThrottle() {
     }
 
-    // Keep the overview and details independently throttled so the first click works immediately.
-    private record StatusDetailKey(Object sender) {}
+    // A stalled lookup must not consume either status page's cooldown.
+    private record StatusKey(Object sender, boolean detail) {}
 
     static Claim tryAcquireStatus(CommandSender sender, boolean detail, long cooldownMillis) {
         Object identity = key(sender);
         State owner = state();
-        return tryAcquireInternal(owner.clock, owner.lookup, detail && identity != null ? new StatusDetailKey(identity) : identity, cooldownMillis);
+        return identity == null ? null : tryAcquireInternal(owner.clock, owner.lookup, new StatusKey(identity, detail), cooldownMillis);
     }
 
     public static Claim tryAcquire(CommandSender sender, long cooldownMillis) {

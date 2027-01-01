@@ -215,7 +215,9 @@ public class StatusCommand {
             CommandThrottle.Claim claim,
             OperationTiming.AsyncTimer timing) {
         try {
+            if (!claim.isCurrent()) return;
             List<String> lines = ctx.detail() ? buildDetailLines(ctx.safeLabel()) : buildOverviewLines(ctx);
+            if (!claim.isCurrent()) return;
             for (String line : lines) {
                 Chat.sendComponent(player, line);
             }
@@ -234,7 +236,7 @@ public class StatusCommand {
         boolean canQueryStorage = runtime.hasOpenDatabase()
                 && ConfigHandler.databaseReachable
                 && !runtime.isDatabaseReopenRequired();
-        return canQueryStorage ? StorageStatus.capture(type, ConfigHandler.prefix, detailed) : StorageStatus.UNKNOWN;
+        return canQueryStorage ? runtime.commandState().storageStatus().forCommand(type, ConfigHandler.prefix, detailed) : StorageStatus.UNKNOWN;
     }
 
     private static List<String> buildDetailLines(String safeLabel) {
@@ -530,7 +532,7 @@ public class StatusCommand {
         if (s.persistenceHalted()) {
             return Color.RED + Phrase.build(Phrase.STATUS_HEALTH_HALTED);
         }
-        if (!s.databaseReachable()) {
+        if (!s.databaseOpen() || !s.databaseReachable()) {
             return Color.RED + Phrase.build(Phrase.STATUS_HEALTH_UNREACHABLE);
         }
         return Color.GREEN + Phrase.build(Phrase.STATUS_HEALTH_OK);
