@@ -73,7 +73,7 @@ class ContainerTransactionProcess {
         }
 
         Location location = (Location) object;
-        Object inventory = QueuePayload.detail(Consumer.consumerObjects.get(processId).get(id));
+        Object inventory = QueuePayload.detail(Consumer.buffers().objects.get(processId).get(id));
         if (inventory == null) {
             return;
         }
@@ -100,7 +100,7 @@ class ContainerTransactionProcess {
         if (currentChest == forceData || forceSize > 0) { // This prevents client side chest sorting mods from messing things up.
             try {
                 ContainerLogger.log(preparedStmtContainer, preparedStmtItems, batchCount, user, type, inventory, location,
-                        prepared -> Consumer.consumerObjects.get(processId).put(id, prepared));
+                        prepared -> Consumer.buffers().objects.get(processId).put(id, prepared));
             }
             finally {
                 ContainerSnapshots old = ConfigHandler.oldContainer.get(loggingChestId);
@@ -155,7 +155,7 @@ class ContainerTransactionProcess {
             Integer generation = ConfigHandler.loggingChest.get(loggingId);
             int forceSize = Queue.getForceContainerSize(loggingId);
             int snapshotIndex = 0;
-            List<Object[]> queued = Consumer.consumer.get(processId);
+            List<Object[]> queued = Consumer.buffers().rows.get(processId);
             for (int index = 0; index < failedIndex; index++) {
                 if (Process.inventoryTransactionGeneration(processId, queued.get(index), Process.CONTAINER_TRANSACTION, loggingId) != null) {
                     snapshotIndex++;

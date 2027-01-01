@@ -109,6 +109,20 @@ public class BlockStatement {
 
         List<Map.Entry<Long, Long>> timed = new ArrayList<>();
         List<Long> untimed = new ArrayList<>();
+        partitionTimedAndUntimedRowIds(rowIdToTime, timed, untimed);
+
+        if (!timed.isEmpty()) {
+            loadTimedTypesWithFallbacks(connection, ConfigHandler.prefix, timed, untimed, types);
+        }
+
+        if (!untimed.isEmpty()) {
+            types.putAll(loadTypesByRowIds(connection, untimed));
+        }
+        return types;
+    }
+
+    private static void partitionTimedAndUntimedRowIds(Map<Long, Long> rowIdToTime,
+            List<Map.Entry<Long, Long>> timed, List<Long> untimed) {
         for (Map.Entry<Long, Long> entry : rowIdToTime.entrySet()) {
             Long id = entry.getKey();
             if (id == null || id.longValue() <= 0L) {
@@ -122,33 +136,37 @@ public class BlockStatement {
                 untimed.add(id);
             }
         }
+    }
 
-        if (!timed.isEmpty()) {
-            // Stage 1: tight ±1s PK probe (hits 99.9% of rows without scanning 120s of busy chunks)
-            loadTypesByRowIdsTight(connection, ConfigHandler.prefix, timed, types);
+    private static void loadTimedTypesWithFallbacks(Connection connection, String prefix,
+            List<Map.Entry<Long, Long>> timed, List<Long> untimed, Map<Long, Integer> types) throws SQLException {
+        // Stage 1: tight ±1s PK probe (hits 99.9% of rows without scanning 120s of busy chunks)
+        loadTypesByRowIdsTight(connection, prefix, timed, types);
 
-            // Stage 2: ±60s fallback ONLY for entries missed by the ±1s probe
-            List<Map.Entry<Long, Long>> missedTight = new ArrayList<>();
-            for (Map.Entry<Long, Long> entry : timed) {
-                if (!types.containsKey(entry.getKey())) {
-                    missedTight.add(entry);
-                }
-            }
-            if (!missedTight.isEmpty()) {
-                loadTypesByRowIdsWithSlack(connection, ConfigHandler.prefix, missedTight, BLOCK_TYPE_TIME_SLACK_SECONDS, types);
-                // Stage 3: untimed hp_block_rowid_idx fallback ONLY for entries still missing
-                for (Map.Entry<Long, Long> entry : missedTight) {
-                    if (!types.containsKey(entry.getKey())) {
-                        untimed.add(entry.getKey());
-                    }
-                }
+        // Stage 2: ±60s fallback ONLY for entries missed by the ±1s probe
+        List<Map.Entry<Long, Long>> missedTight = collectMissingTimedEntries(timed, types);
+        if (missedTight.isEmpty()) {
+            return;
+        }
+        loadTypesByRowIdsWithSlack(connection, prefix, missedTight, BLOCK_TYPE_TIME_SLACK_SECONDS, types);
+
+        // Stage 3: untimed hp_block_rowid_idx fallback ONLY for entries still missing
+        for (Map.Entry<Long, Long> entry : missedTight) {
+            if (!types.containsKey(entry.getKey())) {
+                untimed.add(entry.getKey());
             }
         }
+    }
 
-        if (!untimed.isEmpty()) {
-            types.putAll(loadTypesByRowIds(connection, untimed));
+    private static List<Map.Entry<Long, Long>> collectMissingTimedEntries(
+            List<Map.Entry<Long, Long>> entries, Map<Long, Integer> types) {
+        List<Map.Entry<Long, Long>> missed = new ArrayList<>();
+        for (Map.Entry<Long, Long> entry : entries) {
+            if (!types.containsKey(entry.getKey())) {
+                missed.add(entry);
+            }
         }
-        return types;
+        return missed;
     }
 
     private static void loadTypesByRowIdsTight(Connection connection, String prefix,

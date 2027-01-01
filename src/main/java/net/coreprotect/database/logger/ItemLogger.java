@@ -153,48 +153,92 @@ public class ItemLogger {
 
     protected static void logTransaction(ConsumerWriteBatch preparedStmt, int batchCount, int offset, String user, Location location, ItemStack[] items, int action, Integer preparedTime, String containerKey) {
         try {
-            if (items == null || ConfigHandler.isBlacklisted(user) || (containerKey != null && ConfigHandler.isFilterBlacklisted(user, containerKey))) {
+            if (shouldSkipItemBatch(items, user, containerKey)) {
                 return;
             }
             for (ItemStack item : items) {
-                Material itemType = item == null ? null : item.getType();
-                if (item != null && item.getAmount() > 0 && itemType != null && !BlockUtils.isAir(itemType)) {
-                    String itemKey = itemType.getKey().toString();
-                    String customId = CraftEngineBridge.getCustomItemId(item);
-                    // Object[] metadata = new Object[] { slot, item.getItemMeta() };
-                    if (ConfigHandler.isFilterBlacklisted(user, itemKey)
-                            || (customId != null && ConfigHandler.isFilterBlacklisted(user, customId))) {
-                        continue;
-                    }
-
-                    CoreProtectPreLogEvent event = LoggerPreLog.fire(user, location, CoreProtectPreLogEvent.Action.ITEM_TRANSACTION, action, itemType, null, null);
-                    if (event == null || (containerKey != null && ConfigHandler.isFilterBlacklisted(event.getUser(), containerKey))
-                            || ConfigHandler.isFilterBlacklisted(event.getUser(), itemKey)
-                            || (customId != null && ConfigHandler.isFilterBlacklisted(event.getUser(), customId))) {
-                        continue;
-                    }
-
-                    List<List<Map<String, Object>>> data = ItemMetaHandler.serialize(item, null, null, 0);
-                    if (data.isEmpty()) {
-                        data = null;
-                    }
-
-                    int userId = UserStatement.getId(preparedStmt, event.getUser(), true);
-                    Location eventLocation = event.getLocation();
-                    int wid = WorldUtils.getWorldId(eventLocation.getWorld().getName());
-                    int time = preparedTime == null ? (int) (System.currentTimeMillis() / 1000L) - offset : preparedTime;
-                    int x = eventLocation.getBlockX();
-                    int y = eventLocation.getBlockY();
-                    int z = eventLocation.getBlockZ();
-                    int typeId = MaterialUtils.getBlockId(customId != null ? customId : itemType.name(), true);
-                    int amount = item.getAmount();
-                    ItemStatement.insert(preparedStmt, batchCount, time, userId, wid, x, y, z, typeId, data, amount, action);
-                }
+                logSingleItem(preparedStmt, batchCount, offset, user, location, item, action, preparedTime, containerKey);
             }
         }
         catch (Exception e) {
             Database.handleWriteFailure(e);
         }
+    }
+
+    private static boolean shouldSkipItemBatch(ItemStack[] items, String user, String containerKey) {
+        if (items == null || ConfigHandler.isBlacklisted(user)) {
+            return true;
+        }
+        return containerKey != null && ConfigHandler.isFilterBlacklisted(user, containerKey);
+    }
+
+    private static boolean isValidItemStack(ItemStack item, Material itemType) {
+        return item != null && item.getAmount() > 0 && itemType != null && !BlockUtils.isAir(itemType);
+    }
+
+    private static boolean isFilteredItem(String targetUser, String containerKey, String itemKey, String customId) {
+        if (containerKey != null && ConfigHandler.isFilterBlacklisted(targetUser, containerKey)) {
+            return true;
+        }
+        if (ConfigHandler.isFilterBlacklisted(targetUser, itemKey)) {
+            return true;
+        }
+        return customId != null && ConfigHandler.isFilterBlacklisted(targetUser, customId);
+    }
+
+    private static void logSingleItem(
+            ConsumerWriteBatch preparedStmt,
+            int batchCount,
+            int offset,
+            String user,
+            Location location,
+            ItemStack item,
+            int action,
+            Integer preparedTime,
+            String containerKey) throws Exception {
+        Material itemType = item == null ? null : item.getType();
+        if (!isValidItemStack(item, itemType)) {
+            return;
+        }
+        String itemKey = itemType.getKey().toString();
+        String customId = CraftEngineBridge.getCustomItemId(item);
+        if (isFilteredItem(user, null, itemKey, customId)) {
+            return;
+        }
+
+        CoreProtectPreLogEvent event = LoggerPreLog.fire(
+                user, location, CoreProtectPreLogEvent.Action.ITEM_TRANSACTION, action, itemType, null, null);
+        if (event == null || isFilteredItem(event.getUser(), containerKey, itemKey, customId)) {
+            return;
+        }
+
+        insertLoggedItem(preparedStmt, batchCount, offset, item, itemType, customId, event, action, preparedTime);
+    }
+
+    private static void insertLoggedItem(
+            ConsumerWriteBatch preparedStmt,
+            int batchCount,
+            int offset,
+            ItemStack item,
+            Material itemType,
+            String customId,
+            CoreProtectPreLogEvent event,
+            int action,
+            Integer preparedTime) throws Exception {
+        List<List<Map<String, Object>>> data = ItemMetaHandler.serialize(item, null, null, 0);
+        if (data.isEmpty()) {
+            data = null;
+        }
+
+        int userId = UserStatement.getId(preparedStmt, event.getUser(), true);
+        Location eventLocation = event.getLocation();
+        int wid = WorldUtils.getWorldId(eventLocation.getWorld().getName());
+        int time = preparedTime == null ? (int) (System.currentTimeMillis() / 1000L) - offset : preparedTime;
+        int x = eventLocation.getBlockX();
+        int y = eventLocation.getBlockY();
+        int z = eventLocation.getBlockZ();
+        int typeId = MaterialUtils.getBlockId(customId != null ? customId : itemType.name(), true);
+        ItemStatement.insert(preparedStmt, batchCount, time, userId, wid, x, y, z, typeId, data, item.getAmount(), action);
     }
 
 }

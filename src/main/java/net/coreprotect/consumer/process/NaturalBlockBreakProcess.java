@@ -31,7 +31,7 @@ class NaturalBlockBreakProcess {
                     blockData = 0;
                 }
             }
-            List<BlockState> blockStateList = QueuePayload.detail(Consumer.consumerObjects.get(processId).get(id));
+            List<BlockState> blockStateList = QueuePayload.detail(Consumer.buffers().objects.get(processId).get(id));
             if (blockStateList != null) {
                 for (BlockState blockState : blockStateList) {
                     String removed = Lookup.whoRemovedCache(blockState);

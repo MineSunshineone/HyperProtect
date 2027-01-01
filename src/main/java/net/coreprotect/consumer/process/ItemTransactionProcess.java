@@ -48,7 +48,7 @@ class ItemTransactionProcess {
                     }
                 }
                 prepared = ItemLogger.prepare(location, offset, user);
-                Consumer.consumerObjects.get(processId).put(id, prepared);
+                Consumer.buffers().objects.get(processId).put(id, prepared);
                 ConfigHandler.loggingItem.remove(loggingItemId, forceData);
             }
             prepared.log(preparedStmt, batchCount, user);
@@ -90,7 +90,7 @@ class ItemTransactionProcess {
                 return;
             }
             Integer retainedGeneration = null;
-            for (Map.Entry<Integer, ArrayList<Object[]>> queue : Consumer.consumer.entrySet()) {
+            for (Map.Entry<Integer, ArrayList<Object[]>> queue : Consumer.buffers().rows.entrySet()) {
                 for (Object[] data : queue.getValue()) {
                     Integer candidate = Process.inventoryTransactionGeneration(queue.getKey(), data, Process.ITEM_TRANSACTION, loggingId);
                     if (candidate != null && (retainedGeneration == null || candidate > retainedGeneration)) {

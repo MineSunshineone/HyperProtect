@@ -43,7 +43,8 @@ public final class EntityContainerRollbackUpdate {
         return inventoryRollback;
     }
 
-    private static List<Object[]> copyRows(List<Object[]> rows) {
+    /** Snapshot just the ID, time and rollback flags, never the decoded entity payload. */
+    public static List<Object[]> copyRows(List<Object[]> rows) {
         if (rows == null || rows.isEmpty()) {
             return Collections.emptyList();
         }

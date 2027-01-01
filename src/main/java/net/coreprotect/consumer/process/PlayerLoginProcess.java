@@ -14,7 +14,7 @@ class PlayerLoginProcess {
 
     static void process(ConsumerWriteBatch batch, int batchCount, int processId, int id, Object object, int configSessions, int configUsernames, int time, String user) {
         if (object instanceof Location) {
-            String uuid = QueuePayload.detail(Consumer.consumerObjects.get(processId).get(id));
+            String uuid = QueuePayload.detail(Consumer.buffers().objects.get(processId).get(id));
             if (uuid != null) {
                 Location location = (Location) object;
                 UsernameLogger.log(batch, user, uuid, configUsernames, time);

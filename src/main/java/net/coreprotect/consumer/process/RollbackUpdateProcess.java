@@ -19,7 +19,7 @@ class RollbackUpdateProcess {
     }
 
     static void process(ConsumerWriteBatch batch, int processId, int id, int action, int table, boolean inventoryRollback) throws Exception {
-        List<Object[]> list = QueuePayload.detail(Consumer.consumerObjects.get(processId).get(id));
+        List<Object[]> list = QueuePayload.detail(Consumer.buffers().objects.get(processId).get(id));
         if (list != null) {
             process(batch, list, action, table, inventoryRollback);
         }

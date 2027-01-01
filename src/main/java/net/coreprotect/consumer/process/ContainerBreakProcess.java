@@ -16,7 +16,7 @@ class ContainerBreakProcess {
     static void process(ConsumerWriteBatch preparedStmt, int batchCount, int processId, int id, Material type, String user, Object object) {
         if (object instanceof Location) {
             Location location = (Location) object;
-            ItemStack[] container = QueuePayload.detail(Consumer.consumerObjects.get(processId).get(id));
+            ItemStack[] container = QueuePayload.detail(Consumer.buffers().objects.get(processId).get(id));
             if (container != null) {
                 String transactionId = HopperTransactionUtils.getTransactionId(location);
                 HopperTransactionUtils.synchronizeTransaction(transactionId, () -> ContainerBreakLogger.log(preparedStmt, batchCount, user, location, type, container));

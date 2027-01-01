@@ -17,7 +17,7 @@ class StructureGrowthProcess {
     static void process(Statement statement, ConsumerWriteBatch preparedStmt, int batchCount, int processId, int id, String user, Object object, int replaceBlockCount) {
         if (object instanceof BlockState) {
             BlockState block = (BlockState) object;
-            List<BlockState> blockStates = QueuePayload.detail(Consumer.consumerObjects.get(processId).get(id));
+            List<BlockState> blockStates = QueuePayload.detail(Consumer.buffers().objects.get(processId).get(id));
             if (blockStates != null) {
                 if (user.startsWith("#")) {
                     String resultData = Lookup.whoPlacedCache(block);
