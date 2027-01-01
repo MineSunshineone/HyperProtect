@@ -11,6 +11,7 @@ import net.coreprotect.command.CommandThrottle;
 import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.consumer.Queue;
+import net.coreprotect.services.CoreProtectRuntime;
 import net.coreprotect.services.UpdateCheckService;
 
 public final class PlayerQuitListener implements Listener {
@@ -27,6 +28,7 @@ public final class PlayerQuitListener implements Listener {
         Player player = event.getPlayer();
         queuePlayerQuit(player);
         String playerName = player.getName();
+        CoreProtectRuntime.active().commandState().indicators().update(player, false);
         ConfigHandler.clearPlayerState(playerName);
         ConfigHandler.clearRollbackConnection(player);
         CommandThrottle.clearConnection(player);

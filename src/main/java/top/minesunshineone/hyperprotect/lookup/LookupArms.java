@@ -144,43 +144,71 @@ final class LookupArms {
     }
 
     static LateralKeySpec resolveMultiKeyLateralSpec(String baseTable, FilterContext ctx, long armLimit) {
-        if (!ctx.type.isPostgreSQL() || !ctx.lookup || ctx.count || ctx.summary
-                || ctx.radius != null || armLimit <= 0L
-                || isDrivenByRollbackState(baseTable, ctx)
-                || ctx.usernameLookup
-                || ("entity_container".equals(baseTable) && ctx.entityContainerId != null)
-                || (ctx.actionList.contains(LookupActions.INSPECT_CONTAINER) && ctx.entityContainerId == null && ctx.sourceBounds != null)
-                || targetsOnlyRareBlockActions(ctx)) {
+        if (!isPostgresNonSpatialPagedLookup(ctx, armLimit) || isBlockedFromMultiKeyLateral(baseTable, ctx)) {
             return null;
         }
-        if (ctx.includedUserIds.length >= 2
-                && !ctx.restrictTypes && ctx.includeBlockArr.length == 0 && ctx.includeEntityArr.length == 0) {
-            int[] distinctUsers = distinctInts(ctx.includedUserIds);
-            if (distinctUsers.length >= 2 && distinctUsers.length <= MULTI_KEY_LATERAL_MAX_VALUES) {
-                return new LateralKeySpec(LateralKeyMode.USER, ctx.type.getUserColumn(), distinctUsers);
-            }
+        LateralKeySpec userSpec = resolveMultiUserLateralSpec(ctx);
+        if (userSpec != null) {
+            return userSpec;
         }
-        if (ctx.includedUserIds.length == 0 && ctx.restrictTypes && supportsGridPruning(ctx.type, baseTable)) {
-            int[] candidateTypes;
-            if ("block".equals(baseTable)) {
-                if (ctx.includeBlockArr.length > 0 && ctx.includeEntityArr.length > 0) {
-                    candidateTypes = unionIntArrays(ctx.includeBlockArr, ctx.includeEntityArr);
-                }
-                else if (ctx.includeBlockArr.length > 0) {
-                    candidateTypes = distinctInts(ctx.includeBlockArr);
-                }
-                else {
-                    candidateTypes = distinctInts(ctx.includeEntityArr);
-                }
-            }
-            else {
-                candidateTypes = distinctInts(ctx.includeBlockArr);
-            }
-            if (candidateTypes.length >= 2 && candidateTypes.length <= MULTI_KEY_LATERAL_MAX_VALUES) {
-                return new LateralKeySpec(LateralKeyMode.TYPE, "type", candidateTypes);
-            }
+        return resolveMultiTypeLateralSpec(baseTable, ctx);
+    }
+
+    private static boolean isPostgresNonSpatialPagedLookup(FilterContext ctx, long armLimit) {
+        return ctx.type.isPostgreSQL()
+                && ctx.lookup
+                && !ctx.count
+                && !ctx.summary
+                && ctx.radius == null
+                && armLimit > 0L;
+    }
+
+    private static boolean isBlockedFromMultiKeyLateral(String baseTable, FilterContext ctx) {
+        if (isDrivenByRollbackState(baseTable, ctx) || ctx.usernameLookup || targetsOnlyRareBlockActions(ctx)) {
+            return true;
+        }
+        if ("entity_container".equals(baseTable) && ctx.entityContainerId != null) {
+            return true;
+        }
+        return ctx.actionList.contains(LookupActions.INSPECT_CONTAINER)
+                && ctx.entityContainerId == null
+                && ctx.sourceBounds != null;
+    }
+
+    private static LateralKeySpec resolveMultiUserLateralSpec(FilterContext ctx) {
+        if (ctx.includedUserIds.length < 2 || ctx.restrictTypes
+                || ctx.includeBlockArr.length > 0 || ctx.includeEntityArr.length > 0) {
+            return null;
+        }
+        int[] distinctUsers = distinctInts(ctx.includedUserIds);
+        if (distinctUsers.length >= 2 && distinctUsers.length <= MULTI_KEY_LATERAL_MAX_VALUES) {
+            return new LateralKeySpec(LateralKeyMode.USER, ctx.type.getUserColumn(), distinctUsers);
         }
         return null;
+    }
+
+    private static LateralKeySpec resolveMultiTypeLateralSpec(String baseTable, FilterContext ctx) {
+        if (ctx.includedUserIds.length > 0 || !ctx.restrictTypes || !supportsGridPruning(ctx.type, baseTable)) {
+            return null;
+        }
+        int[] candidateTypes = resolveLateralCandidateTypes(baseTable, ctx);
+        if (candidateTypes.length >= 2 && candidateTypes.length <= MULTI_KEY_LATERAL_MAX_VALUES) {
+            return new LateralKeySpec(LateralKeyMode.TYPE, "type", candidateTypes);
+        }
+        return null;
+    }
+
+    private static int[] resolveLateralCandidateTypes(String baseTable, FilterContext ctx) {
+        if (!"block".equals(baseTable)) {
+            return distinctInts(ctx.includeBlockArr);
+        }
+        if (ctx.includeBlockArr.length > 0 && ctx.includeEntityArr.length > 0) {
+            return unionIntArrays(ctx.includeBlockArr, ctx.includeEntityArr);
+        }
+        if (ctx.includeBlockArr.length > 0) {
+            return distinctInts(ctx.includeBlockArr);
+        }
+        return distinctInts(ctx.includeEntityArr);
     }
 
     static void appendLateralKeyArm(SqlBuilder target, int tblValue, String innerCols, String baseTable,
@@ -213,73 +241,87 @@ final class LookupArms {
     }
 
     static List<BoundSql> resolveMultiRareActionClauses(FilterContext ctx, long armLimit) {
-        if (!ctx.type.isPostgreSQL() || !ctx.lookup || ctx.count || ctx.summary
-                || ctx.radius != null || armLimit <= 0L
-                || isDrivenByRollbackState("block", ctx)
-                || ctx.includedUserIds.length > 0
-                || ctx.restrictTypes || ctx.includeBlockArr.length > 0 || ctx.includeEntityArr.length > 0
-                || !ctx.validAction || !ctx.standardActionLookup) {
+        if (!isEligibleForMultiRareActionUnion(ctx, armLimit)) {
             return Collections.emptyList();
         }
-        List<BoundSql> clauses = new ArrayList<>(3);
-        if (ctx.entityActionFilter == EntityActionFilter.DEFAULT) {
-            boolean hasInteraction = false;
-            boolean hasKill = false;
-            boolean hasSpawn = false;
-            for (int act : ctx.resolvedActions) {
-                if (act == LookupActions.INTERACTION) {
-                    hasInteraction = true;
-                }
-                else if (act == LookupActions.ENTITY_KILL) {
-                    hasKill = true;
-                }
-                else if (act == LookupActions.ENTITY_SPAWN) {
-                    hasSpawn = true;
-                }
-                else {
-                    return Collections.emptyList();
-                }
-            }
-            if (hasInteraction) {
-                clauses.add(new SqlBuilder().append("action = ?").addInt(LookupActions.INTERACTION).build());
-            }
-            if (hasKill) {
-                clauses.add(new SqlBuilder().append("action = ?").addInt(LookupActions.ENTITY_KILL).build());
-            }
-            if (hasSpawn) {
-                clauses.add(new SqlBuilder().append("action = ?").addInt(LookupActions.ENTITY_SPAWN).build());
-            }
-        }
-        else {
-            boolean hasInteraction = false;
-            for (int act : ctx.resolvedActions) {
-                if (act == LookupActions.INTERACTION) {
-                    hasInteraction = true;
-                }
-                else if (act != LookupActions.ENTITY_KILL && act != LookupActions.ENTITY_SPAWN) {
-                    return Collections.emptyList();
-                }
-            }
-            int[] placedEntityTypes = placedEntityTypeIdArray();
-            boolean includePlacedSpawn = ctx.entityActionFilter.includesPlacedSpawn(ctx.actionList, false);
-            boolean includeSpawnedEntity = ctx.entityActionFilter.includesSpawnedEntity(ctx.actionList, false);
-            boolean includeVehicleKill = ctx.entityActionFilter.includesVehicleKill(ctx.actionList, false);
-            boolean includeKilledEntity = ctx.entityActionFilter.includesKilledEntity(ctx.actionList, false);
-            if (hasInteraction) {
-                clauses.add(new SqlBuilder().append("action = ?").addInt(LookupActions.INTERACTION).build());
-            }
-            if (includeVehicleKill || includeKilledEntity) {
-                SqlBuilder killClause = new SqlBuilder();
-                appendEntityActionClause(killClause, LookupActions.ENTITY_KILL, includeVehicleKill, includeKilledEntity, placedEntityTypes, ctx.type);
-                clauses.add(killClause.build());
-            }
-            if (includePlacedSpawn || includeSpawnedEntity) {
-                SqlBuilder spawnClause = new SqlBuilder();
-                appendEntityActionClause(spawnClause, LookupActions.ENTITY_SPAWN, includePlacedSpawn, includeSpawnedEntity, placedEntityTypes, ctx.type);
-                clauses.add(spawnClause.build());
-            }
-        }
+        List<BoundSql> clauses = ctx.entityActionFilter == EntityActionFilter.DEFAULT
+                ? buildDefaultRareActionClauses(ctx.resolvedActions)
+                : buildFilteredRareActionClauses(ctx);
         return clauses.size() >= 2 ? clauses : Collections.emptyList();
+    }
+
+    private static boolean isEligibleForMultiRareActionUnion(FilterContext ctx, long armLimit) {
+        if (!isPostgresNonSpatialPagedLookup(ctx, armLimit) || isDrivenByRollbackState("block", ctx)) {
+            return false;
+        }
+        if (ctx.includedUserIds.length > 0 || ctx.restrictTypes
+                || ctx.includeBlockArr.length > 0 || ctx.includeEntityArr.length > 0) {
+            return false;
+        }
+        return ctx.validAction && ctx.standardActionLookup;
+    }
+
+    private static List<BoundSql> buildDefaultRareActionClauses(int[] resolvedActions) {
+        boolean hasInteraction = false;
+        boolean hasKill = false;
+        boolean hasSpawn = false;
+        for (int act : resolvedActions) {
+            if (act == LookupActions.INTERACTION) {
+                hasInteraction = true;
+            }
+            else if (act == LookupActions.ENTITY_KILL) {
+                hasKill = true;
+            }
+            else if (act == LookupActions.ENTITY_SPAWN) {
+                hasSpawn = true;
+            }
+            else {
+                return Collections.emptyList();
+            }
+        }
+        List<BoundSql> clauses = new ArrayList<>(3);
+        if (hasInteraction) {
+            clauses.add(new SqlBuilder().append("action = ?").addInt(LookupActions.INTERACTION).build());
+        }
+        if (hasKill) {
+            clauses.add(new SqlBuilder().append("action = ?").addInt(LookupActions.ENTITY_KILL).build());
+        }
+        if (hasSpawn) {
+            clauses.add(new SqlBuilder().append("action = ?").addInt(LookupActions.ENTITY_SPAWN).build());
+        }
+        return clauses;
+    }
+
+    private static List<BoundSql> buildFilteredRareActionClauses(FilterContext ctx) {
+        boolean hasInteraction = false;
+        for (int act : ctx.resolvedActions) {
+            if (act == LookupActions.INTERACTION) {
+                hasInteraction = true;
+            }
+            else if (act != LookupActions.ENTITY_KILL && act != LookupActions.ENTITY_SPAWN) {
+                return Collections.emptyList();
+            }
+        }
+        int[] placedEntityTypes = placedEntityTypeIdArray();
+        boolean includePlacedSpawn = ctx.entityActionFilter.includesPlacedSpawn(ctx.actionList, false);
+        boolean includeSpawnedEntity = ctx.entityActionFilter.includesSpawnedEntity(ctx.actionList, false);
+        boolean includeVehicleKill = ctx.entityActionFilter.includesVehicleKill(ctx.actionList, false);
+        boolean includeKilledEntity = ctx.entityActionFilter.includesKilledEntity(ctx.actionList, false);
+        List<BoundSql> clauses = new ArrayList<>(3);
+        if (hasInteraction) {
+            clauses.add(new SqlBuilder().append("action = ?").addInt(LookupActions.INTERACTION).build());
+        }
+        if (includeVehicleKill || includeKilledEntity) {
+            SqlBuilder killClause = new SqlBuilder();
+            appendEntityActionClause(killClause, LookupActions.ENTITY_KILL, includeVehicleKill, includeKilledEntity, placedEntityTypes, ctx.type);
+            clauses.add(killClause.build());
+        }
+        if (includePlacedSpawn || includeSpawnedEntity) {
+            SqlBuilder spawnClause = new SqlBuilder();
+            appendEntityActionClause(spawnClause, LookupActions.ENTITY_SPAWN, includePlacedSpawn, includeSpawnedEntity, placedEntityTypes, ctx.type);
+            clauses.add(spawnClause.build());
+        }
+        return clauses;
     }
 
     static void appendMultiRareActionUnion(SqlBuilder target, boolean needsLeadingUnionAll, String cols,
@@ -462,113 +504,99 @@ final class LookupArms {
      */
     static void appendEntityArmInUnion(SqlBuilder target, boolean needsUnionAll, int tblValue, String cols,
             String baseTable, FilterContext ctx, long unionLimit) {
-        boolean entityLocation = "entity_container".equals(baseTable) ? ctx.entityContainerLocation : ctx.entityInteractionLocation;
-        boolean splitOnPostgres = ctx.type.isPostgreSQL() && entityLocation
-                && (ctx.lookup || "entity_interaction".equals(baseTable))
-                && (!ctx.resolvedEntitySpawns.isResolved() || ctx.resolvedEntitySpawns.hasEntitySpawns());
-        if (!splitOnPostgres) {
+        if (!shouldSplitPostgresEntityArm(baseTable, ctx)) {
             appendUnionArm(target, needsUnionAll, tblValue, cols, baseTable, "", ctx, unionLimit, false);
             return;
         }
         boolean driven = isDrivenByRollbackState(baseTable, ctx);
-        String table = sourceTable(baseTable, ctx);
-        String armOrder = driven ? " ORDER BY rs.event_time DESC, rs.event_rowid DESC LIMIT ?" : " ORDER BY time DESC, id DESC LIMIT ?";
+        appendPostgresEntitySpatialArm(target, needsUnionAll, tblValue, cols, baseTable, ctx, driven, unionLimit);
+        appendPostgresEntityMovedArm(target, tblValue, cols, baseTable, ctx, driven, unionLimit);
+    }
+
+    private static boolean shouldSplitPostgresEntityArm(String baseTable, FilterContext ctx) {
+        if (!ctx.type.isPostgreSQL()) {
+            return false;
+        }
+        boolean entityLocation = "entity_container".equals(baseTable)
+                ? ctx.entityContainerLocation
+                : ctx.entityInteractionLocation;
+        if (!entityLocation || (!ctx.lookup && !"entity_interaction".equals(baseTable))) {
+            return false;
+        }
+        return !ctx.resolvedEntitySpawns.isResolved() || ctx.resolvedEntitySpawns.hasEntitySpawns();
+    }
+
+    private static void appendPostgresEntitySpatialArm(SqlBuilder target, boolean needsUnionAll, int tblValue,
+            String cols, String baseTable, FilterContext ctx, boolean driven, long unionLimit) {
         // Arm 1: pure spatial (keeps Hypercore wid/grid_x/grid_z segment pushdown & multi-cell/multi-key LATERAL index scan)
         if (needsUnionAll) {
             target.append(" UNION ALL ");
         }
-        LateralKeySpec keySpec;
         if (isGridTableLateralEligible(baseTable, ctx, unionLimit)) {
             target.append('(');
             appendLateralGridArm(target, tblValue, cols, baseTable, ctx, unionLimit, false, false, true, true);
             target.append(')');
+            return;
         }
-        else if ((keySpec = resolveMultiKeyLateralSpec(baseTable, ctx, unionLimit)) != null) {
+        LateralKeySpec keySpec = resolveMultiKeyLateralSpec(baseTable, ctx, unionLimit);
+        if (keySpec != null) {
             target.append('(');
             appendLateralKeyArm(target, tblValue, cols, baseTable, ctx, keySpec, unionLimit, false, false, true, true);
             target.append(')');
+            return;
+        }
+        target.append("(SELECT ").append(Integer.toString(tblValue)).append(" as tbl,").append(cols);
+        if (driven) {
+            appendRollbackStateDriverFrom(target, baseTable, ctx);
+            appendRollbackStateDriverWhere(target, baseTable, ctx);
+            target.append(" AND ");
         }
         else {
-            target.append("(SELECT ").append(Integer.toString(tblValue)).append(" as tbl,").append(cols);
-            if (driven) {
-                appendRollbackStateDriverFrom(target, baseTable, ctx);
-                appendRollbackStateDriverWhere(target, baseTable, ctx);
-                target.append(" AND ");
-            }
-            else {
-                target.append(" FROM ").append(table).append(" WHERE ");
-            }
-            appendOriginalLocation(target, baseTable, ctx);
-            appendExtraTablePredicates(target, baseTable, ctx, true);
-            appendCommonNonLocationPredicates(target, baseTable, ctx, false, false);
-            if (ctx.cursor != null && !ctx.summary) {
-                target.append(" AND ");
-                appendUnionArmCursor(target, tblValue, driven ? "rs.event_time" : "time", driven ? "rs.event_rowid" : "rowid", ctx.cursor, ctx.type);
-            }
-            if (ctx.count) {
-                target.append(" LIMIT ?").addInt(ctx.countLimit);
-            }
-            else if (unionLimit > 0L) {
-                target.append(armOrder).addLong(unionLimit);
-            }
-            target.append(')');
+            target.append(" FROM ").append(sourceTable(baseTable, ctx)).append(" WHERE ");
         }
+        appendOriginalLocation(target, baseTable, ctx);
+        appendExtraTablePredicates(target, baseTable, ctx, true);
+        appendCommonNonLocationPredicates(target, baseTable, ctx, false, false);
+        appendSplitArmCursorAndLimit(target, tblValue, ctx, driven, unionLimit, true);
+    }
 
+    private static void appendPostgresEntityMovedArm(SqlBuilder target, int tblValue, String cols,
+            String baseTable, FilterContext ctx, boolean driven, long unionLimit) {
         // Arm 2: moved entities matched via entity_spawn_rowid, excluding Arm 1's spatial box.
         String cteName = "entity_container".equals(baseTable) ? "hp_ec_arm2_hits" : "hp_ei_arm2_hits";
         if (!ctx.resolvedEntitySpawns.isResolved()) {
             if (!driven) {
                 appendEntityArm2MaterializedCte(ctx, cteName, tblValue, cols, baseTable, null);
-                target.append(" UNION ALL (SELECT * FROM ").append(cteName);
-                if (ctx.count) {
-                    target.append(" LIMIT ?").addInt(ctx.countLimit);
-                }
-                else if (unionLimit > 0L) {
-                    target.append(" ORDER BY time DESC, id DESC LIMIT ?").addLong(unionLimit);
-                }
-                target.append(')');
+                appendMaterializedCteUnionSelect(target, cteName, ctx, unionLimit);
                 return;
             }
-            // driven == true (ROLLED_BACK restore) overflow: INNER JOIN hp_near_candidates instead of = ANY(ARRAY(...))
-            ctx.needsCandidateCte = true;
-            target.append(" UNION ALL (SELECT ").append(Integer.toString(tblValue)).append(" as tbl,").append(cols);
-            appendRollbackStateDriverFromWithJoin(target, baseTable,
-                    "INNER JOIN hp_near_candidates c ON e.entity_spawn_rowid = c.nc_rowid", ctx);
-            appendRollbackStateDriverWhere(target, baseTable, ctx);
-            target.append(" AND NOT (");
-            appendOriginalLocation(target, baseTable, ctx);
-            target.append(')');
-            appendExtraTablePredicates(target, baseTable, ctx, true);
-            appendCommonNonLocationPredicates(target, baseTable, ctx, false, false);
-            if (ctx.cursor != null && !ctx.summary) {
-                target.append(" AND ");
-                appendUnionArmCursor(target, tblValue, "rs.event_time", "rs.event_rowid", ctx.cursor, ctx.type);
-            }
-            if (ctx.count) {
-                target.append(" LIMIT ?").addInt(ctx.countLimit);
-            }
-            else if (unionLimit > 0L) {
-                target.append(armOrder).addLong(unionLimit);
-            }
-            target.append(')');
+            appendDrivenUnresolvedEntityMovedArm(target, tblValue, cols, baseTable, ctx, unionLimit);
             return;
         }
-
         int[] spawnIds = distinctInts(ctx.resolvedEntitySpawns.entitySpawnRowIds());
         if (!driven && spawnIds.length > ENTITY_ARM2_LATERAL_MAX_IDS) {
             // >16 pre-resolved IDs: join unnest(?::int[]) AS s(id) inside MATERIALIZED CTE (forces Hash Join!)
             appendEntityArm2MaterializedCte(ctx, cteName, tblValue, cols, baseTable, spawnIds);
-            target.append(" UNION ALL (SELECT * FROM ").append(cteName);
-            if (ctx.count) {
-                target.append(" LIMIT ?").addInt(ctx.countLimit);
-            }
-            else if (unionLimit > 0L) {
-                target.append(" ORDER BY time DESC, id DESC LIMIT ?").addLong(unionLimit);
-            }
-            target.append(')');
+            appendMaterializedCteUnionSelect(target, cteName, ctx, unionLimit);
             return;
         }
+        appendInlineResolvedEntityMovedArm(target, tblValue, cols, baseTable, ctx, driven, spawnIds, unionLimit);
+    }
 
+    private static void appendDrivenUnresolvedEntityMovedArm(SqlBuilder target, int tblValue, String cols,
+            String baseTable, FilterContext ctx, long unionLimit) {
+        // driven == true (ROLLED_BACK restore) overflow: INNER JOIN hp_near_candidates instead of = ANY(ARRAY(...))
+        ctx.needsCandidateCte = true;
+        target.append(" UNION ALL (SELECT ").append(Integer.toString(tblValue)).append(" as tbl,").append(cols);
+        appendRollbackStateDriverFromWithJoin(target, baseTable,
+                "INNER JOIN hp_near_candidates c ON e.entity_spawn_rowid = c.nc_rowid", ctx);
+        appendRollbackStateDriverWhere(target, baseTable, ctx);
+        appendEntityMovedCommonPredicates(target, baseTable, ctx);
+        appendSplitArmCursorAndLimit(target, tblValue, ctx, true, unionLimit, true);
+    }
+
+    private static void appendInlineResolvedEntityMovedArm(SqlBuilder target, int tblValue, String cols,
+            String baseTable, FilterContext ctx, boolean driven, int[] spawnIds, long unionLimit) {
         // 1..16 pre-resolved IDs: single-pass entity_spawn_rowid = ? / = ANY(?::int[]) so compressed
         // TimescaleDB Hypercore chunks are scanned once instead of N times via CROSS JOIN LATERAL.
         target.append(" UNION ALL (SELECT ").append(Integer.toString(tblValue)).append(" as tbl,").append(cols);
@@ -587,23 +615,54 @@ final class LookupArms {
             }
         }
         else {
-            target.append(" FROM ").append(table).append(" WHERE ");
+            target.append(" FROM ").append(sourceTable(baseTable, ctx)).append(" WHERE ");
             appendResolvedOrSubqueryEntitySpawnId(target, ctx);
         }
-        target.append(" AND NOT (");
-        appendOriginalLocation(target, baseTable, ctx);
+        appendEntityMovedCommonPredicates(target, baseTable, ctx);
+        appendSplitArmCursorAndLimit(target, tblValue, ctx, driven, unionLimit, true);
+    }
+
+    private static void appendEntityMovedCommonPredicates(SqlBuilder sb, String baseTable, FilterContext ctx) {
+        sb.append(" AND NOT (");
+        appendOriginalLocation(sb, baseTable, ctx);
+        sb.append(')');
+        appendExtraTablePredicates(sb, baseTable, ctx, true);
+        appendCommonNonLocationPredicates(sb, baseTable, ctx, false, false);
+    }
+
+    private static void appendMaterializedCteUnionSelect(SqlBuilder target, String cteName,
+            FilterContext ctx, long armLimit) {
+        target.append(" UNION ALL (SELECT * FROM ").append(cteName);
+        if (ctx.count) {
+            target.append(" LIMIT ?").addInt(ctx.countLimit);
+        }
+        else if (armLimit > 0L) {
+            target.append(" ORDER BY time DESC, id DESC LIMIT ?").addLong(armLimit);
+        }
         target.append(')');
-        appendExtraTablePredicates(target, baseTable, ctx, true);
-        appendCommonNonLocationPredicates(target, baseTable, ctx, false, false);
+    }
+
+    private static void appendSplitArmCursorAndLimit(SqlBuilder target, int tblValue, FilterContext ctx,
+            boolean driven, long armLimit, boolean unionCursorMode) {
         if (ctx.cursor != null && !ctx.summary) {
             target.append(" AND ");
-            appendUnionArmCursor(target, tblValue, driven ? "rs.event_time" : "time", driven ? "rs.event_rowid" : "rowid", ctx.cursor, ctx.type);
+            String timeCol = driven ? "rs.event_time" : "time";
+            String idCol = driven ? "rs.event_rowid" : "rowid";
+            if (unionCursorMode) {
+                appendUnionArmCursor(target, tblValue, timeCol, idCol, ctx.cursor, ctx.type);
+            }
+            else {
+                appendKeysetPredicate(target, timeCol, idCol, null, ctx.cursor, ctx.type);
+            }
         }
         if (ctx.count) {
             target.append(" LIMIT ?").addInt(ctx.countLimit);
         }
-        else if (unionLimit > 0L) {
-            target.append(armOrder).addLong(unionLimit);
+        else if (armLimit > 0L) {
+            String armOrder = driven
+                    ? " ORDER BY rs.event_time DESC, rs.event_rowid DESC LIMIT ?"
+                    : " ORDER BY time DESC, id DESC LIMIT ?";
+            target.append(armOrder).addLong(armLimit);
         }
         target.append(')');
     }
@@ -640,35 +699,48 @@ final class LookupArms {
             appendPostgresSplitBlockArms(target, needsUnionAll, cols, ctx, unionLimit, forceBlockPlaceForInventory, true);
             return;
         }
-        boolean noBlockArm2 = !ctx.entitySpawnLocation || (ctx.resolvedEntitySpawns.isResolved() && !ctx.resolvedEntitySpawns.hasSpawnBlocks());
-        if (noBlockArm2) {
-            if (isGridTableLateralEligible("block", ctx, unionLimit)) {
-                if (needsUnionAll) {
-                    target.append(" UNION ALL ");
-                }
-                target.append('(');
-                appendLateralGridArm(target, 0, cols, "block", ctx, unionLimit, forceBlockPlaceForInventory, false, true, true);
-                target.append(')');
-                return;
+        boolean noBlockArm2 = !ctx.entitySpawnLocation
+                || (ctx.resolvedEntitySpawns.isResolved() && !ctx.resolvedEntitySpawns.hasSpawnBlocks());
+        if (noBlockArm2 && tryAppendSpecializedBlockSpatialArm(target, needsUnionAll, cols, ctx,
+                unionLimit, forceBlockPlaceForInventory, true)) {
+            return;
+        }
+        appendFallbackBlockUnionArm(target, needsUnionAll, cols, ctx, unionLimit, forceBlockPlaceForInventory);
+    }
+
+    private static boolean tryAppendSpecializedBlockSpatialArm(SqlBuilder target, boolean needsUnionAll, String cols,
+            FilterContext ctx, long armLimit, boolean forceBlockPlaceForInventory, boolean unionCursorMode) {
+        if (isGridTableLateralEligible("block", ctx, armLimit)) {
+            if (needsUnionAll) {
+                target.append(" UNION ALL ");
             }
-            LateralKeySpec keySpec = resolveMultiKeyLateralSpec("block", ctx, unionLimit);
-            if (keySpec != null) {
-                if (needsUnionAll) {
-                    target.append(" UNION ALL ");
-                }
-                target.append('(');
-                appendLateralKeyArm(target, 0, cols, "block", ctx, keySpec, unionLimit, forceBlockPlaceForInventory, false, true, true);
-                target.append(')');
-                return;
+            target.append('(');
+            appendLateralGridArm(target, 0, cols, "block", ctx, armLimit, forceBlockPlaceForInventory, false, unionCursorMode, true);
+            target.append(')');
+            return true;
+        }
+        LateralKeySpec keySpec = resolveMultiKeyLateralSpec("block", ctx, armLimit);
+        if (keySpec != null) {
+            if (needsUnionAll) {
+                target.append(" UNION ALL ");
             }
-            if (!forceBlockPlaceForInventory) {
-                List<BoundSql> rareActionClauses = resolveMultiRareActionClauses(ctx, unionLimit);
-                if (!rareActionClauses.isEmpty()) {
-                    appendMultiRareActionUnion(target, needsUnionAll, cols, ctx, rareActionClauses, unionLimit, true);
-                    return;
-                }
+            target.append('(');
+            appendLateralKeyArm(target, 0, cols, "block", ctx, keySpec, armLimit, forceBlockPlaceForInventory, false, unionCursorMode, true);
+            target.append(')');
+            return true;
+        }
+        if (!forceBlockPlaceForInventory) {
+            List<BoundSql> rareActionClauses = resolveMultiRareActionClauses(ctx, armLimit);
+            if (!rareActionClauses.isEmpty()) {
+                appendMultiRareActionUnion(target, needsUnionAll, cols, ctx, rareActionClauses, armLimit, unionCursorMode);
+                return true;
             }
         }
+        return false;
+    }
+
+    private static void appendFallbackBlockUnionArm(SqlBuilder target, boolean needsUnionAll, String cols,
+            FilterContext ctx, long unionLimit, boolean forceBlockPlaceForInventory) {
         if (needsUnionAll) {
             target.append(" UNION ALL ");
         }
@@ -678,7 +750,7 @@ final class LookupArms {
         if (ctx.cursor != null && !(ctx.count && ctx.multiArmSplitBlock)) {
             target.append(ctx.multiArmSplitBlock ? " WHERE " : " AND ");
             appendUnionArmCursor(target, 0, driven ? "rs.event_time" : "time",
-                    driven ? "rs.event_rowid" : (ctx.multiArmSplitBlock ? "id" : "rowid"), ctx.cursor, ctx.type);
+                    resolveBlockUnionCursorIdColumn(driven, ctx.multiArmSplitBlock), ctx.cursor, ctx.type);
         }
         if (ctx.count) {
             target.append(" LIMIT ?").addInt(ctx.countLimit);
@@ -687,6 +759,13 @@ final class LookupArms {
             target.append(driven ? " ORDER BY rs.event_time DESC, rs.event_rowid DESC LIMIT ?" : " ORDER BY time DESC, id DESC LIMIT ?").addLong(unionLimit);
         }
         target.append(')');
+    }
+
+    private static String resolveBlockUnionCursorIdColumn(boolean driven, boolean multiArmSplitBlock) {
+        if (driven) {
+            return "rs.event_rowid";
+        }
+        return multiArmSplitBlock ? "id" : "rowid";
     }
 
     /**
@@ -698,82 +777,43 @@ final class LookupArms {
     static void appendPostgresSplitBlockArms(SqlBuilder target, boolean needsUnionAll, String cols,
             FilterContext ctx, long armLimit, boolean forceBlockPlaceForInventory, boolean unionCursorMode) {
         boolean driven = isDrivenByRollbackState("block", ctx);
-        String table = sourceTable("block", ctx);
-        String armOrder = driven
-                ? " ORDER BY rs.event_time DESC, rs.event_rowid DESC LIMIT ?"
-                : " ORDER BY time DESC, id DESC LIMIT ?";
-
         // Arm 1: original spatial location
-        LateralKeySpec keySpec;
-        List<BoundSql> rareActionClauses;
-        if (isGridTableLateralEligible("block", ctx, armLimit)) {
-            if (needsUnionAll) {
-                target.append(" UNION ALL ");
-            }
-            target.append('(');
-            appendLateralGridArm(target, 0, cols, "block", ctx, armLimit, forceBlockPlaceForInventory, false, unionCursorMode, true);
-            target.append(')');
+        if (!tryAppendSpecializedBlockSpatialArm(target, needsUnionAll, cols, ctx,
+                armLimit, forceBlockPlaceForInventory, unionCursorMode)) {
+            appendPostgresBlockSpatialFallbackArm(target, needsUnionAll, cols, ctx, driven,
+                    armLimit, forceBlockPlaceForInventory, unionCursorMode);
         }
-        else if ((keySpec = resolveMultiKeyLateralSpec("block", ctx, armLimit)) != null) {
-            if (needsUnionAll) {
-                target.append(" UNION ALL ");
-            }
-            target.append('(');
-            appendLateralKeyArm(target, 0, cols, "block", ctx, keySpec, armLimit, forceBlockPlaceForInventory, false, unionCursorMode, true);
-            target.append(')');
-        }
-        else if (!forceBlockPlaceForInventory && !(rareActionClauses = resolveMultiRareActionClauses(ctx, armLimit)).isEmpty()) {
-            appendMultiRareActionUnion(target, needsUnionAll, cols, ctx, rareActionClauses, armLimit, unionCursorMode);
-        }
-        else {
-            if (needsUnionAll) {
-                target.append(" UNION ALL ");
-            }
-            target.append("(SELECT 0 as tbl,").append(cols);
-            if (driven) {
-                appendRollbackStateDriverFrom(target, "block", ctx);
-                appendRollbackStateDriverWhere(target, "block", ctx);
-                target.append(" AND ");
-            }
-            else {
-                target.append(" FROM ").append(table).append(" WHERE ");
-            }
-            appendBlockSplitArmWhere(target, ctx, true, forceBlockPlaceForInventory);
-            if (ctx.cursor != null && !ctx.summary) {
-                target.append(" AND ");
-                String timeCol = driven ? "rs.event_time" : "time";
-                String idCol = driven ? "rs.event_rowid" : "rowid";
-                if (unionCursorMode) {
-                    appendUnionArmCursor(target, 0, timeCol, idCol, ctx.cursor, ctx.type);
-                }
-                else {
-                    appendKeysetPredicate(target, timeCol, idCol, null, ctx.cursor, ctx.type);
-                }
-            }
-            if (ctx.count) {
-                target.append(" LIMIT ?").addInt(ctx.countLimit);
-            }
-            else if (armLimit > 0L) {
-                target.append(armOrder).addLong(armLimit);
-            }
-            target.append(')');
-        }
-
         // Arm 2: moved entity spawns. Isolate inside a MATERIALIZED CTE (no ORDER BY / LIMIT inside CTE)
         // so PostgreSQL resolves candidate rowids via PK/segmentby index instead of scanning hp_block_rare_action_idx.
         if (!driven) {
             appendBlockArm2MaterializedCte(ctx, cols, forceBlockPlaceForInventory, unionCursorMode);
-            target.append(" UNION ALL (SELECT * FROM hp_block_arm2_hits");
-            if (ctx.count) {
-                target.append(" LIMIT ?").addInt(ctx.countLimit);
-            }
-            else if (armLimit > 0L) {
-                target.append(" ORDER BY time DESC, id DESC LIMIT ?").addLong(armLimit);
-            }
-            target.append(')');
+            appendMaterializedCteUnionSelect(target, "hp_block_arm2_hits", ctx, armLimit);
             return;
         }
+        appendDrivenPostgresBlockMovedArm(target, cols, ctx, armLimit, forceBlockPlaceForInventory, unionCursorMode);
+    }
 
+    private static void appendPostgresBlockSpatialFallbackArm(SqlBuilder target, boolean needsUnionAll, String cols,
+            FilterContext ctx, boolean driven, long armLimit, boolean forceBlockPlaceForInventory,
+            boolean unionCursorMode) {
+        if (needsUnionAll) {
+            target.append(" UNION ALL ");
+        }
+        target.append("(SELECT 0 as tbl,").append(cols);
+        if (driven) {
+            appendRollbackStateDriverFrom(target, "block", ctx);
+            appendRollbackStateDriverWhere(target, "block", ctx);
+            target.append(" AND ");
+        }
+        else {
+            target.append(" FROM ").append(sourceTable("block", ctx)).append(" WHERE ");
+        }
+        appendBlockSplitArmWhere(target, ctx, true, forceBlockPlaceForInventory);
+        appendSplitArmCursorAndLimit(target, 0, ctx, driven, armLimit, unionCursorMode);
+    }
+
+    private static void appendDrivenPostgresBlockMovedArm(SqlBuilder target, String cols, FilterContext ctx,
+            long armLimit, boolean forceBlockPlaceForInventory, boolean unionCursorMode) {
         target.append(" UNION ALL (SELECT 0 as tbl,").append(cols);
         // The rollback-state driver already has the authoritative (event_time, event_rowid).
         if (ctx.resolvedEntitySpawns.isResolved()) {
@@ -795,22 +835,7 @@ final class LookupArms {
             }
             appendCommonNonLocationPredicates(target, "block", ctx, forceBlockPlaceForInventory, false);
         }
-        if (ctx.cursor != null && !ctx.summary) {
-            target.append(" AND ");
-            if (unionCursorMode) {
-                appendUnionArmCursor(target, 0, "rs.event_time", "rs.event_rowid", ctx.cursor, ctx.type);
-            }
-            else {
-                appendKeysetPredicate(target, "rs.event_time", "rs.event_rowid", null, ctx.cursor, ctx.type);
-            }
-        }
-        if (ctx.count) {
-            target.append(" LIMIT ?").addInt(ctx.countLimit);
-        }
-        else if (armLimit > 0L) {
-            target.append(armOrder).addLong(armLimit);
-        }
-        target.append(')');
+        appendSplitArmCursorAndLimit(target, 0, ctx, true, armLimit, unionCursorMode);
     }
 
     private static void appendBlockArm2MaterializedCte(FilterContext ctx, String cols,
@@ -860,31 +885,28 @@ final class LookupArms {
 
     static void appendBlockSelect(SqlBuilder target, String cols, FilterContext ctx,
             boolean forceBlockPlaceForInventory, boolean unionCursorMode) {
-        String table = sourceTable("block", ctx);
         if (!ctx.multiArmSplitBlock) {
             appendSingleSelectFromAndWhere(target, 0, cols, "block", ctx.blockIndexHint, ctx, forceBlockPlaceForInventory, false);
             return;
         }
         // Split original-location vs current-entity-spawn-location arms so spatial & PK indexes both apply.
-        target.append("SELECT * FROM (");
-        if (ctx.count) target.append('(');
-        target.append("SELECT 0 as tbl,").append(cols).append(" FROM ").append(table).append(' ').append(ctx.blockIndexHint).append("WHERE ");
-        appendBlockSplitArmWhere(target, ctx, true, forceBlockPlaceForInventory);
-        if (ctx.count && ctx.cursor != null) {
-            target.append(" AND ");
-            if (unionCursorMode) {
-                appendUnionArmCursor(target, 0, "time", "rowid", ctx.cursor, ctx.type);
-            }
-            else {
-                appendKeysetPredicate(target, "time", "rowid", null, ctx.cursor, ctx.type);
-            }
-        }
-        if (ctx.count) target.append(" LIMIT ?) ").addInt(ctx.countLimit);
-        target.append(" UNION ALL ");
-        if (ctx.count) target.append('(');
+        String table = sourceTable("block", ctx);
         String currentIndex = ctx.type.isMySQL() ? "USE INDEX(PRIMARY) " : "";
-        target.append("SELECT 0 as tbl,").append(cols).append(" FROM ").append(table).append(' ').append(currentIndex).append("WHERE ");
-        appendBlockSplitArmWhere(target, ctx, false, forceBlockPlaceForInventory);
+        target.append("SELECT * FROM (");
+        appendNonPgSplitBlockSubArm(target, cols, table, ctx.blockIndexHint, ctx, true, forceBlockPlaceForInventory, unionCursorMode);
+        target.append(" UNION ALL ");
+        appendNonPgSplitBlockSubArm(target, cols, table, currentIndex, ctx, false, forceBlockPlaceForInventory, unionCursorMode);
+        target.append(") AS coreprotect_block");
+    }
+
+    private static void appendNonPgSplitBlockSubArm(SqlBuilder target, String cols, String table, String indexHint,
+            FilterContext ctx, boolean originalArm, boolean forceBlockPlaceForInventory, boolean unionCursorMode) {
+        if (ctx.count) {
+            target.append('(');
+        }
+        target.append("SELECT 0 as tbl,").append(cols).append(" FROM ").append(table).append(' ')
+                .append(indexHint).append("WHERE ");
+        appendBlockSplitArmWhere(target, ctx, originalArm, forceBlockPlaceForInventory);
         if (ctx.count && ctx.cursor != null) {
             target.append(" AND ");
             if (unionCursorMode) {
@@ -894,8 +916,9 @@ final class LookupArms {
                 appendKeysetPredicate(target, "time", "rowid", null, ctx.cursor, ctx.type);
             }
         }
-        if (ctx.count) target.append(" LIMIT ?) ").addInt(ctx.countLimit);
-        target.append(") AS coreprotect_block");
+        if (ctx.count) {
+            target.append(" LIMIT ?) ").addInt(ctx.countLimit);
+        }
     }
 
     private static void appendBlockSplitArmWhere(SqlBuilder sb, FilterContext ctx, boolean originalArm, boolean forceBlockPlaceForInventory) {

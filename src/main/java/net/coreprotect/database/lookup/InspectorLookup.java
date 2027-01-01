@@ -4,9 +4,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 
 import org.bukkit.command.CommandSender;
 
@@ -17,6 +15,7 @@ import net.coreprotect.database.LookupRaw;
 import net.coreprotect.database.QueryGuard;
 import net.coreprotect.database.TablePrefix;
 import net.coreprotect.model.lookup.InspectSessionStore.InspectSession;
+import net.coreprotect.services.CoreProtectRuntime;
 
 import top.minesunshineone.hyperprotect.lookup.PageTail;
 
@@ -28,13 +27,6 @@ public final class InspectorLookup {
     public static final long RECENT_PROBE_WINDOW_SECONDS = 86_400L;
     static final int MAX_COUNT_CACHE_ENTRIES = 512;
     static final long COUNT_CACHE_TTL_MILLIS = 5L * 60L * 1000L;
-
-    private static final Map<String, CachedCount> COUNT_CACHE = new LinkedHashMap<>(64, 0.75f, true) {
-        @Override
-        protected boolean removeEldestEntry(Map.Entry<String, CachedCount> eldest) {
-            return size() > MAX_COUNT_CACHE_ENTRIES;
-        }
-    };
 
     public record CountResolution(long count, boolean lowerBound) {
     }
@@ -78,18 +70,6 @@ public final class InspectorLookup {
     @FunctionalInterface
     public interface CursorSliceCountExecutor {
         long countSlice(Lookup.TimeSlice slice, PageCursor cursor, int remainingCap, int timeoutSeconds) throws SQLException;
-    }
-
-    private static final class CachedCount {
-        private final String targetKey;
-        private final CountResolution resolution;
-        private final long expiresAtMillis;
-
-        private CachedCount(String targetKey, CountResolution resolution, long expiresAtMillis) {
-            this.targetKey = targetKey;
-            this.resolution = resolution;
-            this.expiresAtMillis = expiresAtMillis;
-        }
     }
 
     private InspectorLookup() {
@@ -165,50 +145,16 @@ public final class InspectorLookup {
         return timedOut || countedRows > LookupRaw.COUNT_CAP;
     }
 
+    private static InspectorCountCache counts() {
+        return CoreProtectRuntime.active().commandState().inspectorCounts();
+    }
+
     public static void clearCountCache(String identity) {
-        if (identity == null || identity.isEmpty()) {
-            return;
-        }
-        synchronized (COUNT_CACHE) {
-            COUNT_CACHE.remove(identity);
-        }
+        counts().forget(identity);
     }
 
     public static void clearCountCacheForTesting() {
-        synchronized (COUNT_CACHE) {
-            COUNT_CACHE.clear();
-        }
-    }
-
-    static CountResolution getCachedCount(String identity, String targetKey) {
-        if (identity == null || identity.isEmpty() || targetKey == null || targetKey.isEmpty()) {
-            return null;
-        }
-        long now = System.currentTimeMillis();
-        synchronized (COUNT_CACHE) {
-            CachedCount entry = COUNT_CACHE.get(identity);
-            if (entry == null) {
-                return null;
-            }
-            if (entry.expiresAtMillis <= now) {
-                COUNT_CACHE.remove(identity);
-                return null;
-            }
-            if (!targetKey.equals(entry.targetKey)) {
-                return null;
-            }
-            return entry.resolution;
-        }
-    }
-
-    static void putCachedCount(String identity, String targetKey, CountResolution resolution) {
-        if (identity == null || identity.isEmpty() || targetKey == null || targetKey.isEmpty() || resolution == null) {
-            return;
-        }
-        long expiresAt = System.currentTimeMillis() + COUNT_CACHE_TTL_MILLIS;
-        synchronized (COUNT_CACHE) {
-            COUNT_CACHE.put(identity, new CachedCount(targetKey, resolution, expiresAt));
-        }
+        counts().clear();
     }
 
     public static void appendInspectorCursorPredicate(LookupRaw.SqlBuilder sb, PageCursor cursor, DatabaseType type) {
@@ -441,7 +387,7 @@ public final class InspectorLookup {
      */
     static <T> SlicePage<T> fetchDisjointPageOne(long anchorTime, long minTimeFloor, int safeLimit,
             DisjointSliceFetcher<T> fetcher) throws SQLException {
-        long[] starts = net.coreprotect.database.Lookup.steppedProbeStarts(anchorTime, minTimeFloor, false);
+        long[] starts = Lookup.steppedProbeStarts(anchorTime, minTimeFloor, false);
         List<T> collected = new java.util.ArrayList<>(safeLimit);
         long upperExclusive = 0L;
         for (long sliceStart : starts) {
@@ -450,26 +396,38 @@ public final class InspectorLookup {
                 break; // Probe the entire remaining (older) range once below.
             }
             SlicePage<T> slice = fetcher.fetch(sliceStart, upperExclusive, remaining);
-            if (slice != null && slice.rows != null && !slice.rows.isEmpty()) {
-                collected.addAll(slice.rows);
-            }
+            appendSliceRows(collected, slice);
             if (slice != null && slice.hasMore) {
                 return new SlicePage<>(collected, true);
             }
             upperExclusive = sliceStart;
         }
-        int remaining = safeLimit - collected.size();
+        return fetchFinalDisjointSlice(collected, minTimeFloor, upperExclusive, safeLimit - collected.size(), fetcher);
+    }
+
+    private static <T> void appendSliceRows(List<T> collected, SlicePage<T> slice) {
+        if (slice != null && slice.rows != null && !slice.rows.isEmpty()) {
+            collected.addAll(slice.rows);
+        }
+    }
+
+    private static <T> boolean hasAnyRowsOrMore(SlicePage<T> slice) {
+        if (slice == null) {
+            return false;
+        }
+        return slice.hasMore || (slice.rows != null && !slice.rows.isEmpty());
+    }
+
+    private static <T> SlicePage<T> fetchFinalDisjointSlice(List<T> collected, long minTimeFloor,
+            long upperExclusive, int remaining, DisjointSliceFetcher<T> fetcher) throws SQLException {
         if (remaining <= 0) {
             // Exactly safeLimit rows already collected from prior slices; probe final slice for 1 extra row
             // only to know whether more rows exist on page 2.
             SlicePage<T> probeMore = fetcher.fetch(minTimeFloor, upperExclusive, 1);
-            boolean hasMore = probeMore != null && (probeMore.hasMore || (probeMore.rows != null && !probeMore.rows.isEmpty()));
-            return new SlicePage<>(collected, hasMore);
+            return new SlicePage<>(collected, hasAnyRowsOrMore(probeMore));
         }
         SlicePage<T> tail = fetcher.fetch(minTimeFloor, upperExclusive, remaining);
-        if (tail != null && tail.rows != null && !tail.rows.isEmpty()) {
-            collected.addAll(tail.rows);
-        }
+        appendSliceRows(collected, tail);
         return new SlicePage<>(collected, tail != null && tail.hasMore);
     }
 
@@ -553,131 +511,9 @@ public final class InspectorLookup {
             String cacheIdentity, String targetKey, long anchorSeconds, long existingMinTime,
             boolean allowSteppedSlicing, long deadlineMillis, PageCursor lastRowCursor,
             CursorSliceCountExecutor executor) throws SQLException {
-        if (!hasMore && (rowsRead > 0 || pageQuery.page == 1)) {
-            long exact = pageQuery.offset + rowsRead;
-            CountResolution resolution = new CountResolution(exact, false);
-            if (exact > 0L) {
-                putCachedCount(cacheIdentity, targetKey, resolution);
-            }
-            else {
-                clearCountCache(cacheIdentity);
-            }
-            return resolution;
-        }
-
-        if (!hasMore) {
-            // Out-of-range empty page (page > 1, rowsRead == 0): distinguish NO_RESULTS_PAGE vs NO_DATA_LOCATION.
-            CountResolution cached = getCachedCount(cacheIdentity, targetKey);
-            if (cached != null && cached.count() > 0L && cached.count() <= pageQuery.offset) {
-                return cached;
-            }
-            List<Lookup.TimeSlice> slices = (pageQuery.postgres && allowSteppedSlicing)
-                    ? Lookup.steppedCountSlices(existingMinTime, 0L, anchorSeconds, false)
-                    : List.of(new Lookup.TimeSlice(existingMinTime, 0L));
-            long existenceDeadline = pageQuery.postgres ? deadlineMillis : 0L;
-            return checkExistenceInSlices(slices, existenceDeadline,
-                    (slice, remainingCap, timeoutSeconds) -> executor.countSlice(slice, null, remainingCap, timeoutSeconds),
-                    pageQuery.postgres);
-        }
-
-        long pageEndRows = pageQuery.offset + rowsRead;
-        long pageFloor = pageEndRows + 1L;
-        if (pageQuery.page > 1) {
-            CountResolution cached = getCachedCount(cacheIdentity, targetKey);
-            if (cached != null) {
-                if (!cached.lowerBound() && cached.count() >= pageFloor) {
-                    return cached;
-                }
-                if (cached.lowerBound()) {
-                    if (pageQuery.postgres
-                            && lastRowCursor != null
-                            && cached.count() >= LookupRaw.COUNT_CAP
-                            && pageEndRows >= cached.count()
-                            && pageEndRows < LookupRaw.MAX_OFFSET_ROWS) {
-                        int remainingCap = (int) Math.min(LookupRaw.COUNT_CAP, LookupRaw.MAX_OFFSET_ROWS - pageEndRows);
-                        List<Lookup.TimeSlice> continuationSlices = allowSteppedSlicing
-                                ? Lookup.steppedCountSlices(existingMinTime, 0L, lastRowCursor.time(), false)
-                                : List.of(new Lookup.TimeSlice(existingMinTime, 0L));
-                        Lookup.CountResult older = Lookup.executeSteppedCount(continuationSlices, remainingCap, deadlineMillis,
-                                (slice, sliceRemainingCap, timeoutSeconds) -> {
-                                    PageCursor sliceCursor = slice.endTime() == 0L ? lastRowCursor : null;
-                                    return executor.countSlice(slice, sliceCursor, sliceRemainingCap, timeoutSeconds);
-                                }, true);
-                        CountResolution expanded;
-                        if (older.lowerBound() || older.rows() > remainingCap) {
-                            long advance = Math.min(Math.max(0L, older.rows()), remainingCap);
-                            expanded = new CountResolution(Math.max(pageFloor, Math.max(cached.count(), pageEndRows + advance)), true);
-                        }
-                        else {
-                            expanded = new CountResolution(pageEndRows + Math.max(0L, older.rows()), false);
-                        }
-                        putCachedCount(cacheIdentity, targetKey, expanded);
-                        return expanded;
-                    }
-                    return new CountResolution(Math.max(pageFloor, cached.count()), true);
-                }
-            }
-        }
-
-        List<Lookup.TimeSlice> slices = (pageQuery.postgres && allowSteppedSlicing)
-                ? Lookup.steppedCountSlices(existingMinTime, 0L, anchorSeconds, false)
-                : List.of(new Lookup.TimeSlice(existingMinTime, 0L));
-        long effectiveDeadline = pageQuery.postgres ? deadlineMillis : 0L;
-        Lookup.CountResult counted = Lookup.executeSteppedCount(slices, LookupRaw.COUNT_CAP, effectiveDeadline,
-                (slice, remainingCap, timeoutSeconds) -> executor.countSlice(slice, null, remainingCap, timeoutSeconds),
-                pageQuery.postgres);
-
-        CountResolution resolution;
-        if (counted.lowerBound() || counted.rows() > LookupRaw.COUNT_CAP) {
-            resolution = new CountResolution(Math.max(pageFloor, Math.min(counted.rows(), LookupRaw.COUNT_CAP)), true);
-        }
-        else if (counted.rows() >= pageFloor) {
-            resolution = new CountResolution(counted.rows(), false);
-        }
-        else {
-            resolution = new CountResolution(pageFloor, true);
-        }
-        putCachedCount(cacheIdentity, targetKey, resolution);
-        return resolution;
-    }
-
-    private static CountResolution checkExistenceInSlices(List<Lookup.TimeSlice> slices, long deadlineMillis,
-            Lookup.SliceCountExecutor executor, boolean bestEffort) throws SQLException {
-        long deadlineNanos = deadlineMillis > 0L ? (System.nanoTime() + deadlineMillis * 1_000_000L) : 0L;
-        int maxTimeoutSeconds = deadlineMillis > 0L
-                ? (int) Math.max(1L, (deadlineMillis + 999L) / 1_000L)
-                : -1;
-        for (int i = 0; i < slices.size(); i++) {
-            int timeoutSeconds = -1;
-            if (deadlineNanos > 0L) {
-                long remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L;
-                if (remainingMs <= 0L || (i > 0 && remainingMs < 50L)) {
-                    return new CountResolution(1L, true);
-                }
-                timeoutSeconds = (int) Math.max(1L, Math.min(maxTimeoutSeconds, (remainingMs + 999L) / 1_000L));
-            }
-            try {
-                if (executor.countSlice(slices.get(i), 1, timeoutSeconds) > 0L) {
-                    return new CountResolution(1L, true);
-                }
-            }
-            catch (QueryGuard.QueryBusyException busy) {
-                if (bestEffort) {
-                    return new CountResolution(1L, true);
-                }
-                throw busy;
-            }
-            catch (SQLException sqlEx) {
-                if (bestEffort) {
-                    if (!QueryGuard.isTimeoutException(sqlEx)) {
-                        net.coreprotect.database.Database.reportDatabaseFailure(sqlEx);
-                    }
-                    return new CountResolution(1L, true);
-                }
-                throw sqlEx;
-            }
-        }
-        return new CountResolution(0L, false);
+        // Capture one owner before any slow slice query; do not publish into a replacement runtime.
+        return counts().resolve(pageQuery, rowsRead, hasMore, cacheIdentity, targetKey, anchorSeconds,
+                existingMinTime, allowSteppedSlicing, deadlineMillis, lastRowCursor, executor);
     }
 
     private static String qualifyOuterOrder(String order) {

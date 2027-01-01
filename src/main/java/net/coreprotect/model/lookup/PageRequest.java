@@ -35,87 +35,16 @@ public final class PageRequest {
             return INVALID;
         }
 
-        int page = 0;
-        int rows = 0;
-        boolean older = false;
+        PageAccumulator state = new PageAccumulator();
         int index = 0;
         for (String raw : merged) {
-            String trimmed = raw == null ? "" : raw.trim();
-            String lower = trimmed.toLowerCase(Locale.ROOT);
-            if (lower.isEmpty()) {
-                index++;
-                continue;
+            if (!applyPageOnlyToken(state, raw, index)) {
+                return INVALID;
             }
-            if (top.minesunshineone.hyperprotect.lookup.LookupPaginationGuidance.isOlderContinuationToken(lower)) {
-                if (older || page > 0) {
-                    return INVALID;
-                }
-                older = true;
-                index++;
-                continue;
-            }
-            if (isPageKey(lower)) {
-                if (older) {
-                    return INVALID;
-                }
-                String value = trimmed.substring("page:".length()).trim();
-                if (value.contains(":")) {
-                    String[] parts = value.split(":", -1);
-                    if (parts.length != 2) {
-                        return INVALID;
-                    }
-                    int parsedPage = TimeParser.parseRows(parts[0]);
-                    int parsedRows = TimeParser.parseRows(parts[1]);
-                    if (page > 0 || rows > 0 || parsedPage <= 0 || parsedRows <= 0) {
-                        return INVALID;
-                    }
-                    page = parsedPage;
-                    rows = parsedRows;
-                }
-                else {
-                    int requested = TimeParser.parseRows(value);
-                    if (page > 0 || requested <= 0) {
-                        return INVALID;
-                    }
-                    page = requested;
-                }
-                index++;
-                continue;
-            }
-            if (isRowsKey(lower)) {
-                int requested = TimeParser.parseRows(stripKey(trimmed, "rows:", "row:", "limit:"));
-                if (rows > 0 || requested <= 0) {
-                    return INVALID;
-                }
-                rows = requested;
-                index++;
-                continue;
-            }
-            if (index == 0 && lower.contains(":")) {
-                String[] parts = trimmed.split(":", -1);
-                if (parts.length == 2) {
-                    int parsedPage = TimeParser.parseRows(parts[0]);
-                    int parsedRows = TimeParser.parseRows(parts[1]);
-                    if (parsedPage > 0 && parsedRows > 0) {
-                        page = parsedPage;
-                        rows = parsedRows;
-                        index++;
-                        continue;
-                    }
-                }
-            }
-            if (index == 0) {
-                int parsedPage = TimeParser.parseRows(trimmed);
-                if (parsedPage > 0) {
-                    page = parsedPage;
-                    index++;
-                    continue;
-                }
-            }
-            return INVALID;
+            index++;
         }
 
-        return older || page > 0 || rows > 0 ? new PageRequest(true, page, rows, older) : INVALID;
+        return state.toPageOnlyRequest();
     }
 
     public static PageRequest extractFilteredPage(List<String> args) {
@@ -123,46 +52,117 @@ public final class PageRequest {
             return new PageRequest(false, 1, 0);
         }
 
-        List<String> merged = CommandArguments.mergeSeparatedValues(args);
-        int page = 0;
-        int rows = 0;
-        for (String raw : merged) {
-            String trimmed = raw == null ? "" : raw.trim();
-            String lower = trimmed.toLowerCase(Locale.ROOT);
-            if (isPageKey(lower)) {
-                String value = trimmed.substring("page:".length()).trim();
-                if (value.contains(":")) {
-                    String[] parts = value.split(":", -1);
-                    if (parts.length != 2) {
-                        return null;
-                    }
-                    int parsedPage = TimeParser.parseRows(parts[0]);
-                    int parsedRows = TimeParser.parseRows(parts[1]);
-                    if (page > 0 || rows > 0 || parsedPage <= 0 || parsedRows <= 0) {
-                        return null;
-                    }
-                    page = parsedPage;
-                    rows = parsedRows;
-                }
-                else {
-                    int requested = TimeParser.parseRows(value);
-                    if (page > 0 || requested <= 0) {
-                        return null;
-                    }
-                    page = requested;
-                }
-                continue;
-            }
-            if (isRowsKey(lower)) {
-                int requested = TimeParser.parseRows(stripKey(trimmed, "rows:", "row:", "limit:"));
-                if (rows > 0 || requested <= 0) {
-                    return null;
-                }
-                rows = requested;
+        PageAccumulator state = new PageAccumulator();
+        for (String raw : CommandArguments.mergeSeparatedValues(args)) {
+            if (!applyFilteredToken(state, raw)) {
+                return null;
             }
         }
 
-        return new PageRequest(false, page > 0 ? page : 1, rows);
+        return new PageRequest(false, state.page > 0 ? state.page : 1, state.rows);
+    }
+
+    private static boolean applyPageOnlyToken(PageAccumulator state, String raw, int index) {
+        String trimmed = raw == null ? "" : raw.trim();
+        String lower = trimmed.toLowerCase(Locale.ROOT);
+        if (lower.isEmpty()) {
+            return true;
+        }
+        if (top.minesunshineone.hyperprotect.lookup.LookupPaginationGuidance.isOlderContinuationToken(lower)) {
+            return state.applyOlderToken();
+        }
+        if (isPageKey(lower)) {
+            return state.applyPageKey(trimmed);
+        }
+        if (isRowsKey(lower)) {
+            return state.applyRowsKey(trimmed);
+        }
+        return index == 0 && state.applyInitialShorthand(trimmed, lower);
+    }
+
+    private static boolean applyFilteredToken(PageAccumulator state, String raw) {
+        String trimmed = raw == null ? "" : raw.trim();
+        String lower = trimmed.toLowerCase(Locale.ROOT);
+        if (isPageKey(lower)) {
+            return state.applyPageKey(trimmed);
+        }
+        if (isRowsKey(lower)) {
+            return state.applyRowsKey(trimmed);
+        }
+        return true;
+    }
+
+    private static final class PageAccumulator {
+        private int page;
+        private int rows;
+        private boolean older;
+
+        private boolean applyOlderToken() {
+            if (older || page > 0) {
+                return false;
+            }
+            older = true;
+            return true;
+        }
+
+        private boolean applyPageKey(String trimmed) {
+            if (older) {
+                return false;
+            }
+            String value = trimmed.substring("page:".length()).trim();
+            if (value.contains(":")) {
+                return applyColonPageAndRows(value);
+            }
+            int requested = TimeParser.parseRows(value);
+            if (page > 0 || requested <= 0) {
+                return false;
+            }
+            page = requested;
+            return true;
+        }
+
+        private boolean applyColonPageAndRows(String value) {
+            String[] parts = value.split(":", -1);
+            if (parts.length != 2) {
+                return false;
+            }
+            int parsedPage = TimeParser.parseRows(parts[0]);
+            int parsedRows = TimeParser.parseRows(parts[1]);
+            if (page > 0 || rows > 0 || parsedPage <= 0 || parsedRows <= 0) {
+                return false;
+            }
+            page = parsedPage;
+            rows = parsedRows;
+            return true;
+        }
+
+        private boolean applyRowsKey(String trimmed) {
+            int requested = TimeParser.parseRows(stripKey(trimmed, "rows:", "row:", "limit:"));
+            if (rows > 0 || requested <= 0) {
+                return false;
+            }
+            rows = requested;
+            return true;
+        }
+
+        private boolean applyInitialShorthand(String trimmed, String lower) {
+            if (lower.contains(":") && applyColonPageAndRows(trimmed)) {
+                return true;
+            }
+            int parsedPage = TimeParser.parseRows(trimmed);
+            if (parsedPage <= 0) {
+                return false;
+            }
+            page = parsedPage;
+            return true;
+        }
+
+        private PageRequest toPageOnlyRequest() {
+            if (!older && page <= 0 && rows <= 0) {
+                return INVALID;
+            }
+            return new PageRequest(true, page, rows, older);
+        }
     }
 
     private static boolean isPageKey(String lower) {

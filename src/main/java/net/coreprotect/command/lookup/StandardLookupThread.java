@@ -1,134 +1,86 @@
 package net.coreprotect.command.lookup;
 
-import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.text.NumberFormat;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.IdentityHashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
-import java.util.UUID;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
-import org.bukkit.World;
 import org.bukkit.Material;
+import org.bukkit.World;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
-import org.bukkit.inventory.ItemStack;
 
-import net.coreprotect.command.GiveCommand;
 import net.coreprotect.command.LookupCommand;
-import net.coreprotect.command.TeleportCommand;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.database.Database;
 import net.coreprotect.database.Lookup;
 import net.coreprotect.database.LookupRaw;
 import net.coreprotect.database.QueryGuard;
-import net.coreprotect.database.lookup.EntityInteractionLookup;
-import net.coreprotect.database.rollback.RollbackUtil;
+import net.coreprotect.database.lookup.PlayerLookup;
 import net.coreprotect.database.statement.EntitySpawnStatement;
-import net.coreprotect.database.lookup.SignMessageLookup;
 import net.coreprotect.database.statement.UserStatement;
-import net.coreprotect.language.LocalizedNames;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.language.Selector;
-import net.coreprotect.listener.channel.PluginChannelHandshakeListener;
-import net.coreprotect.listener.channel.PluginChannelListener;
 import net.coreprotect.model.action.EntityActionFilter;
 import net.coreprotect.model.action.LookupActions;
-import net.coreprotect.model.action.SessionActions;
-import net.coreprotect.model.entity.EntitySpawnRecord;
-import net.coreprotect.model.item.InventorySources;
-import net.coreprotect.model.item.ItemTransactionActions;
 import net.coreprotect.model.lookup.EntityLookupContext;
 import net.coreprotect.model.lookup.LookupCursor;
-import net.coreprotect.model.lookup.LookupSession;
-import net.coreprotect.model.lookup.LookupSessionStore;
-import net.coreprotect.model.lookup.StandardLookupRequest;
 import net.coreprotect.model.lookup.LookupOutputMode;
 import net.coreprotect.model.lookup.LookupPage;
 import net.coreprotect.model.lookup.LookupRollbackState;
+import net.coreprotect.model.lookup.LookupSession;
+import net.coreprotect.model.lookup.LookupSessionStore;
 import net.coreprotect.model.lookup.LookupSummaryPage;
 import net.coreprotect.model.lookup.LookupSummaryRow;
+import net.coreprotect.model.lookup.StandardLookupRequest;
 import net.coreprotect.services.CoreProtectRuntime;
-import net.coreprotect.utility.BlockUtils;
 import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.ChatMessage;
-import net.coreprotect.utility.ChatUtils;
 import net.coreprotect.utility.Color;
-import net.coreprotect.utility.EntityUtils;
-import net.coreprotect.utility.EntitySpawnTracking;
-import net.coreprotect.utility.ItemUtils;
-import net.coreprotect.utility.MaterialUtils;
-import net.coreprotect.utility.StringUtils;
-import net.coreprotect.utility.Util;
-import net.coreprotect.utility.WorldUtils;
 import net.coreprotect.utility.ErrorReporter;
 import net.coreprotect.utility.LookupThrottle;
 import net.coreprotect.utility.OperationTiming;
+import net.coreprotect.utility.Util;
+import net.coreprotect.utility.WorldUtils;
 
 public class StandardLookupThread implements Runnable {
     private static final int SUMMARY_QUERY_TIMEOUT_SECONDS = 30;
-    private static final AtomicBoolean SUMMARY_LOOKUP_ACTIVE = new AtomicBoolean(false);
-    static final int MAX_CURSOR_HISTORY_SESSIONS = 512;
-    static final int MAX_CACHED_CURSORS_PER_SESSION = 64;
-    static final int MAX_ENTITY_CONTEXT_CACHE_SESSIONS = 512;
-    static final long ENTITY_CONTEXT_CACHE_TTL_MILLIS = 5L * 60L * 1000L;
-    static final int MAX_SUMMARY_CACHE_SESSIONS = 64;
-    static final long SUMMARY_CACHE_TTL_MILLIS = 5L * 60L * 1000L;
-    static final int MAX_CACHED_SUMMARY_GROUPS = 500;
-    private static final Map<String, PageCursorHistory> CURSOR_HISTORY = new LinkedHashMap<>(64, 0.75f, true) {
-        @Override
-        protected boolean removeEldestEntry(Map.Entry<String, PageCursorHistory> eldest) {
-            return size() > MAX_CURSOR_HISTORY_SESSIONS;
-        }
-    };
-    private static final Map<String, CachedEntityLookupContext> ENTITY_CONTEXT_CACHE = new LinkedHashMap<>(64, 0.75f, true) {
-        @Override
-        protected boolean removeEldestEntry(Map.Entry<String, CachedEntityLookupContext> eldest) {
-            return size() > MAX_ENTITY_CONTEXT_CACHE_SESSIONS;
-        }
-    };
-    private static final Map<String, CachedSummaryResult> SUMMARY_CACHE = new LinkedHashMap<>(32, 0.75f, true) {
-        @Override
-        protected boolean removeEldestEntry(Map.Entry<String, CachedSummaryResult> eldest) {
-            return size() > MAX_SUMMARY_CACHE_SESSIONS;
-        }
-    };
-
+    private final LookupPageCache pages;
+    private final LookupSessionStore sessions;
     private final CommandSender player;
-    private final Command command;
+    private final LookupResultRenderer renderer;
     private final StandardLookupRequest request;
     private final LookupSession previousSession;
     private final LookupThrottle.Claim claim;
     private final Util.SenderConnection senderConnection;
     private final long sessionGeneration;
+    private final String identity;
+    private final Object cacheTicket;
     private final LookupSessionStore.Session expectedStoreEntry;
     private final Integer capturedEntityContainerId;
     private final OperationTiming.AsyncTimer timing;
 
     public StandardLookupThread(CommandSender player, Command command, StandardLookupRequest request, LookupSession previousSession) {
+        var owner = CoreProtectRuntime.active().commandState();
+        this.pages = owner.lookupPages();
+        this.sessions = owner.sessions().lookups();
         this.player = player;
-        this.command = command;
         this.request = request;
         this.previousSession = previousSession;
         this.claim = LookupThrottle.acquire(player, 50);
         this.senderConnection = Util.captureSenderConnection(player);
+        this.renderer = new LookupResultRenderer(player, command, request, senderConnection);
         this.timing = OperationTiming.handoff(player, "/hp lookup");
-        String identity = ConfigHandler.sessionIdentity(player);
+        this.identity = ConfigHandler.sessionIdentity(player);
         synchronized (ConfigHandler.lookupThrottle) {
-            this.sessionGeneration = ConfigHandler.lookupSessionStore().generation();
-            LookupSessionStore.Session storeEntry = ConfigHandler.lookupSessionStore().get(identity);
+            this.cacheTicket = claim == null ? null : pages.beginWrite(identity);
+            this.sessionGeneration = sessions.generation();
+            LookupSessionStore.Session storeEntry = sessions.get(identity);
             this.expectedStoreEntry = (previousSession != null && storeEntry != null && storeEntry.session() == previousSession) ? storeEntry : null;
             if (request != null && request.filters != null && request.filters.actions.contains(LookupActions.INSPECT_CONTAINER)) {
                 Integer resolved = previousSession != null ? previousSession.entityContainerId() : LookupCommand.resolveContainerEntityId(identity);
@@ -153,6 +105,7 @@ public class StandardLookupThread implements Runnable {
             claim.runLookup(this::execute);
         }
         finally {
+            if (cacheTicket != null) pages.endWrite(identity, cacheTicket);
             timing.finish();
         }
     }
@@ -164,793 +117,679 @@ public class StandardLookupThread implements Runnable {
             }
         }
         finally {
+            if (cacheTicket != null) pages.endWrite(identity, cacheTicket);
             timing.finish();
         }
     }
 
     private void execute() {
-        if (!senderConnection.isConnected()) {
+        if (!senderConnection.isConnected() || pages != activePages()) {
             return;
         }
-        List<String> rollbackUsers = request.filters.users;
-        List<Object> blockList = request.filters.includedBlocks;
-        Map<Object, Boolean> excludedBlocks = request.filters.excludedBlocks;
-        List<String> excludedUsers = request.filters.excludedUsers;
-        List<Integer> actions = request.filters.actions;
-        EntityActionFilter entityActionFilter = request.filters.entityActions;
-        List<String> messageFilters = request.filters.messages;
-        Integer[] radius = request.scope.radius();
-        long timeStart = request.scope.startTime;
-        long timeEnd = request.scope.endTime;
-        int page = request.page;
-        int displayResults = request.pageSize;
-        LookupOutputMode outputMode = request.outputMode;
-        LookupRollbackState rollbackState = request.rollbackState;
-        boolean summaryLookup = outputMode == LookupOutputMode.SUMMARY;
-        if (summaryLookup && !SUMMARY_LOOKUP_ACTIVE.compareAndSet(false, true)) {
+        boolean summaryLookup = request.outputMode == LookupOutputMode.SUMMARY;
+        if (summaryLookup && !pages.tryBeginSummary()) {
             sendLookupBusy();
             return;
         }
-
-        if (!CoreProtectRuntime.canAcquireActiveUnscopedRead()) {
-            if (summaryLookup) {
-                SUMMARY_LOOKUP_ACTIVE.set(false);
-            }
-            sendLookupBusy();
-            return;
-        }
-        try (Connection connection = CoreProtectRuntime.acquirePostOpenReadConnection(Database.getReadOnlyConnection())) {
-            String identity = ConfigHandler.sessionIdentity(player);
-            boolean staleSession;
-            synchronized (ConfigHandler.lookupThrottle) {
-                LookupSessionStore.Session currentStore = ConfigHandler.resolveLookupSession(identity);
-                staleSession = previousSession != null && (currentStore == null || currentStore.session() != previousSession
-                        || ConfigHandler.lookupSessionStore().generation() != sessionGeneration);
-            }
-            if (staleSession) {
+        try {
+            if (!CoreProtectRuntime.canAcquireActiveUnscopedRead()) {
                 sendLookupBusy();
                 return;
             }
-            int scopedWorldId = request.scope.explicitWorldId;
-            String pendingWorldName = request.scope.pendingWorldName;
-            String scopedWorldName = null;
-            if (pendingWorldName != null) {
-                if (connection == null) {
-                    sendLookupBusy();
-                    return;
-                }
-                try {
-                    int historicalWorldId = WorldUtils.findHistoricalWorldId(pendingWorldName);
-                    if (historicalWorldId > 0) {
-                        scopedWorldId = historicalWorldId;
-                        scopedWorldName = pendingWorldName;
-                    }
-                }
-                catch (SQLException e) {
-                    Database.reportDatabaseFailure(e);
-                    sendLookupBusy();
-                    return;
-                }
-                if (scopedWorldId <= 0) {
-                    if (senderConnection.isConnected()) {
-                        Chat.sendMessage(player, new ChatMessage(Phrase.build(Phrase.WORLD_NOT_FOUND, pendingWorldName)).build());
-                    }
-                    return;
-                }
-            }
-
-            List<String> uuidList = new ArrayList<>();
-            Integer entityContainerId = capturedEntityContainerId;
-            Location finalLocation = request.scope.location();
-            boolean exists = false;
-            if (connection == null) {
-                sendLookupBusy();
-                return;
-            }
-            try (Statement statement = connection.createStatement()) {
-                if (summaryLookup) {
-                    QueryGuard.applyTimeout(statement, SUMMARY_QUERY_TIMEOUT_SECONDS);
-                }
-                else {
-                    QueryGuard.applyDefaultTimeout(statement);
-                }
-                String baduser = "";
-                for (String check : rollbackUsers) {
-                    if ((!check.equals("#global") && !check.equals("#container")) || actions.contains(LookupActions.USERNAME)) {
-                        exists = UserStatement.findId(connection, check) >= 0;
-                        if (!exists) {
-                            baduser = check;
-                            break;
-                        }
-                        else if (actions.contains(LookupActions.USERNAME)) {
-                            String uuid = UserStatement.getUuid(connection, check);
-                            if (uuid != null) {
-                                uuidList.add(uuid);
-                            }
-                        }
-                    }
-                    else {
-                        exists = true;
-                    }
-                }
-                if (exists) {
-                    for (String check : excludedUsers) {
-                        if (!check.equals("#global") && !check.equals("#hopper")) {
-                            exists = UserStatement.findId(connection, check) >= 0;
-                            if (!exists) {
-                                baduser = check;
-                                break;
-                            }
-                        }
-                        else if (check.equals("#global")) {
-                            baduser = "#global";
-                            exists = false;
-                        }
-                    }
-                }
-
-                if (exists) {
-                    List<String> userList = new ArrayList<>();
-                    if (!actions.contains(LookupActions.USERNAME)) {
-                        userList = rollbackUsers;
-                    }
-
-                    int unixtimestamp = (int) (System.currentTimeMillis() / 1000L);
-                    boolean restrict_world = false;
-                    if (radius != null) {
-                        restrict_world = true;
-                    }
-                    if (finalLocation == null) {
-                        restrict_world = false;
-                    }
-                    if (scopedWorldId > 0) {
-                        restrict_world = true;
-                        String worldName = scopedWorldName != null ? scopedWorldName : WorldUtils.getWorldName(scopedWorldId);
-                        finalLocation = new Location(Bukkit.getServer().getWorld(worldName), request.scope.x, request.scope.y, request.scope.z);
-                    }
-                    else if (finalLocation != null) {
-                        World world = Bukkit.getServer().getWorld(WorldUtils.getWorldName(request.scope.worldId));
-                        if (actions.contains(LookupActions.INSPECT_CONTAINER)) {
-                            finalLocation.setWorld(world);
-                        }
-                        else {
-                            finalLocation = new Location(world, request.scope.x, request.scope.y, request.scope.z);
-                        }
-                    }
-
-                    EntityLookupContext entityContext = EntityLookupContext.legacy(Collections.emptySet(), Collections.emptySet());
-                    boolean includeEntitySpawns = !summaryLookup && entityActionFilter.includesAnySpawn(actions, true);
-                    boolean includeEntityContainers = entityContainerId != null || actions.contains(LookupActions.CONTAINER) || LookupActions.isInventoryLookup(actions) || actions.isEmpty();
-                    boolean includeEntityInteractions = !summaryLookup && (actions.isEmpty() || actions.contains(LookupActions.INTERACTION));
-                    if ((includeEntitySpawns || includeEntityContainers || includeEntityInteractions) && radius != null && finalLocation != null && finalLocation.getWorld() != null) {
-                        boolean untimedEntityScope = includeEntityContainers || includeEntityInteractions;
-                        int entityWorldId = WorldUtils.getWorldId(finalLocation.getWorld().getName());
-                        String entityScopeKey = buildEntityContextScopeKey(entityWorldId, radius, untimedEntityScope, timeStart, timeEnd);
-                        final Location entityLocation = finalLocation;
-                        entityContext = resolveCachedEntityLookupContext(
-                                identity,
-                                sessionGeneration,
-                                previousSession != null,
-                                entityScopeKey,
-                                () -> untimedEntityScope
-                                        ? EntitySpawnStatement.loadLookupContext(connection, entityLocation, radius)
-                                        : EntitySpawnStatement.loadLookupContext(connection, entityLocation, radius, timeStart, timeEnd));
-                    }
-
-                    Long[] rowData = new Long[] { 0L, 0L, 0L, 0L, 0L };
-                    long rowMax = (long) page * displayResults;
-                    long pageStart = rowMax - displayResults;
-                    long rows = 0L;
-                    long recordRows = 0L;
-                    boolean checkRows = true;
-                    List<LookupSummaryRow> summaryRows = null;
-                    int branch = LookupRaw.resolveLookupBranch(actions, entityContainerId, true);
-                    LookupCursor activeCursor = null;
-                    int activeCursorOffset = 0;
-                    long skipProbeAtOrAbove = 0L;
-                    if (outputMode == LookupOutputMode.DETAIL && page > 1 && previousSession != null) {
-                        List<Lookup.CountMilestone> cachedMilestones = resolveHistoryMilestones(
-                                identity, sessionGeneration, previousSession, displayResults, branch);
-                        skipProbeAtOrAbove = Lookup.resolveSkipProbeAbove(cachedMilestones, pageStart + displayResults + 1L);
-                        CursorAnchor candidateAnchor = resolveNearestPriorCursor(
-                                identity, sessionGeneration, previousSession, page, displayResults, branch);
-                        CursorAnchor selectedAnchor = selectCursorAnchor(candidateAnchor, pageStart, skipProbeAtOrAbove);
-                        if (selectedAnchor != null) {
-                            activeCursor = selectedAnchor.cursor();
-                            activeCursorOffset = selectedAnchor.residualOffset();
-                        }
-                    }
-                    LookupCursor cursor = activeCursor;
-                    List<Lookup.CountMilestone> capturedMilestones = null;
-
-                    if (cursor != null && cursor.getTotalRows() >= 0L) {
-                        rowData = previousSession.rowCounts();
-                        rows = cursor.getTotalRows();
-                        rowData[4] = rows;
-                        if (pageStart < rows) {
-                            checkRows = false;
-                        }
-                    }
-                    else if (previousSession != null && page > 1 && previousSession.request.outputMode == outputMode) {
-                        rowData = previousSession.rowCounts();
-                        rows = rowData[4];
-                        if (outputMode == LookupOutputMode.SUMMARY) {
-                            recordRows = rowData[0];
-                        }
-
-                        if (outputMode == LookupOutputMode.SUMMARY ? canSkipSummaryCountCheck(pageStart, rows, recordRows) : pageStart < rows) {
-                            checkRows = false;
-                        }
-                    }
-
-                    LookupPage lookupPage = null;
-                    boolean totalRowsLowerBound = false;
-                    boolean isPostgres = ConfigHandler.databaseType != null && ConfigHandler.databaseType.isPostgreSQL();
-                    if (outputMode == LookupOutputMode.DETAIL) {
-                        Long[] previousCounts = (previousSession != null && previousSession.request.outputMode == outputMode)
-                                ? previousSession.rowCounts()
-                                : null;
-                        long cachedTotal = previousCounts != null ? previousCounts[4] : 0L;
-                        boolean cachedLowerBound = isPostgres && previousCounts != null && previousCounts[3] == 1L;
-                        LookupRaw.EntitySpawnCache sharedEntitySpawnCache = isPostgres
-                                ? LookupRaw.newEntitySpawnCache(timeStart, timeEnd)
-                                : null;
-                        lookupPage = Lookup.detailPage(statement, player, uuidList, userList, blockList, excludedBlocks,
-                                excludedUsers, actions, entityActionFilter, messageFilters, entityContext, finalLocation, radius, rowData,
-                                timeStart, timeEnd, (int) pageStart, displayResults, restrict_world, entityContainerId, rollbackState,
-                                activeCursor, activeCursorOffset, scopedWorldId, page, sharedEntitySpawnCache, skipProbeAtOrAbove);
-                        long pageFloor = lookupPage.getTotalRows();
-                        long pageEndRows = pageStart + lookupPage.getRows().size();
-                        boolean emptyOutOfRange = lookupPage.getRows().isEmpty() && pageStart > 0L;
-                        long effectiveCachedTotal = (emptyOutOfRange && cachedTotal > pageStart) ? 0L : cachedTotal;
-                        boolean effectiveCachedLowerBound = effectiveCachedTotal > 0L && cachedLowerBound;
-                        cursor = lookupPage.getNextCursor();
-                        final LookupCursor pageTailCursor = cursor;
-                        final List<String> countUsers = userList;
-                        final EntityLookupContext countEntityContext = entityContext;
-                        final Location countLocation = finalLocation;
-                        final Long[] countRowData = rowData;
-                        final boolean countRestrictWorld = restrict_world;
-                        final int countScopedWorldId = scopedWorldId;
-                        final List<Lookup.CountMilestone> pageMilestones = isPostgres ? new ArrayList<>(6) : null;
-                        DetailTotalResolution resolution = resolveDetailTotalCount(
-                                isPostgres,
-                                cursor != null,
-                                emptyOutOfRange,
-                                pageFloor,
-                                pageEndRows,
-                                effectiveCachedTotal,
-                                effectiveCachedLowerBound,
-                                () -> Lookup.countLookupRowsForPagination(statement, player, uuidList, countUsers, blockList, excludedBlocks,
-                                        excludedUsers, actions, entityActionFilter, messageFilters, countEntityContext, countLocation, radius,
-                                        countRowData, timeStart, timeEnd, countRestrictWorld, true, entityContainerId, rollbackState, countScopedWorldId,
-                                        sharedEntitySpawnCache, pageMilestones),
-                                pageTailCursor != null
-                                        ? remainingCap -> Lookup.countLookupRowsAfterCursor(statement, player, uuidList, countUsers, blockList,
-                                                excludedBlocks, excludedUsers, actions, entityActionFilter, messageFilters, countEntityContext,
-                                                countLocation, radius, timeStart, timeEnd, countRestrictWorld, true, entityContainerId,
-                                                rollbackState, countScopedWorldId, pageTailCursor, remainingCap, sharedEntitySpawnCache)
-                                        : null);
-                        if (pageMilestones != null && !pageMilestones.isEmpty()) {
-                            capturedMilestones = pageMilestones;
-                        }
-                        rows = resolution.rows();
-                        totalRowsLowerBound = resolution.lowerBound();
-                        if (isPostgres) {
-                            rowData[4] = rows;
-                            rowData[3] = totalRowsLowerBound ? 1L : 0L;
-                        }
-                        else {
-                            rowData[4] = totalRowsLowerBound ? Math.max(rows, (long) LookupRaw.COUNT_CAP + 1L) : rows;
-                        }
-                        if (cursor != null) {
-                            cursor = new LookupCursor(cursor.getPage(), cursor.getPageSize(), cursor.getTime(), cursor.getSource(),
-                                    cursor.getRowId(), cursor.isOrderByTime(), rowData[4], cursor.getLookupBranch());
-                        }
-                    }
-                    else if (outputMode == LookupOutputMode.SUMMARY) {
-                        String summaryScopeKey = buildSummaryScopeKey(scopedWorldId, restrict_world, radius, timeStart, timeEnd,
-                                rollbackState, entityContainerId, actions, entityActionFilter, userList, excludedUsers, blockList, excludedBlocks);
-                        SummaryCacheSlice cachedSummary = resolveCachedSummarySlice(
-                                identity, sessionGeneration, previousSession != null, summaryScopeKey, (int) pageStart, displayResults);
-                        if (cachedSummary != null) {
-                            rows = cachedSummary.totalGroups();
-                            recordRows = cachedSummary.totalRecordRows();
-                            summaryRows = cachedSummary.pageRows();
-                            rowData[0] = recordRows;
-                            rowData[1] = 0L;
-                            rowData[2] = 0L;
-                            rowData[3] = 0L;
-                            rowData[4] = rows;
-                        }
-                        else if (checkRows || (pageStart + displayResults <= MAX_CACHED_SUMMARY_GROUPS && (isPostgres || Lookup.supportsSummaryWindowFunctions(statement)))) {
-                            rows = 0L;
-                            long previousSummaryRecordRows = (previousSession != null && previousSession.request.outputMode == LookupOutputMode.SUMMARY)
-                                    ? previousSession.rowCounts()[0]
-                                    : 0L;
-                            boolean supportsWindow = isPostgres || Lookup.supportsSummaryWindowFunctions(statement);
-                            if (supportsWindow && pageStart + displayResults <= MAX_CACHED_SUMMARY_GROUPS) {
-                                long[] summaryRecordRows = new long[1];
-                                LookupSummaryPage summaryPage = Lookup.performSummaryLookupPage(statement, player, uuidList, userList, blockList, excludedBlocks, excludedUsers, actions, entityActionFilter, entityContext, finalLocation, radius, timeStart, timeEnd, 0, MAX_CACHED_SUMMARY_GROUPS, restrict_world, entityContainerId, rollbackState, scopedWorldId, true, summaryRecordRows);
-                                rows = summaryPage.getTotalRows();
-                                recordRows = summaryRecordRows[0];
-                                putCachedSummaryResult(identity, sessionGeneration, summaryScopeKey, summaryPage.getRows(), rows, recordRows);
-                                summaryRows = sliceSummaryRows(summaryPage.getRows(), (int) pageStart, displayResults);
-                            }
-                            else if (isPostgres || (pageStart == 0 && supportsWindow)) {
-                                long[] summaryRecordRows = new long[1];
-                                LookupSummaryPage summaryPage = Lookup.performSummaryLookupPage(statement, player, uuidList, userList, blockList, excludedBlocks, excludedUsers, actions, entityActionFilter, entityContext, finalLocation, radius, timeStart, timeEnd, (int) pageStart, displayResults, restrict_world, entityContainerId, rollbackState, scopedWorldId, true, summaryRecordRows);
-                                rows = summaryPage.getTotalRows();
-                                summaryRows = summaryPage.getRows();
-                                recordRows = summaryRecordRows[0];
-                                if (rows == 0L && pageStart > 0L) {
-                                    rows = Lookup.countSummaryRows(statement, player, uuidList, userList, blockList, excludedBlocks, excludedUsers, actions, entityActionFilter, entityContext, finalLocation, radius, timeStart, timeEnd, restrict_world, entityContainerId, rollbackState, scopedWorldId, true);
-                                    recordRows = resolveSummaryRecordRows(rows, recordRows, previousSummaryRecordRows);
-                                }
-                            }
-                            else {
-                                recordRows = Lookup.countLookupRows(statement, player, uuidList, userList, blockList, excludedBlocks, excludedUsers, actions, entityActionFilter, messageFilters, entityContext, finalLocation, radius, rowData, timeStart, timeEnd, restrict_world, true, entityContainerId, rollbackState, scopedWorldId, true);
-                                if (recordRows > 0) {
-                                    rows = Lookup.countSummaryRows(statement, player, uuidList, userList, blockList, excludedBlocks, excludedUsers, actions, entityActionFilter, entityContext, finalLocation, radius, timeStart, timeEnd, restrict_world, entityContainerId, rollbackState, scopedWorldId, true);
-                                }
-                            }
-                            rowData[0] = recordRows;
-                            rowData[1] = 0L;
-                            rowData[2] = 0L;
-                            rowData[3] = 0L;
-                            rowData[4] = rows;
-                        }
-                    }
-                    else if (checkRows) {
-                        rows = Lookup.countLookupRows(statement, player, uuidList, userList, blockList, excludedBlocks, excludedUsers, actions, entityActionFilter, messageFilters, entityContext, finalLocation, radius, rowData, timeStart, timeEnd, restrict_world, true, entityContainerId, rollbackState, scopedWorldId, true);
-                        rowData[4] = rows;
-                    }
-                    if (lookupPage == null) cursor = null;
-                    if (!senderConnection.isConnected()) {
-                        return;
-                    }
-                    if (outputMode == LookupOutputMode.COUNT) {
-                        saveSession(scopedWorldId, rowData, cursor, entityContainerId);
-                        claim.close();
-                        boolean countLowerBound = rows > LookupRaw.COUNT_CAP;
-                        outputRowCount(countLowerBound ? LookupRaw.COUNT_CAP : rows, countLowerBound);
-                    }
-                    else if (outputMode == LookupOutputMode.SUMMARY && (pageStart < rows || (pageStart == 0 && recordRows > 0))) {
-                        if (summaryRows == null) {
-                            summaryRows = rows > 0
-                                    ? Lookup.performSummaryLookup(statement, player, uuidList, userList, blockList, excludedBlocks, excludedUsers, actions, entityActionFilter, entityContext, finalLocation, radius, timeStart, timeEnd, (int) pageStart, displayResults, restrict_world, entityContainerId, rollbackState, scopedWorldId, true)
-                                    : Collections.emptyList();
-                        }
-                        if (!senderConnection.isConnected()) {
-                            return;
-                        }
-                        saveSession(scopedWorldId, rowData, cursor, entityContainerId);
-                        SUMMARY_LOOKUP_ACTIVE.set(false);
-                        claim.close();
-                        outputSummary(connection, summaryRows, rows, recordRows);
-                    }
-                    else if (pageStart < rows && (lookupPage == null || !lookupPage.getRows().isEmpty())) {
-                        List<String[]> lookupList = lookupPage.getRows();
-                        Map<Integer, EntitySpawnRecord> entitySpawnRecords = Collections.emptyMap();
-                        Map<UUID, Location> loadedEntityLocations = Collections.emptyMap();
-                        Set<Integer> entitySpawnRowIds = new HashSet<>();
-                        for (String[] data : lookupList) {
-                            int trackingRowId = trackingRowId(data);
-                            if (trackingRowId != 0) {
-                                entitySpawnRowIds.add(trackingRowId);
-                            }
-                        }
-                        if (!entitySpawnRowIds.isEmpty()) {
-                            entitySpawnRecords = EntitySpawnStatement.loadLocationRecords(connection, entitySpawnRowIds);
-                            Set<UUID> entitySpawnUuids = new HashSet<>();
-                            for (EntitySpawnRecord record : entitySpawnRecords.values()) {
-                                entitySpawnUuids.add(record.getUuid());
-                            }
-                            try {
-                                loadedEntityLocations = EntitySpawnTracking.findLoadedLocations(entitySpawnUuids);
-                            }
-                            catch (Exception e) {
-                                ErrorReporter.report(e);
-                            }
-                        }
-                        Map<String[], EntityDisplayLocation> entityDisplayLocations = new IdentityHashMap<>();
-                        for (String[] data : lookupList) {
-                            EntityDisplayLocation displayLocation = resolveEntityDisplayLocation(data, entitySpawnRecords, loadedEntityLocations);
-                            if (displayLocation != null) {
-                                entityDisplayLocations.put(data, displayLocation);
-                            }
-                        }
-
-                        if (!senderConnection.isConnected()) {
-                            return;
-                        }
-                        saveSession(scopedWorldId, rowData, cursor, entityContainerId, capturedMilestones);
-                        claim.close();
-                        String totalText = totalRowsLowerBound
-                                ? Phrase.build(Phrase.LOOKUP_TOTAL_LOWER_BOUND, formatCountLowerBound(rows))
-                                : Phrase.build(Phrase.LOOKUP_TOTAL_EXACT, formatCount(rows));
-                        String totalBadge = Color.GREY + " (" + totalText + ")";
-                        if (totalRowsLowerBound) {
-                            totalBadge = top.minesunshineone.hyperprotect.lookup.LookupPaginationGuidance.formatLowerBoundTotalBadge(totalBadge, rows);
-                            Chat.sendComponent(player, Color.WHITE + "----- " + Color.DARK_AQUA + Phrase.build(Phrase.LOOKUP_HEADER, "HyperProtect" + Color.WHITE + " | " + Color.DARK_AQUA) + totalBadge + Color.WHITE + " -----");
-                        }
-                        else {
-                            Chat.sendMessage(player, Color.WHITE + "----- " + Color.DARK_AQUA + Phrase.build(Phrase.LOOKUP_HEADER, "HyperProtect" + Color.WHITE + " | " + Color.DARK_AQUA) + totalBadge + Color.WHITE + " -----");
-                        }
-                        boolean singleLineResults = actions.contains(LookupActions.USERNAME);
-                        if (actions.contains(LookupActions.CHAT) || actions.contains(LookupActions.COMMAND)) {
-                            singleLineResults = true;
-                            PluginChannelHandshakeListener handshake = PluginChannelHandshakeListener.getInstance();
-                            for (String[] data : lookupList) {
-                                if (!senderConnection.isConnected()) {
-                                    return;
-                                }
-                                int time = Integer.parseInt(data[0]);
-                                String dplayer = data[1];
-                                String message = data[2];
-                                String timeago = ChatUtils.getTimeSince(time, unixtimestamp, true);
-                                String actorDisplay = LocalizedNames.formatActorComponent(dplayer, command.getName());
-                                Chat.sendComponent(player, timeago + " " + Color.WHITE + "- " + Color.DARK_AQUA + actorDisplay + Color.WHITE + ": ", message);
-                                if (data.length >= 7 && handshake != null && handshake.verifyNetworkingPermission(player)) {
-                                    int wid = Integer.parseInt(data[3]);
-                                    int dataX = Integer.parseInt(data[4]);
-                                    int dataY = Integer.parseInt(data[5]);
-                                    int dataZ = Integer.parseInt(data[6]);
-                                    sendLookupCoordinates(computeLeftPadding(time, unixtimestamp), wid, dataX, dataY, dataZ, "", null);
-                                    singleLineResults = false;
-                                    PluginChannelListener.getInstance().sendMessageData(player, time, dplayer, message, false, dataX, dataY, dataZ, wid);
-                                }
-                            }
-                        }
-                        else if (actions.contains(LookupActions.SESSION)) {
-                            for (String[] data : lookupList) {
-                                if (!senderConnection.isConnected()) {
-                                    return;
-                                }
-                                int time = Integer.parseInt(data[0]);
-                                String dplayer = data[1];
-                                int wid = Integer.parseInt(data[2]);
-                                int dataX = Integer.parseInt(data[3]);
-                                int dataY = Integer.parseInt(data[4]);
-                                int dataZ = Integer.parseInt(data[5]);
-                                int action = Integer.parseInt(data[6]);
-                                String timeago = ChatUtils.getTimeSince(time, unixtimestamp, true);
-                                String leftPadding = computeLeftPadding(time, unixtimestamp);
-
-                                String tag = (action != SessionActions.LOGOUT ? Color.GREEN + "+" : Color.RED + "-");
-                                String actorDisplay = LocalizedNames.formatActorComponent(dplayer, command.getName());
-                                Chat.sendComponent(player, timeago + " " + tag + " " + Color.DARK_AQUA + Phrase.build(Phrase.LOOKUP_LOGIN, Color.DARK_AQUA + actorDisplay + Color.WHITE, (action != SessionActions.LOGOUT ? Selector.FIRST : Selector.SECOND)));
-                                sendLookupCoordinates(leftPadding, wid, dataX, dataY, dataZ, "", null);
-                                PluginChannelListener.getInstance().sendInfoData(player, time, Phrase.LOOKUP_LOGIN, (action != SessionActions.LOGOUT ? Selector.FIRST : Selector.SECOND), dplayer, -1, dataX, dataY, dataZ, wid);
-                            }
-                        }
-                        else if (actions.contains(LookupActions.USERNAME)) {
-                            Map<String, String> namesByUuid = new HashMap<>();
-                            for (String[] data : lookupList) {
-                                if (!senderConnection.isConnected()) {
-                                    return;
-                                }
-                                int time = Integer.parseInt(data[0]);
-                                String uuid = data[1];
-                                if (!namesByUuid.containsKey(uuid)) {
-                                    namesByUuid.put(uuid, UserStatement.getNameByUuid(connection, uuid));
-                                }
-                                String user = namesByUuid.get(uuid);
-                                String username = data[2];
-                                String timeago = ChatUtils.getTimeSince(time, unixtimestamp, true);
-                                Chat.sendComponent(player, timeago + " " + Color.WHITE + "- " + Phrase.build(Phrase.LOOKUP_USERNAME, Color.DARK_AQUA + user + Color.WHITE, Color.DARK_AQUA + username + Color.WHITE));
-                                PluginChannelListener.getInstance().sendUsernameData(player, time, user, username);
-                            }
-                        }
-                        else if (actions.contains(LookupActions.SIGN)) {
-                            for (String[] data : lookupList) {
-                                if (!senderConnection.isConnected()) {
-                                    return;
-                                }
-                                int time = Integer.parseInt(data[0]);
-                                String dplayer = data[1];
-                                int wid = Integer.parseInt(data[2]);
-                                int dataX = Integer.parseInt(data[3]);
-                                int dataY = Integer.parseInt(data[4]);
-                                int dataZ = Integer.parseInt(data[5]);
-                                String message = data[6];
-                                String parsedMessage = SignMessageLookup.stripHexFormatting(message);
-                                String timeago = ChatUtils.getTimeSince(time, unixtimestamp, true);
-                                String leftPadding = computeLeftPadding(time, unixtimestamp);
-
-                                String actorDisplay = LocalizedNames.formatActorComponent(dplayer, command.getName());
-                                Chat.sendComponent(player, timeago + " " + Color.WHITE + "- " + SignMessageLookup.actorAndSeparator(actorDisplay, Integer.parseInt(data[7])), parsedMessage);
-                                sendLookupCoordinates(leftPadding, wid, dataX, dataY, dataZ, "", null);
-                                PluginChannelListener.getInstance().sendMessageData(player, time, dplayer, message, true, dataX, dataY, dataZ, wid);
-                            }
-                        }
-                        else if (LookupActions.isInventoryLookup(actions)) {
-                            for (String[] data : lookupList) {
-                                if (!senderConnection.isConnected()) {
-                                    return;
-                                }
-                                int time = Integer.parseInt(data[0]);
-                                String dplayer = data[1];
-                                int dtype = Integer.parseInt(data[5]);
-                                int ddata = Integer.parseInt(data[6]);
-                                int daction = Integer.parseInt(data[7]);
-                                int amount = Integer.parseInt(data[10]);
-                                int wid = Integer.parseInt(data[9]);
-                                int dataX = Integer.parseInt(data[2]);
-                                int dataY = Integer.parseInt(data[3]);
-                                int dataZ = Integer.parseInt(data[4]);
-                                EntityDisplayLocation entityLocation = entityDisplayLocations.get(data);
-                                if (entityLocation != null) {
-                                    wid = entityLocation.worldId;
-                                    dataX = entityLocation.x;
-                                    dataY = entityLocation.y;
-                                    dataZ = entityLocation.z;
-                                }
-                                String rbd = MaterialUtils.rolledBack(Integer.parseInt(data[8]), true) == 1 ? Color.STRIKETHROUGH : "";
-                                String timeago = ChatUtils.getTimeSince(time, unixtimestamp, true);
-                                Material blockType = ItemUtils.itemFilter(MaterialUtils.getType(dtype), (Integer.parseInt(data[13]) == 0));
-                                String dname = inventoryTypeName(blockType, dtype, ddata);
-                                byte[] metadata = data[11] == null ? null : data[11].getBytes(StandardCharsets.ISO_8859_1);
-                                String itemTooltip = ItemUtils.getEnchantments(metadata, dtype, amount);
-                                RollbackUtil.ContainerItem containerItem = ItemUtils.decodeContainerItem(metadata, dtype, amount);
-                                Integer slot = (containerItem != null && containerItem.armorStand() && containerItem.slot() >= 0) ? Integer.valueOf(containerItem.slot()) : null;
-                                String faceData = containerItem != null ? containerItem.faceData() : null;
-                                String dataText = (faceData != null && !faceData.isEmpty()) ? faceData : (ddata != 0 ? Integer.toString(ddata) : null);
-                                String storedBlockName = MaterialUtils.getBlockName(dtype);
-                                String tooltipType = ChatUtils.normalizeTooltipType(storedBlockName != null && !storedBlockName.isEmpty() ? storedBlockName : dname);
-                                String tooltip = ChatUtils.buildDetailsTooltip(itemTooltip, tooltipType, slot, dataText, !rbd.isEmpty());
-                                String itemToken = makeGivableLookupToken(player, metadata, dtype, amount, blockType, "inventory:" + wid + ":" + dataX + "," + dataY + "," + dataZ);
-
-                                String selector = Selector.FIRST;
-                                String tag = Color.WHITE + "-";
-                                boolean added = ItemTransactionActions.getInventoryActionId(daction) == ItemTransactionActions.ADD;
-                                selector = added ? Selector.FIRST : Selector.SECOND;
-                                tag = added ? Color.GREEN + "+" : Color.RED + "-";
-
-                                String actorDisplay = LocalizedNames.formatActorComponent(dplayer, command.getName());
-                                String targetIdentifier = (tooltipType != null && !tooltipType.isEmpty() && !"unknown".equals(tooltipType)) ? tooltipType : dname;
-                                String targetComponent = LocalizedNames.formatMaterialComponent(targetIdentifier, tooltip, true);
-                                Chat.sendComponent(player, timeago + " " + tag + " " + Phrase.build(Phrase.LOOKUP_CONTAINER, Color.DARK_AQUA + rbd + actorDisplay + Color.WHITE + rbd, "x" + amount, Color.DARK_AQUA + rbd + targetComponent + ChatUtils.filterComponent(player.hasPermission("coreprotect.give"), GiveCommand.createGiveTokenComponent(Color.GREY + "(↓)", command.getName(), itemToken)) + Color.WHITE, selector));
-                                sendLookupCoordinates(computeLeftPadding(time, unixtimestamp), wid, dataX, dataY, dataZ, "", entityLocation);
-                                PluginChannelListener.getInstance().sendData(player, time, Phrase.LOOKUP_CONTAINER, selector, dplayer, dname, amount, dataX, dataY, dataZ, wid, rbd, true, tag.contains("+"));
-                            }
-                        }
-                        else {
-                            for (String[] data : lookupList) {
-                                if (!senderConnection.isConnected()) {
-                                    return;
-                                }
-                                int drb = Integer.parseInt(data[8]);
-                                String rbd = "";
-                                if (MaterialUtils.rolledBack(drb, actions.contains(LookupActions.ITEM)) == 1) {
-                                    rbd = Color.STRIKETHROUGH;
-                                }
-
-                                int time = Integer.parseInt(data[0]);
-                                String dplayer = data[1];
-                                int dataX = Integer.parseInt(data[2]);
-                                int dataY = Integer.parseInt(data[3]);
-                                int dataZ = Integer.parseInt(data[4]);
-                                int dtype = Integer.parseInt(data[5]);
-                                int ddata = Integer.parseInt(data[6]);
-                                int daction = Integer.parseInt(data[7]);
-                                boolean entityInteraction = data[13] != null && Integer.parseInt(data[13]) == InventorySources.ENTITY_INTERACTION;
-                                boolean placedEntitySpawn = daction == LookupActions.ENTITY_SPAWN && EntitySpawnTracking.isPlacedEntityType(EntityUtils.getEntityType(dtype));
-                                boolean placedEntityKill = daction == LookupActions.ENTITY_KILL && EntitySpawnTracking.isPlacedEntityType(EntityUtils.getEntityType(dtype));
-                                int wid = Integer.parseInt(data[9]);
-                                int amount = Integer.parseInt(data[10]);
-                                EntityDisplayLocation entityLocation = entityDisplayLocations.get(data);
-                                if (entityLocation != null) {
-                                    wid = entityLocation.worldId;
-                                    dataX = entityLocation.x;
-                                    dataY = entityLocation.y;
-                                    dataZ = entityLocation.z;
-                                }
-                                String tag = Color.WHITE + "-";
-
-                                String timeago = ChatUtils.getTimeSince(time, unixtimestamp, true);
-                                String leftPadding = computeLeftPadding(time, unixtimestamp);
-
-                                String dname = "";
-                                boolean isPlayer = false;
-                                if (entityInteraction) {
-                                    dname = EntityInteractionLookup.entityName(dtype);
-                                }
-                                else if ((daction == LookupActions.ENTITY_KILL || daction == LookupActions.ENTITY_SPAWN) && !actions.contains(LookupActions.ITEM) && amount == -1) {
-                                    if (daction == LookupActions.ENTITY_KILL && dtype == 0) {
-                                        dname = UserStatement.getName(connection, ddata);
-                                        isPlayer = true;
-                                    }
-                                    else {
-                                        dname = EntityUtils.getEntityType(dtype).name();
-                                    }
-                                }
-                                else {
-                                    dname = MaterialUtils.getBlockDisplayName(dtype, ddata);
-                                }
-                                if (!isPlayer && dname.indexOf(':') < 0) {
-                                    dname = dname.toLowerCase(Locale.ROOT);
-                                }
-                                dname = stripMinecraftNamespace(dname);
-
-                                Phrase phrase = Phrase.LOOKUP_BLOCK;
-                                String selector = Selector.FIRST;
-                                String action = "a:block";
-                                if (actions.contains(LookupActions.CONTAINER) || actions.contains(LookupActions.INSPECT_CONTAINER) || actions.contains(LookupActions.ITEM) || amount > -1) {
-                                    byte[] metadata = data[11] == null ? null : data[11].getBytes(StandardCharsets.ISO_8859_1);
-                                    String itemTooltip = ItemUtils.getEnchantments(metadata, dtype, amount);
-                                    RollbackUtil.ContainerItem containerItem = ItemUtils.decodeContainerItem(metadata, dtype, amount);
-                                    Integer slot = (containerItem != null && containerItem.armorStand() && containerItem.slot() >= 0) ? Integer.valueOf(containerItem.slot()) : null;
-                                    String faceData = containerItem != null ? containerItem.faceData() : null;
-                                    String dataText = (faceData != null && !faceData.isEmpty()) ? faceData : (ddata != 0 ? Integer.toString(ddata) : null);
-                                    String storedBlockName = MaterialUtils.getBlockName(dtype);
-                                    String tooltipType = ChatUtils.normalizeTooltipType(storedBlockName != null && !storedBlockName.isEmpty() ? storedBlockName : dname);
-                                    String tooltip = ChatUtils.buildDetailsTooltip(itemTooltip, tooltipType, slot, dataText, !rbd.isEmpty());
-                                    String itemToken = makeGivableLookupToken(player, metadata, dtype, amount, ItemUtils.itemFilter(MaterialUtils.getType(dtype), true), "lookup:" + wid + ":" + dataX + "," + dataY + "," + dataZ);
-
-                                    if (daction == ItemTransactionActions.DROP || daction == ItemTransactionActions.PICKUP) {
-                                        phrase = Phrase.LOOKUP_ITEM; // {picked up|dropped}
-                                        selector = (daction != ItemTransactionActions.DROP ? Selector.FIRST : Selector.SECOND);
-                                        tag = (daction != ItemTransactionActions.DROP ? Color.GREEN + "+" : Color.RED + "-");
-                                        action = "a:item";
-                                    }
-                                    else if (daction == ItemTransactionActions.REMOVE_ENDER || daction == ItemTransactionActions.ADD_ENDER) {
-                                        phrase = Phrase.LOOKUP_STORAGE; // {deposited|withdrew}
-                                        selector = (daction != ItemTransactionActions.REMOVE_ENDER ? Selector.FIRST : Selector.SECOND);
-                                        tag = (daction != ItemTransactionActions.REMOVE_ENDER ? Color.RED + "-" : Color.GREEN + "+");
-                                        action = "a:item";
-                                    }
-                                    else if (daction == ItemTransactionActions.THROW || daction == ItemTransactionActions.SHOOT) {
-                                        phrase = Phrase.LOOKUP_PROJECTILE; // {threw|shot}
-                                        selector = (daction != ItemTransactionActions.SHOOT ? Selector.FIRST : Selector.SECOND);
-                                        tag = Color.RED + "-";
-                                        action = "a:item";
-                                    }
-                                    else {
-                                        phrase = Phrase.LOOKUP_CONTAINER; // {added|removed}
-                                        boolean added = daction == ItemTransactionActions.ADD || (daction != ItemTransactionActions.REMOVE
-                                                && ItemTransactionActions.getInventoryActionId(daction) == ItemTransactionActions.ADD);
-                                        selector = added ? Selector.FIRST : Selector.SECOND;
-                                        tag = added ? Color.GREEN + "+" : Color.RED + "-";
-                                        action = "a:container";
-                                    }
-
-                                    String actorDisplay = LocalizedNames.formatActorComponent(dplayer, command.getName());
-                                    String targetIdentifier = (tooltipType != null && !tooltipType.isEmpty() && !"unknown".equals(tooltipType)) ? tooltipType : dname;
-                                    String targetComponent = LocalizedNames.formatMaterialComponent(targetIdentifier, tooltip, true);
-                                    Chat.sendComponent(player, timeago + " " + tag + " " + Phrase.build(phrase, Color.DARK_AQUA + rbd + actorDisplay + Color.WHITE + rbd, "x" + amount, Color.DARK_AQUA + rbd + targetComponent + ChatUtils.filterComponent(player.hasPermission("coreprotect.give"), GiveCommand.createGiveTokenComponent(Color.GREY + "(↓)", command.getName(), itemToken)) + Color.WHITE, selector));
-                                }
-                                else {
-                                    if (entityInteraction) {
-                                        phrase = Phrase.LOOKUP_ENTITY_INTERACTION;
-                                        selector = EntityInteractionLookup.actionSelector(ddata);
-                                        action = "a:click";
-                                    }
-                                    else if (daction == LookupActions.ENTITY_SPAWN) {
-                                        phrase = placedEntitySpawn ? Phrase.LOOKUP_BLOCK : Phrase.LOOKUP_ENTITY_SPAWN;
-                                        selector = Selector.FIRST;
-                                        tag = Color.GREEN + "+";
-                                        action = placedEntitySpawn ? "a:block" : "a:spawn";
-                                    }
-                                    else if (daction == LookupActions.INTERACTION || daction == LookupActions.ENTITY_KILL) {
-                                        if (placedEntityKill) {
-                                            phrase = Phrase.LOOKUP_BLOCK;
-                                            selector = Selector.SECOND;
-                                            tag = Color.RED + "-";
-                                            action = "a:block";
-                                        }
-                                        else {
-                                            phrase = Phrase.LOOKUP_INTERACTION; // {clicked|killed}
-                                            selector = (daction != LookupActions.ENTITY_KILL ? Selector.FIRST : Selector.SECOND);
-                                            tag = (daction != LookupActions.ENTITY_KILL ? Color.WHITE + "-" : Color.RED + "-");
-                                            action = (daction == LookupActions.INTERACTION ? "a:click" : "a:kill");
-                                        }
-                                    }
-                                    else {
-                                        phrase = Phrase.LOOKUP_BLOCK; // {placed|broke}
-                                        selector = (daction != LookupActions.BLOCK_BREAK ? Selector.FIRST : Selector.SECOND);
-                                        tag = (daction != LookupActions.BLOCK_BREAK ? Color.GREEN + "+" : Color.RED + "-");
-                                    }
-
-                                    String tooltipType;
-                                    if (isPlayer) {
-                                        tooltipType = "minecraft:player";
-                                    }
-                                    else if (entityInteraction || ((daction == LookupActions.ENTITY_KILL || daction == LookupActions.ENTITY_SPAWN) && !actions.contains(LookupActions.ITEM) && amount == -1)) {
-                                        tooltipType = EntityInteractionLookup.entityTooltipType(dtype);
-                                    }
-                                    else {
-                                        String storedBlockName = MaterialUtils.getBlockName(dtype);
-                                        tooltipType = ChatUtils.normalizeTooltipType(storedBlockName != null && !storedBlockName.isEmpty() ? storedBlockName : dname);
-                                    }
-                                    String blockData = (data.length > 12 && data[12] != null && !data[12].isEmpty()) ? data[12] : null;
-                                    boolean nonEntityBlock = !entityInteraction && daction != LookupActions.ENTITY_KILL && daction != LookupActions.ENTITY_SPAWN;
-                                    String dataText = blockData != null ? blockData : (nonEntityBlock && ddata > 0 ? Integer.toString(ddata) : null);
-                                    String tooltip = ChatUtils.buildDetailsTooltip(null, tooltipType, null, dataText, !rbd.isEmpty());
-                                    String actorDisplay = LocalizedNames.formatActorComponent(dplayer, command.getName());
-                                    String targetDisplay;
-                                    if (isPlayer) {
-                                        targetDisplay = ChatUtils.createTooltip(Color.DARK_AQUA + rbd + dname, tooltip);
-                                    }
-                                    else {
-                                        String targetIdentifier = (tooltipType != null && !tooltipType.isEmpty() && !"unknown".equals(tooltipType)) ? tooltipType : dname;
-                                        boolean entityTarget = entityInteraction || ((daction == LookupActions.ENTITY_KILL || daction == LookupActions.ENTITY_SPAWN) && !actions.contains(LookupActions.ITEM) && amount == -1);
-                                        targetDisplay = Color.DARK_AQUA + rbd + (entityTarget
-                                                ? LocalizedNames.formatEntityComponent(targetIdentifier, tooltip)
-                                                : LocalizedNames.formatMaterialComponent(targetIdentifier, tooltip));
-                                    }
-                                    Chat.sendComponent(player, timeago + " " + tag + " " + Phrase.build(phrase, Color.DARK_AQUA + rbd + actorDisplay + Color.WHITE + rbd, targetDisplay + Color.WHITE, selector));
-                                }
-
-                                boolean added = tag.contains("+");
-                                int packetAmount = amount >= 0 ? amount : (added ? 1 : -1);
-                                String actionLabel = actions.isEmpty() ? " (" + action + ")" : "";
-                                sendLookupCoordinates(leftPadding, wid, dataX, dataY, dataZ, actionLabel, entityLocation);
-                                PluginChannelListener.getInstance().sendData(player, time, phrase, selector, dplayer, dname, packetAmount, dataX, dataY, dataZ, wid, rbd, action.equals("a:container"), added);
-                            }
-                        }
-                        if (rows > displayResults && senderConnection.isConnected()) {
-                            int total_pages = (int) Math.ceil(rows / (displayResults + 0.0));
-                            if (singleLineResults) {
-                                Chat.sendMessage(player, "-----");
-                            }
-                            Chat.sendComponent(player, ChatUtils.getPageNavigation(command.getName(), page, total_pages, totalRowsLowerBound));
-                            if (top.minesunshineone.hyperprotect.lookup.LookupPaginationGuidance.shouldShowOlderWindowHint(
-                                    outputMode, totalRowsLowerBound, cursor, pageStart + lookupList.size())) {
-                                Chat.sendComponent(player, top.minesunshineone.hyperprotect.lookup.LookupPaginationGuidance.formatOlderWindowHint(
-                                        command.getName(), LookupRaw.MAX_OFFSET_ROWS, cursor.getTime(), unixtimestamp));
-                            }
-                        }
-                    }
-                    else if (rows > 0 || (outputMode == LookupOutputMode.SUMMARY && recordRows > 0)) {
-                        if (!senderConnection.isConnected()) {
-                            return;
-                        }
-                        saveSession(scopedWorldId, rowData, cursor, entityContainerId, capturedMilestones);
-                        claim.close();
-                        Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_RESULTS_PAGE, Selector.FIRST));
-                    }
-                    else {
-                        if (!senderConnection.isConnected()) {
-                            return;
-                        }
-                        saveSession(scopedWorldId, rowData, cursor, entityContainerId, capturedMilestones);
-                        claim.close();
-                        Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_RESULTS));
-                    }
-                }
-                else {
-                    if (senderConnection.isConnected()) {
-                        claim.close();
-                        Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.USER_NOT_FOUND, baduser));
-                    }
-                }
-            }
-        }
-        catch (Lookup.QueryFailure failure) {
-            if (failure.getCause() != null) {
-                Database.reportDatabaseFailure(failure.getCause());
-            }
-            sendLookupBusy();
-        }
-        catch (Exception failure) {
-            if (failure instanceof SQLException) {
-                Database.reportDatabaseFailure(failure);
-            }
-            else {
-                ErrorReporter.report(failure);
-            }
-            sendLookupBusy();
+            executeWithConnection(summaryLookup);
         }
         finally {
+            // Only the acquiring request releases the slot, once, after output and JDBC cleanup.
             if (summaryLookup) {
-                SUMMARY_LOOKUP_ACTIVE.set(false);
+                pages.endSummary();
             }
         }
     }
 
+    private record ResolvedWorldScope(int scopedWorldId, String scopedWorldName) {
+    }
+
+    private record ValidatedUsers(boolean valid, String badUser, List<String> userList, List<String> uuidList) {
+    }
+
+    private record LookupExecutionContext(
+            String identity,
+            int scopedWorldId,
+            List<String> userList,
+            List<String> uuidList,
+            Location finalLocation,
+            Integer[] radius,
+            boolean restrictWorld,
+            EntityLookupContext entityContext,
+            int unixtimestamp) {
+    }
+
+    private static final class LookupExecutionState {
+        private Long[] rowData = new Long[] { 0L, 0L, 0L, 0L, 0L };
+        private final long pageStart;
+        private long rows;
+        private long recordRows;
+        private boolean checkRows = true;
+        private LookupCursor activeCursor;
+        private int activeCursorOffset;
+        private long skipProbeAtOrAbove;
+        private LookupCursor cursor;
+        private List<Lookup.CountMilestone> capturedMilestones;
+        private LookupPage lookupPage;
+        private boolean totalRowsLowerBound;
+        private List<LookupSummaryRow> summaryRows;
+
+        private LookupExecutionState(long pageStart) {
+            this.pageStart = pageStart;
+        }
+    }
+
+    private void executeWithConnection(boolean summaryLookup) {
+        try (Connection connection = CoreProtectRuntime.acquirePostOpenReadConnection(Database.getReadOnlyConnection())) {
+            executeConnectedLookup(connection, summaryLookup);
+        }
+        catch (Lookup.QueryFailure failure) {
+            handleQueryFailure(failure);
+        }
+        catch (Exception failure) {
+            handleUnexpectedFailure(failure);
+        }
+    }
+
+    private void handleQueryFailure(Lookup.QueryFailure failure) {
+        if (failure.getCause() != null) {
+            Database.reportDatabaseFailure(failure.getCause());
+        }
+        sendLookupBusy();
+    }
+
+    private void handleUnexpectedFailure(Exception failure) {
+        if (failure instanceof SQLException) {
+            Database.reportDatabaseFailure(failure);
+        }
+        else {
+            ErrorReporter.report(failure);
+        }
+        sendLookupBusy();
+    }
+
+    private void executeConnectedLookup(Connection connection, boolean summaryLookup) throws Exception {
+        if (isStaleSession(identity)) return;
+        ResolvedWorldScope worldScope = resolveWorldScope(connection);
+        if (worldScope == null) {
+            return;
+        }
+        try (Statement statement = connection.createStatement()) {
+            configureStatementTimeout(statement, summaryLookup);
+            ValidatedUsers validatedUsers = validateLookupUsers(connection);
+            if (!validatedUsers.valid()) {
+                if (senderConnection.isConnected()) {
+                    if (!summaryLookup) claim.close();
+                    Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- "
+                            + Phrase.build(Phrase.USER_NOT_FOUND, validatedUsers.badUser()));
+                }
+                return;
+            }
+            executeValidatedLookup(connection, statement, identity, worldScope, validatedUsers, summaryLookup);
+        }
+    }
+
+    private boolean isStaleSession(String identity) {
+        synchronized (ConfigHandler.lookupThrottle) {
+            if (pages != activePages() || sessions.generation() != sessionGeneration || !pages.current(identity, cacheTicket)) {
+                return true;
+            }
+            LookupSessionStore.Session currentStore = ConfigHandler.resolveLookupSession(identity);
+            return previousSession != null && (currentStore == null || currentStore.session() != previousSession);
+        }
+    }
+
+    private ResolvedWorldScope resolveWorldScope(Connection connection) {
+        if (connection == null) {
+            sendLookupBusy();
+            return null;
+        }
+        int scopedWorldId = request.scope.explicitWorldId;
+        String pendingWorldName = request.scope.pendingWorldName;
+        if (pendingWorldName == null) {
+            return new ResolvedWorldScope(scopedWorldId, null);
+        }
+        String scopedWorldName = null;
+        try {
+            int historicalWorldId = WorldUtils.findHistoricalWorldId(pendingWorldName);
+            if (historicalWorldId > 0) {
+                scopedWorldId = historicalWorldId;
+                scopedWorldName = pendingWorldName;
+            }
+        }
+        catch (SQLException e) {
+            Database.reportDatabaseFailure(e);
+            sendLookupBusy();
+            return null;
+        }
+        if (scopedWorldId <= 0) {
+            if (senderConnection.isConnected()) {
+                Chat.sendMessage(player, new ChatMessage(Phrase.build(Phrase.WORLD_NOT_FOUND, pendingWorldName)).build());
+            }
+            return null;
+        }
+        return new ResolvedWorldScope(scopedWorldId, scopedWorldName);
+    }
+
+    private static void configureStatementTimeout(Statement statement, boolean summaryLookup) throws SQLException {
+        if (summaryLookup) {
+            QueryGuard.applyTimeout(statement, SUMMARY_QUERY_TIMEOUT_SECONDS);
+        }
+        else {
+            QueryGuard.applyDefaultTimeout(statement);
+        }
+    }
+
+    private ValidatedUsers validateLookupUsers(Connection connection) throws SQLException {
+        boolean usernameLookup = request.filters.actions.contains(LookupActions.USERNAME);
+        ValidatedUsers included = validateIncludedUsers(connection, request.filters.users, usernameLookup);
+        return validateExcludedUsers(connection, included);
+    }
+
+    private ValidatedUsers validateIncludedUsers(Connection connection, List<String> rollbackUsers,
+            boolean usernameLookup) throws SQLException {
+        List<String> uuidList = new ArrayList<>();
+        boolean exists = false;
+        String badUser = "";
+        for (String check : rollbackUsers) {
+            if ((!check.equals("#global") && !check.equals("#container")) || usernameLookup) {
+                exists = UserStatement.findId(connection, check) >= 0;
+                if (!exists) {
+                    badUser = check;
+                    break;
+                }
+                if (usernameLookup) {
+                    addResolvedUuid(connection, check, uuidList);
+                }
+            }
+            else {
+                exists = true;
+            }
+        }
+        List<String> userList = usernameLookup ? new ArrayList<>() : rollbackUsers;
+        return new ValidatedUsers(exists, badUser, userList, uuidList);
+    }
+
+    private static void addResolvedUuid(Connection connection, String user, List<String> uuidList) throws SQLException {
+        String uuid = UserStatement.getUuid(connection, user);
+        if (uuid != null) {
+            uuidList.add(uuid);
+        }
+    }
+
+    private ValidatedUsers validateExcludedUsers(Connection connection, ValidatedUsers included) throws SQLException {
+        if (!included.valid()) {
+            return included;
+        }
+        String badUser = PlayerLookup.findInvalidExcludedUser(connection, request.filters.excludedUsers);
+        return badUser == null ? included : new ValidatedUsers(false, badUser, included.userList(), included.uuidList());
+    }
+
+    private void executeValidatedLookup(Connection connection, Statement statement, String identity,
+            ResolvedWorldScope worldScope, ValidatedUsers validatedUsers, boolean summaryLookup) throws Exception {
+        LookupExecutionContext ctx = createExecutionContext(
+                connection, identity, worldScope, validatedUsers, summaryLookup);
+        LookupExecutionState state = createExecutionState(identity);
+        executeQueryByOutputMode(statement, ctx, state);
+        if (!senderConnection.isConnected() || isStaleSession(identity)) {
+            return;
+        }
+        dispatchLookupOutput(connection, statement, ctx, state);
+    }
+
+    private LookupExecutionContext createExecutionContext(Connection connection, String identity,
+            ResolvedWorldScope worldScope, ValidatedUsers validatedUsers, boolean summaryLookup) throws Exception {
+        int unixtimestamp = (int) (System.currentTimeMillis() / 1000L);
+        Integer[] radius = request.scope.radius();
+        Location finalLocation = request.scope.location();
+        boolean restrictWorld = radius != null && finalLocation != null;
+        int scopedWorldId = worldScope.scopedWorldId();
+        if (scopedWorldId > 0) {
+            restrictWorld = true;
+            String worldName = worldScope.scopedWorldName() != null
+                    ? worldScope.scopedWorldName()
+                    : WorldUtils.getWorldName(scopedWorldId);
+            finalLocation = new Location(Bukkit.getServer().getWorld(worldName),
+                    request.scope.x, request.scope.y, request.scope.z);
+        }
+        else if (finalLocation != null) {
+            finalLocation = applyDefaultWorldToLocation(finalLocation);
+        }
+        EntityLookupContext entityContext = resolveEntityContext(
+                connection, identity, finalLocation, radius, summaryLookup);
+        return new LookupExecutionContext(identity, scopedWorldId, validatedUsers.userList(),
+                validatedUsers.uuidList(), finalLocation, radius, restrictWorld, entityContext, unixtimestamp);
+    }
+
+    private Location applyDefaultWorldToLocation(Location finalLocation) {
+        World world = Bukkit.getServer().getWorld(WorldUtils.getWorldName(request.scope.worldId));
+        if (request.filters.actions.contains(LookupActions.INSPECT_CONTAINER)) {
+            finalLocation.setWorld(world);
+            return finalLocation;
+        }
+        return new Location(world, request.scope.x, request.scope.y, request.scope.z);
+    }
+
+    private EntityLookupContext resolveEntityContext(Connection connection, String identity,
+            Location finalLocation, Integer[] radius, boolean summaryLookup) throws Exception {
+        EntityLookupContext emptyContext = EntityLookupContext.legacy(Collections.emptySet(), Collections.emptySet());
+        if (radius == null || finalLocation == null || finalLocation.getWorld() == null) {
+            return emptyContext;
+        }
+        List<Integer> actions = request.filters.actions;
+        boolean includeEntitySpawns = !summaryLookup && request.filters.entityActions.includesAnySpawn(actions, true);
+        boolean includeEntityContainers = shouldIncludeEntityContainers(actions);
+        boolean includeEntityInteractions = !summaryLookup
+                && (actions.isEmpty() || actions.contains(LookupActions.INTERACTION));
+        if (!includeEntitySpawns && !includeEntityContainers && !includeEntityInteractions) {
+            return emptyContext;
+        }
+        boolean untimedEntityScope = includeEntityContainers || includeEntityInteractions;
+        int entityWorldId = WorldUtils.getWorldId(finalLocation.getWorld().getName());
+        long timeStart = request.scope.startTime;
+        long timeEnd = request.scope.endTime;
+        String entityScopeKey = buildEntityContextScopeKey(
+                entityWorldId, radius, untimedEntityScope, timeStart, timeEnd);
+        return pages.resolveCachedEntityLookupContext(
+                identity,
+                sessionGeneration,
+                previousSession != null,
+                entityScopeKey,
+                () -> loadEntityLookupContext(connection, finalLocation, radius, untimedEntityScope, timeStart, timeEnd), cacheTicket);
+    }
+
+    private boolean shouldIncludeEntityContainers(List<Integer> actions) {
+        return capturedEntityContainerId != null
+                || actions.contains(LookupActions.CONTAINER)
+                || LookupActions.isInventoryLookup(actions)
+                || actions.isEmpty();
+    }
+
+    private static EntityLookupContext loadEntityLookupContext(Connection connection, Location entityLocation,
+            Integer[] radius, boolean untimedEntityScope, long timeStart, long timeEnd) throws Exception {
+        if (untimedEntityScope) {
+            return EntitySpawnStatement.loadLookupContext(connection, entityLocation, radius);
+        }
+        return EntitySpawnStatement.loadLookupContext(connection, entityLocation, radius, timeStart, timeEnd);
+    }
+
+    private LookupExecutionState createExecutionState(String identity) {
+        long pageStart = ((long) request.page * request.pageSize) - request.pageSize;
+        LookupExecutionState state = new LookupExecutionState(pageStart);
+        resolveDetailCursorState(identity, state);
+        seedCachedRowCounts(state);
+        return state;
+    }
+
+    private void resolveDetailCursorState(String identity, LookupExecutionState state) {
+        if (request.outputMode != LookupOutputMode.DETAIL || request.page <= 1 || previousSession == null) {
+            return;
+        }
+        int branch = LookupRaw.resolveLookupBranch(request.filters.actions, capturedEntityContainerId, true);
+        List<Lookup.CountMilestone> cachedMilestones = pages.resolveHistoryMilestones(
+                identity, sessionGeneration, previousSession, request.pageSize, branch);
+        state.skipProbeAtOrAbove = Lookup.resolveSkipProbeAbove(
+                cachedMilestones, state.pageStart + request.pageSize + 1L);
+        CursorAnchor candidateAnchor = pages.resolveNearestPriorCursor(
+                identity, sessionGeneration, previousSession, request.page, request.pageSize, branch);
+        CursorAnchor selectedAnchor = selectCursorAnchor(
+                candidateAnchor, state.pageStart, state.skipProbeAtOrAbove);
+        if (selectedAnchor != null) {
+            state.activeCursor = selectedAnchor.cursor();
+            state.activeCursorOffset = selectedAnchor.residualOffset();
+            state.cursor = state.activeCursor;
+        }
+    }
+
+    private void seedCachedRowCounts(LookupExecutionState state) {
+        if (state.cursor != null && state.cursor.getTotalRows() >= 0L) {
+            state.rowData = previousSession.rowCounts();
+            state.rows = state.cursor.getTotalRows();
+            state.rowData[4] = state.rows;
+            if (state.pageStart < state.rows) {
+                state.checkRows = false;
+            }
+            return;
+        }
+        if (previousSession != null && request.page > 1 && previousSession.request.outputMode == request.outputMode) {
+            applyPreviousSessionRowCounts(state);
+        }
+    }
+
+    private void applyPreviousSessionRowCounts(LookupExecutionState state) {
+        state.rowData = previousSession.rowCounts();
+        state.rows = state.rowData[4];
+        if (request.outputMode == LookupOutputMode.SUMMARY) {
+            state.recordRows = state.rowData[0];
+        }
+        boolean canSkip = request.outputMode == LookupOutputMode.SUMMARY
+                ? canSkipSummaryCountCheck(state.pageStart, state.rows, state.recordRows)
+                : state.pageStart < state.rows;
+        if (canSkip) {
+            state.checkRows = false;
+        }
+    }
+
+    private void executeQueryByOutputMode(Statement statement, LookupExecutionContext ctx, LookupExecutionState state) {
+        boolean isPostgres = ConfigHandler.databaseType != null && ConfigHandler.databaseType.isPostgreSQL();
+        if (request.outputMode == LookupOutputMode.DETAIL) {
+            executeDetailMode(statement, ctx, state, isPostgres);
+        }
+        else if (request.outputMode == LookupOutputMode.SUMMARY) {
+            executeSummaryMode(statement, ctx, state, isPostgres);
+        }
+        else if (state.checkRows) {
+            state.rows = countTotalLookupRows(statement, ctx, state.rowData);
+            state.rowData[4] = state.rows;
+        }
+        if (state.lookupPage == null) {
+            state.cursor = null;
+        }
+    }
+
+    private void executeDetailMode(Statement statement, LookupExecutionContext ctx,
+            LookupExecutionState state, boolean isPostgres) {
+        Long[] previousCounts = resolvePreviousDetailCounts();
+        long cachedTotal = previousCounts != null ? previousCounts[4] : 0L;
+        boolean cachedLowerBound = isPostgres && previousCounts != null && previousCounts[3] == 1L;
+        LookupRaw.EntitySpawnCache sharedEntitySpawnCache = isPostgres
+                ? LookupRaw.newEntitySpawnCache(request.scope.startTime, request.scope.endTime)
+                : null;
+        state.lookupPage = Lookup.detailPage(statement, player, ctx.uuidList, ctx.userList,
+                request.filters.includedBlocks, request.filters.excludedBlocks, request.filters.excludedUsers,
+                request.filters.actions, request.filters.entityActions, request.filters.messages,
+                ctx.entityContext, ctx.finalLocation, ctx.radius, state.rowData,
+                request.scope.startTime, request.scope.endTime, (int) state.pageStart, request.pageSize,
+                ctx.restrictWorld, capturedEntityContainerId, request.rollbackState,
+                state.activeCursor, state.activeCursorOffset, ctx.scopedWorldId, request.page,
+                sharedEntitySpawnCache, state.skipProbeAtOrAbove);
+        applyDetailTotalResolution(
+                statement, ctx, state, isPostgres, cachedTotal, cachedLowerBound, sharedEntitySpawnCache);
+    }
+
+    private Long[] resolvePreviousDetailCounts() {
+        if (previousSession != null && previousSession.request.outputMode == LookupOutputMode.DETAIL) {
+            return previousSession.rowCounts();
+        }
+        return null;
+    }
+
+    private void applyDetailTotalResolution(Statement statement, LookupExecutionContext ctx,
+            LookupExecutionState state, boolean isPostgres, long cachedTotal, boolean cachedLowerBound,
+            LookupRaw.EntitySpawnCache sharedEntitySpawnCache) {
+        LookupPage lookupPage = state.lookupPage;
+        long pageFloor = lookupPage.getTotalRows();
+        long pageEndRows = state.pageStart + lookupPage.getRows().size();
+        boolean emptyOutOfRange = lookupPage.getRows().isEmpty() && state.pageStart > 0L;
+        long effectiveCachedTotal = (emptyOutOfRange && cachedTotal > state.pageStart) ? 0L : cachedTotal;
+        boolean effectiveCachedLowerBound = effectiveCachedTotal > 0L && cachedLowerBound;
+        LookupCursor pageTailCursor = lookupPage.getNextCursor();
+        List<Lookup.CountMilestone> pageMilestones = isPostgres ? new ArrayList<>(6) : null;
+        DetailTotalResolution resolution = resolveDetailTotalCount(
+                isPostgres,
+                pageTailCursor != null,
+                emptyOutOfRange,
+                pageFloor,
+                pageEndRows,
+                effectiveCachedTotal,
+                effectiveCachedLowerBound,
+                () -> countDetailRowsForPagination(
+                        statement, ctx, state.rowData, sharedEntitySpawnCache, pageMilestones),
+                buildFrontierCountSupplier(statement, ctx, pageTailCursor, sharedEntitySpawnCache));
+        if (pageMilestones != null && !pageMilestones.isEmpty()) {
+            state.capturedMilestones = pageMilestones;
+        }
+        applyResolvedDetailCounts(state, resolution, pageTailCursor, isPostgres);
+    }
+
+    private Lookup.CountResult countDetailRowsForPagination(Statement statement, LookupExecutionContext ctx,
+            Long[] rowData, LookupRaw.EntitySpawnCache sharedEntitySpawnCache,
+            List<Lookup.CountMilestone> pageMilestones) {
+        return Lookup.countLookupRowsForPagination(statement, player, ctx.uuidList, ctx.userList,
+                request.filters.includedBlocks, request.filters.excludedBlocks, request.filters.excludedUsers,
+                request.filters.actions, request.filters.entityActions, request.filters.messages,
+                ctx.entityContext, ctx.finalLocation, ctx.radius, rowData,
+                request.scope.startTime, request.scope.endTime, ctx.restrictWorld, true,
+                capturedEntityContainerId, request.rollbackState, ctx.scopedWorldId,
+                sharedEntitySpawnCache, pageMilestones);
+    }
+
+    private java.util.function.IntFunction<Lookup.CountResult> buildFrontierCountSupplier(Statement statement,
+            LookupExecutionContext ctx, LookupCursor pageTailCursor,
+            LookupRaw.EntitySpawnCache sharedEntitySpawnCache) {
+        if (pageTailCursor == null) {
+            return null;
+        }
+        return remainingCap -> Lookup.countLookupRowsAfterCursor(statement, player, ctx.uuidList, ctx.userList,
+                request.filters.includedBlocks, request.filters.excludedBlocks, request.filters.excludedUsers,
+                request.filters.actions, request.filters.entityActions, request.filters.messages,
+                ctx.entityContext, ctx.finalLocation, ctx.radius,
+                request.scope.startTime, request.scope.endTime, ctx.restrictWorld, true,
+                capturedEntityContainerId, request.rollbackState, ctx.scopedWorldId,
+                pageTailCursor, remainingCap, sharedEntitySpawnCache);
+    }
+
+    private static void applyResolvedDetailCounts(LookupExecutionState state, DetailTotalResolution resolution,
+            LookupCursor pageTailCursor, boolean isPostgres) {
+        state.rows = resolution.rows();
+        state.totalRowsLowerBound = resolution.lowerBound();
+        if (isPostgres) {
+            state.rowData[4] = state.rows;
+            state.rowData[3] = state.totalRowsLowerBound ? 1L : 0L;
+        }
+        else {
+            state.rowData[4] = state.totalRowsLowerBound
+                    ? Math.max(state.rows, (long) LookupRaw.COUNT_CAP + 1L)
+                    : state.rows;
+        }
+        state.cursor = pageTailCursor == null
+                ? null
+                : new LookupCursor(pageTailCursor.getPage(), pageTailCursor.getPageSize(),
+                        pageTailCursor.getTime(), pageTailCursor.getSource(), pageTailCursor.getRowId(),
+                        pageTailCursor.isOrderByTime(), state.rowData[4], pageTailCursor.getLookupBranch());
+    }
+
+    private void executeSummaryMode(Statement statement, LookupExecutionContext ctx,
+            LookupExecutionState state, boolean isPostgres) {
+        String summaryScopeKey = buildSummaryScopeKey(ctx.scopedWorldId, ctx.restrictWorld, ctx.radius,
+                request.scope.startTime, request.scope.endTime, request.rollbackState, capturedEntityContainerId,
+                request.filters.actions, request.filters.entityActions, ctx.userList,
+                request.filters.excludedUsers, request.filters.includedBlocks, request.filters.excludedBlocks);
+        SummaryCacheSlice cachedSummary = pages.resolveCachedSummarySlice(
+                ctx.identity, sessionGeneration, previousSession != null,
+                summaryScopeKey, (int) state.pageStart, request.pageSize);
+        if (cachedSummary != null) {
+            state.rows = cachedSummary.totalGroups();
+            state.recordRows = cachedSummary.totalRecordRows();
+            state.summaryRows = cachedSummary.pageRows();
+            storeSummaryRowData(state);
+            return;
+        }
+        boolean withinCacheWindow = state.pageStart + request.pageSize <= LookupPageCache.MAX_CACHED_SUMMARY_GROUPS;
+        if (state.checkRows || (withinCacheWindow && supportsSummaryWindow(statement, isPostgres))) {
+            querySummaryCountsAndPage(statement, ctx, state, isPostgres, withinCacheWindow, summaryScopeKey);
+        }
+    }
+
+    private static boolean supportsSummaryWindow(Statement statement, boolean isPostgres) {
+        return isPostgres || Lookup.supportsSummaryWindowFunctions(statement);
+    }
+
+    private void querySummaryCountsAndPage(Statement statement, LookupExecutionContext ctx,
+            LookupExecutionState state, boolean isPostgres, boolean withinCacheWindow, String summaryScopeKey) {
+        state.rows = 0L;
+        long previousSummaryRecordRows = resolvePreviousSummaryRecordRows();
+        boolean supportsWindow = supportsSummaryWindow(statement, isPostgres);
+        if (supportsWindow && withinCacheWindow) {
+            long[] summaryRecordRows = new long[1];
+            LookupSummaryPage summaryPage = performSummaryPageQuery(
+                    statement, ctx, 0, LookupPageCache.MAX_CACHED_SUMMARY_GROUPS, summaryRecordRows);
+            state.rows = summaryPage.getTotalRows();
+            state.recordRows = summaryRecordRows[0];
+            pages.putCachedSummaryResult(ctx.identity, sessionGeneration, summaryScopeKey,
+                    summaryPage.getRows(), state.rows, state.recordRows, cacheTicket);
+            state.summaryRows = LookupPageCache.sliceSummaryRows(summaryPage.getRows(), (int) state.pageStart, request.pageSize);
+        }
+        else if (isPostgres || (state.pageStart == 0 && supportsWindow)) {
+            queryWindowedSummaryPage(statement, ctx, state, previousSummaryRecordRows);
+        }
+        else {
+            queryFallbackSummaryCounts(statement, ctx, state);
+        }
+        storeSummaryRowData(state);
+    }
+
+    private long resolvePreviousSummaryRecordRows() {
+        if (previousSession != null && previousSession.request.outputMode == LookupOutputMode.SUMMARY) {
+            return previousSession.rowCounts()[0];
+        }
+        return 0L;
+    }
+
+    private void queryWindowedSummaryPage(Statement statement, LookupExecutionContext ctx,
+            LookupExecutionState state, long previousSummaryRecordRows) {
+        long[] summaryRecordRows = new long[1];
+        LookupSummaryPage summaryPage = performSummaryPageQuery(
+                statement, ctx, (int) state.pageStart, request.pageSize, summaryRecordRows);
+        state.rows = summaryPage.getTotalRows();
+        state.summaryRows = summaryPage.getRows();
+        state.recordRows = summaryRecordRows[0];
+        if (state.rows == 0L && state.pageStart > 0L) {
+            state.rows = countSummaryGroups(statement, ctx);
+            state.recordRows = resolveSummaryRecordRows(state.rows, state.recordRows, previousSummaryRecordRows);
+        }
+    }
+
+    private void queryFallbackSummaryCounts(Statement statement, LookupExecutionContext ctx,
+            LookupExecutionState state) {
+        state.recordRows = countTotalLookupRows(statement, ctx, state.rowData);
+        if (state.recordRows > 0) {
+            state.rows = countSummaryGroups(statement, ctx);
+        }
+    }
+
+    private static void storeSummaryRowData(LookupExecutionState state) {
+        state.rowData[0] = state.recordRows;
+        state.rowData[1] = 0L;
+        state.rowData[2] = 0L;
+        state.rowData[3] = 0L;
+        state.rowData[4] = state.rows;
+    }
+
+    private LookupSummaryPage performSummaryPageQuery(Statement statement, LookupExecutionContext ctx,
+            int limitOffset, int limitCount, long[] summaryRecordRows) {
+        return Lookup.performSummaryLookupPage(statement, player, ctx.uuidList, ctx.userList,
+                request.filters.includedBlocks, request.filters.excludedBlocks, request.filters.excludedUsers,
+                request.filters.actions, request.filters.entityActions, ctx.entityContext,
+                ctx.finalLocation, ctx.radius, request.scope.startTime, request.scope.endTime,
+                limitOffset, limitCount, ctx.restrictWorld, capturedEntityContainerId,
+                request.rollbackState, ctx.scopedWorldId, true, summaryRecordRows);
+    }
+
+    private long countSummaryGroups(Statement statement, LookupExecutionContext ctx) {
+        return Lookup.countSummaryRows(statement, player, ctx.uuidList, ctx.userList,
+                request.filters.includedBlocks, request.filters.excludedBlocks, request.filters.excludedUsers,
+                request.filters.actions, request.filters.entityActions, ctx.entityContext,
+                ctx.finalLocation, ctx.radius, request.scope.startTime, request.scope.endTime,
+                ctx.restrictWorld, capturedEntityContainerId, request.rollbackState, ctx.scopedWorldId, true);
+    }
+
+    private long countTotalLookupRows(Statement statement, LookupExecutionContext ctx, Long[] rowData) {
+        return Lookup.countLookupRows(statement, player, ctx.uuidList, ctx.userList,
+                request.filters.includedBlocks, request.filters.excludedBlocks, request.filters.excludedUsers,
+                request.filters.actions, request.filters.entityActions, request.filters.messages,
+                ctx.entityContext, ctx.finalLocation, ctx.radius, rowData,
+                request.scope.startTime, request.scope.endTime, ctx.restrictWorld, true,
+                capturedEntityContainerId, request.rollbackState, ctx.scopedWorldId, true);
+    }
+
+    private void dispatchLookupOutput(Connection connection, Statement statement,
+            LookupExecutionContext ctx, LookupExecutionState state) throws Exception {
+        if (request.outputMode == LookupOutputMode.COUNT) {
+            finishAndOutputRowCount(ctx, state);
+            return;
+        }
+        if (request.outputMode == LookupOutputMode.SUMMARY && canRenderSummaryPage(state)) {
+            finishAndOutputSummary(connection, statement, ctx, state);
+            return;
+        }
+        if (canRenderDetailPage(state)) {
+            finishAndOutputDetailPage(connection, ctx, state);
+            return;
+        }
+        finishAndOutputEmptyResult(ctx, state);
+    }
+
+    private static boolean canRenderSummaryPage(LookupExecutionState state) {
+        return state.pageStart < state.rows || (state.pageStart == 0 && state.recordRows > 0);
+    }
+
+    private static boolean canRenderDetailPage(LookupExecutionState state) {
+        return state.pageStart < state.rows && state.lookupPage != null && !state.lookupPage.getRows().isEmpty();
+    }
+
+    private void finishAndOutputRowCount(LookupExecutionContext ctx, LookupExecutionState state) {
+        saveSession(ctx.scopedWorldId, state.rowData, state.cursor, capturedEntityContainerId);
+        claim.close();
+        boolean countLowerBound = state.rows > LookupRaw.COUNT_CAP;
+        renderer.outputRowCount(countLowerBound ? LookupRaw.COUNT_CAP : state.rows, countLowerBound);
+    }
+
+    private void finishAndOutputSummary(Connection connection, Statement statement,
+            LookupExecutionContext ctx, LookupExecutionState state) {
+        List<LookupSummaryRow> summaryRows = state.summaryRows;
+        if (summaryRows == null) {
+            summaryRows = state.rows > 0
+                    ? Lookup.performSummaryLookup(statement, player, ctx.uuidList, ctx.userList,
+                            request.filters.includedBlocks, request.filters.excludedBlocks,
+                            request.filters.excludedUsers, request.filters.actions,
+                            request.filters.entityActions, ctx.entityContext, ctx.finalLocation,
+                            ctx.radius, request.scope.startTime, request.scope.endTime,
+                            (int) state.pageStart, request.pageSize, ctx.restrictWorld,
+                            capturedEntityContainerId, request.rollbackState, ctx.scopedWorldId, true)
+                    : Collections.emptyList();
+        }
+        if (!senderConnection.isConnected()) {
+            return;
+        }
+        saveSession(ctx.scopedWorldId, state.rowData, state.cursor, capturedEntityContainerId);
+        renderer.outputSummary(connection, summaryRows, state.rows, state.recordRows);
+    }
+
+    private void finishAndOutputEmptyResult(LookupExecutionContext ctx, LookupExecutionState state) {
+        if (!senderConnection.isConnected()) {
+            return;
+        }
+        boolean hasAnyResults = state.rows > 0
+                || (request.outputMode == LookupOutputMode.SUMMARY && state.recordRows > 0);
+        saveSession(ctx.scopedWorldId, state.rowData, state.cursor, capturedEntityContainerId, state.capturedMilestones);
+        if (request.outputMode != LookupOutputMode.SUMMARY) claim.close();
+        String message = hasAnyResults
+                ? Phrase.build(Phrase.NO_RESULTS_PAGE, Selector.FIRST)
+                : Phrase.build(Phrase.NO_RESULTS);
+        Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + message);
+    }
+
+    private void finishAndOutputDetailPage(Connection connection, LookupExecutionContext ctx,
+            LookupExecutionState state) throws Exception {
+        List<String[]> lookupList = state.lookupPage.getRows();
+        var entityDisplayLocations = LookupResultRenderer.resolveEntityDisplayLocations(connection, lookupList);
+        if (!senderConnection.isConnected()) {
+            return;
+        }
+        saveSession(ctx.scopedWorldId, state.rowData, state.cursor, capturedEntityContainerId, state.capturedMilestones);
+        claim.close();
+        renderer.outputDetail(connection, lookupList, entityDisplayLocations, state.rows,
+                state.totalRowsLowerBound, state.cursor, state.pageStart, ctx.unixtimestamp);
+    }
+
     private void sendLookupBusy() {
-        if (senderConnection.isConnected()) {
+        if (senderConnection.isConnected() && pages == activePages() && pages.current(identity, cacheTicket)) {
             Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.DATABASE_BUSY));
         }
     }
@@ -959,28 +798,6 @@ public class StandardLookupThread implements Runnable {
         if (senderConnection.isConnected()) {
             Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.COMMAND_THROTTLED));
         }
-    }
-
-    static String inventoryTypeName(Material filteredType, int typeId, int data) {
-        return filteredType == null ? MaterialUtils.getBlockName(typeId)
-                : StringUtils.nameFilter(filteredType.name().toLowerCase(Locale.ROOT), data);
-    }
-
-    static String makeGivableLookupToken(CommandSender viewer, byte[] metadata, int dtype, int amount, Material fallbackMaterial, String sourceInfo) {
-        if (viewer == null || !viewer.hasPermission("coreprotect.give")) return null;
-        ItemStack item = ItemUtils.getItemStack(metadata, dtype, amount);
-        if (item == null && fallbackMaterial != null && !BlockUtils.isAir(fallbackMaterial) && fallbackMaterial.isItem() && amount > 0) {
-            item = new ItemStack(fallbackMaterial, amount);
-        }
-        return GiveCommand.registerGivableItem(viewer, item, sourceInfo);
-    }
-
-    static Integer makeGivableLookupItem(byte[] metadata, int dtype, int amount, Material fallbackMaterial) {
-        ItemStack item = ItemUtils.getItemStack(metadata, dtype, amount);
-        if (item == null && fallbackMaterial != null && !BlockUtils.isAir(fallbackMaterial) && fallbackMaterial.isItem() && amount > 0) {
-            item = new ItemStack(fallbackMaterial, amount);
-        }
-        return ItemUtils.makeGivableItem(item);
     }
 
     private void saveSession(int scopedWorldId, Long[] rowData, LookupCursor cursor, Integer entityContainerId) {
@@ -996,23 +813,26 @@ public class StandardLookupThread implements Runnable {
         long updatedAt = ConfigHandler.nextSessionTimestamp();
         LookupSession session = new LookupSession(request.forSession(scopedWorldId), rowData, cursor, updatedAt, entityContainerId);
         LookupThrottle.publish(name, () -> {
+            if (pages != activePages() || !pages.current(name, cacheTicket) || sessions != ConfigHandler.lookupSessionStore()) {
+                return;
+            }
             if (previousSession == null) {
-                if (!ConfigHandler.lookupSessionStore().putIfCurrent(sessionGeneration, name, session, entityContainerId, updatedAt)) {
+                if (!sessions.putIfCurrent(sessionGeneration, name, session, entityContainerId, updatedAt)) {
                     return;
                 }
             }
             else if (expectedStoreEntry != null) {
-                if (!ConfigHandler.lookupSessionStore().replaceIfCurrent(sessionGeneration, name, expectedStoreEntry, session, entityContainerId, updatedAt)) {
+                if (!sessions.replaceIfCurrent(sessionGeneration, name, expectedStoreEntry, session, entityContainerId, updatedAt)) {
                     return;
                 }
             }
             else if (ConfigHandler.lookupSessions.get(name) != previousSession
-                    || !ConfigHandler.lookupSessionStore().putIfCurrent(sessionGeneration, name, session, entityContainerId, updatedAt)) {
+                    || !sessions.putIfCurrent(sessionGeneration, name, session, entityContainerId, updatedAt)) {
                 return;
             }
             ConfigHandler.lookupSessions.put(name, session);
             ConfigHandler.lookupType.put(name, LookupSession.STANDARD_LOOKUP);
-            recordHistoryCursor(name, sessionGeneration, previousSession, session, cursor,
+            pages.recordHistoryCursor(name, sessionGeneration, previousSession, session, cursor,
                     request.pageSize, LookupRaw.resolveLookupBranch(request.filters.actions, entityContainerId, true),
                     countMilestones);
             if (request.filters.actions.contains(LookupActions.INSPECT_CONTAINER)) {
@@ -1026,59 +846,21 @@ public class StandardLookupThread implements Runnable {
         });
     }
 
+    private static LookupPageCache activePages() {
+        return CoreProtectRuntime.active().commandState().lookupPages();
+    }
+
     public record CursorAnchor(LookupCursor cursor, int residualOffset) {
     }
 
     public static LookupCursor resolveHistoryCursor(String identity, long generation, LookupSession previousSession,
             int targetPage, int pageSize, int branch) {
-        if (identity == null || previousSession == null || targetPage <= 1) {
-            return null;
-        }
-        synchronized (CURSOR_HISTORY) {
-            PageCursorHistory history = CURSOR_HISTORY.get(identity);
-            if (history == null || !history.matches(generation, previousSession, pageSize, branch)) {
-                return null;
-            }
-            return history.cursorForTargetPage(targetPage);
-        }
+        return activePages().resolveHistoryCursor(identity, generation, previousSession, targetPage, pageSize, branch);
     }
 
     public static CursorAnchor resolveNearestPriorCursor(String identity, long generation, LookupSession previousSession,
             int targetPage, int pageSize, int branch) {
-        if (previousSession == null || targetPage <= 1 || pageSize <= 0) {
-            return null;
-        }
-        LookupCursor best = null;
-        LookupCursor previousCursor = previousSession.cursor;
-        if (isEligiblePriorCursor(previousCursor, targetPage, pageSize, branch)) {
-            if (previousCursor.getNextPage() == targetPage) {
-                return new CursorAnchor(previousCursor, 0);
-            }
-            best = previousCursor;
-        }
-        if (identity != null && !identity.isEmpty()) {
-            synchronized (CURSOR_HISTORY) {
-                PageCursorHistory history = CURSOR_HISTORY.get(identity);
-                if (history != null && history.matches(generation, previousSession, pageSize, branch)) {
-                    LookupCursor exact = history.cursorForTargetPage(targetPage);
-                    if (exact != null) {
-                        return new CursorAnchor(exact, 0);
-                    }
-                    LookupCursor nearest = history.nearestPriorCursor(targetPage);
-                    if (nearest != null && (best == null || nearest.getPage() > best.getPage())) {
-                        best = nearest;
-                    }
-                }
-            }
-        }
-        if (best == null) {
-            return null;
-        }
-        long skipRows = ((long) targetPage - 1L - best.getPage()) * (long) pageSize;
-        if (skipRows < 0L || skipRows > Integer.MAX_VALUE) {
-            return null;
-        }
-        return new CursorAnchor(best, (int) skipRows);
+        return activePages().resolveNearestPriorCursor(identity, generation, previousSession, targetPage, pageSize, branch);
     }
 
     public static CursorAnchor selectCursorAnchor(CursorAnchor candidate, long pageStart, long skipProbeAtOrAbove) {
@@ -1098,53 +880,23 @@ public class StandardLookupThread implements Runnable {
 
     public static List<Lookup.CountMilestone> resolveHistoryMilestones(String identity, long generation,
             LookupSession previousSession, int pageSize, int branch) {
-        if (identity == null || identity.isEmpty() || previousSession == null) {
-            return Collections.emptyList();
-        }
-        long now = System.currentTimeMillis();
-        synchronized (CURSOR_HISTORY) {
-            PageCursorHistory history = CURSOR_HISTORY.get(identity);
-            if (history == null || history.expiresAtMillis <= now
-                    || !history.matches(generation, previousSession, pageSize, branch)) {
-                return Collections.emptyList();
-            }
-            return history.countMilestones;
-        }
-    }
-
-    private static boolean isEligiblePriorCursor(LookupCursor cursor, int targetPage, int pageSize, int branch) {
-        return cursor != null
-                && cursor.getPage() >= 1
-                && cursor.getPage() < targetPage
-                && cursor.getPageSize() == pageSize
-                && cursor.getLookupBranch() == branch;
+        return activePages().resolveHistoryMilestones(identity, generation, previousSession, pageSize, branch);
     }
 
     public static void recordHistoryCursor(String identity, long generation, LookupSession previousSession,
             LookupSession newSession, LookupCursor nextCursor, int pageSize, int branch) {
-        recordHistoryCursor(identity, generation, previousSession, newSession, nextCursor, pageSize, branch, null);
+        activePages().recordHistoryCursor(identity, generation, previousSession, newSession, nextCursor, pageSize, branch);
     }
 
     public static void recordHistoryCursor(String identity, long generation, LookupSession previousSession,
             LookupSession newSession, LookupCursor nextCursor, int pageSize, int branch,
             List<Lookup.CountMilestone> countMilestones) {
-        if (identity == null || newSession == null) {
-            return;
-        }
-        synchronized (CURSOR_HISTORY) {
-            PageCursorHistory history = CURSOR_HISTORY.get(identity);
-            if (previousSession == null || history == null || !history.matches(generation, previousSession, pageSize, branch)) {
-                history = new PageCursorHistory(generation, pageSize, branch);
-                CURSOR_HISTORY.put(identity, history);
-            }
-            history.advance(newSession, nextCursor, countMilestones);
-        }
+        activePages().recordHistoryCursor(identity, generation, previousSession, newSession, nextCursor,
+                pageSize, branch, countMilestones);
     }
 
     public static void clearCursorHistoryForTesting() {
-        synchronized (CURSOR_HISTORY) {
-            CURSOR_HISTORY.clear();
-        }
+        activePages().clearCursorHistory();
     }
 
     @FunctionalInterface
@@ -1159,34 +911,11 @@ public class StandardLookupThread implements Runnable {
 
     public static EntityLookupContext resolveCachedEntityLookupContext(String identity, long generation,
             boolean allowCacheHit, String scopeKey, EntityContextLoader loader) throws Exception {
-        if (allowCacheHit && identity != null && !identity.isEmpty() && scopeKey != null) {
-            long now = System.currentTimeMillis();
-            synchronized (ENTITY_CONTEXT_CACHE) {
-                CachedEntityLookupContext cached = ENTITY_CONTEXT_CACHE.get(identity);
-                if (cached != null) {
-                    if (cached.expiresAtMillis <= now) {
-                        ENTITY_CONTEXT_CACHE.remove(identity);
-                    }
-                    else if (cached.generation == generation && scopeKey.equals(cached.scopeKey)) {
-                        return cached.context;
-                    }
-                }
-            }
-        }
-        EntityLookupContext loaded = loader.load();
-        if (identity != null && !identity.isEmpty() && scopeKey != null && loaded != null) {
-            long expiresAt = System.currentTimeMillis() + ENTITY_CONTEXT_CACHE_TTL_MILLIS;
-            synchronized (ENTITY_CONTEXT_CACHE) {
-                ENTITY_CONTEXT_CACHE.put(identity, new CachedEntityLookupContext(generation, scopeKey, loaded, expiresAt));
-            }
-        }
-        return loaded;
+        return activePages().resolveCachedEntityLookupContext(identity, generation, allowCacheHit, scopeKey, loader);
     }
 
     public static void clearEntityContextCacheForTesting() {
-        synchronized (ENTITY_CONTEXT_CACHE) {
-            ENTITY_CONTEXT_CACHE.clear();
-        }
+        activePages().clearEntityContexts();
     }
 
     public record SummaryCacheSlice(List<LookupSummaryRow> pageRows, long totalGroups, long totalRecordRows) {
@@ -1220,420 +949,76 @@ public class StandardLookupThread implements Runnable {
 
     public static SummaryCacheSlice resolveCachedSummarySlice(String identity, long generation, boolean allowCacheHit,
             String scopeKey, int pageStart, int pageSize) {
-        if (!allowCacheHit || identity == null || identity.isEmpty() || scopeKey == null || pageStart < 0 || pageSize <= 0) {
-            return null;
-        }
-        long now = System.currentTimeMillis();
-        synchronized (SUMMARY_CACHE) {
-            CachedSummaryResult cached = SUMMARY_CACHE.get(identity);
-            if (cached == null) {
-                return null;
-            }
-            if (cached.expiresAtMillis <= now) {
-                SUMMARY_CACHE.remove(identity);
-                return null;
-            }
-            if (cached.generation != generation || !scopeKey.equals(cached.scopeKey)) {
-                return null;
-            }
-            if (pageStart >= cached.totalGroups
-                    || cached.groups.size() >= cached.totalGroups
-                    || (long) pageStart + pageSize <= cached.groups.size()) {
-                return new SummaryCacheSlice(sliceSummaryRows(cached.groups, pageStart, pageSize),
-                        cached.totalGroups, cached.totalRecordRows);
-            }
-            return null;
-        }
+        return activePages().resolveCachedSummarySlice(identity, generation, allowCacheHit, scopeKey, pageStart, pageSize);
     }
 
     public static void putCachedSummaryResult(String identity, long generation, String scopeKey,
             List<LookupSummaryRow> groups, long totalGroups, long totalRecordRows) {
-        if (identity == null || identity.isEmpty() || scopeKey == null || groups == null) {
-            return;
-        }
-        int cappedSize = Math.min(groups.size(), MAX_CACHED_SUMMARY_GROUPS);
-        List<LookupSummaryRow> copy = Collections.unmodifiableList(new ArrayList<>(groups.subList(0, cappedSize)));
-        long expiresAt = System.currentTimeMillis() + SUMMARY_CACHE_TTL_MILLIS;
-        synchronized (SUMMARY_CACHE) {
-            SUMMARY_CACHE.put(identity, new CachedSummaryResult(generation, scopeKey, copy, totalGroups, totalRecordRows, expiresAt));
-        }
+        activePages().putCachedSummaryResult(identity, generation, scopeKey, groups, totalGroups, totalRecordRows);
     }
 
     public static void clearSummaryCacheForTesting() {
-        synchronized (SUMMARY_CACHE) {
-            SUMMARY_CACHE.clear();
-        }
-    }
-
-    private static List<LookupSummaryRow> sliceSummaryRows(List<LookupSummaryRow> rows, int pageStart, int pageSize) {
-        if (rows == null || rows.isEmpty() || pageStart < 0 || pageStart >= rows.size() || pageSize <= 0) {
-            return Collections.emptyList();
-        }
-        int end = (int) Math.min((long) rows.size(), (long) pageStart + pageSize);
-        return new ArrayList<>(rows.subList(pageStart, end));
-    }
-
-    private static final class CachedSummaryResult {
-        private final long generation;
-        private final String scopeKey;
-        private final List<LookupSummaryRow> groups;
-        private final long totalGroups;
-        private final long totalRecordRows;
-        private final long expiresAtMillis;
-
-        private CachedSummaryResult(long generation, String scopeKey, List<LookupSummaryRow> groups,
-                long totalGroups, long totalRecordRows, long expiresAtMillis) {
-            this.generation = generation;
-            this.scopeKey = scopeKey;
-            this.groups = groups;
-            this.totalGroups = totalGroups;
-            this.totalRecordRows = totalRecordRows;
-            this.expiresAtMillis = expiresAtMillis;
-        }
-    }
-
-    private static final class CachedEntityLookupContext {
-        private final long generation;
-        private final String scopeKey;
-        private final EntityLookupContext context;
-        private final long expiresAtMillis;
-
-        private CachedEntityLookupContext(long generation, String scopeKey, EntityLookupContext context, long expiresAtMillis) {
-            this.generation = generation;
-            this.scopeKey = scopeKey;
-            this.context = context;
-            this.expiresAtMillis = expiresAtMillis;
-        }
-    }
-
-    private static final class PageCursorHistory {
-        private final long generation;
-        private final int pageSize;
-        private final int branch;
-        private LookupSession currentSession;
-        private long expiresAtMillis;
-        private List<Lookup.CountMilestone> countMilestones = Collections.emptyList();
-        private final Map<Integer, LookupCursor> cursorsByTargetPage = new LinkedHashMap<>(16, 0.75f, true) {
-            @Override
-            protected boolean removeEldestEntry(Map.Entry<Integer, LookupCursor> eldest) {
-                return size() > MAX_CACHED_CURSORS_PER_SESSION;
-            }
-        };
-
-        private PageCursorHistory(long generation, int pageSize, int branch) {
-            this.generation = generation;
-            this.pageSize = pageSize;
-            this.branch = branch;
-            this.expiresAtMillis = System.currentTimeMillis() + ENTITY_CONTEXT_CACHE_TTL_MILLIS;
-        }
-
-        private boolean matches(long expectedGeneration, LookupSession expectedSession, int expectedPageSize, int expectedBranch) {
-            return this.generation == expectedGeneration
-                    && this.currentSession == expectedSession
-                    && this.pageSize == expectedPageSize
-                    && this.branch == expectedBranch;
-        }
-
-        private void advance(LookupSession newSession, LookupCursor nextCursor, List<Lookup.CountMilestone> newMilestones) {
-            this.currentSession = newSession;
-            this.expiresAtMillis = System.currentTimeMillis() + ENTITY_CONTEXT_CACHE_TTL_MILLIS;
-            if (nextCursor != null && nextCursor.getPageSize() == pageSize && nextCursor.getLookupBranch() == branch) {
-                cursorsByTargetPage.put(Integer.valueOf(nextCursor.getNextPage()), nextCursor);
-            }
-            if (newMilestones != null && !newMilestones.isEmpty()) {
-                this.countMilestones = Collections.unmodifiableList(new ArrayList<>(newMilestones));
-            }
-        }
-
-        private LookupCursor cursorForTargetPage(int targetPage) {
-            LookupCursor cursor = cursorsByTargetPage.get(Integer.valueOf(targetPage));
-            if (cursor != null && cursor.getNextPage() == targetPage
-                    && cursor.getPageSize() == pageSize
-                    && cursor.getLookupBranch() == branch) {
-                return cursor;
-            }
-            return null;
-        }
-
-        private LookupCursor nearestPriorCursor(int targetPage) {
-            LookupCursor best = null;
-            for (LookupCursor cursor : cursorsByTargetPage.values()) {
-                if (isEligiblePriorCursor(cursor, targetPage, pageSize, branch)
-                        && (best == null || cursor.getPage() > best.getPage())) {
-                    best = cursor;
-                }
-            }
-            return best;
-        }
+        activePages().clearSummaries();
     }
 
     public record DetailTotalResolution(long rows, boolean lowerBound) {
     }
 
     public static boolean canSkipSummaryCountCheck(long pageStart, long cachedRows, long cachedRecordRows) {
-        return pageStart < cachedRows && cachedRecordRows > 0L;
+        return LookupCountPolicy.canSkipSummaryCountCheck(pageStart, cachedRows, cachedRecordRows);
     }
 
     public static long resolveSummaryRecordRows(long summaryRows, long pageRecordRows, long previousRecordRows) {
-        if (pageRecordRows > 0L) {
-            return pageRecordRows;
-        }
-        return summaryRows > 0L ? Math.max(0L, previousRecordRows) : 0L;
+        return LookupCountPolicy.resolveSummaryRecordRows(summaryRows, pageRecordRows, previousRecordRows);
     }
 
     public static DetailTotalResolution resolveDetailTotal(boolean isPostgres, boolean hasMore, long pageFloor,
             long cachedTotal, boolean cachedLowerBound, java.util.function.LongSupplier countLookupRowsSupplier) {
-        return resolveDetailTotal(isPostgres, hasMore, false, pageFloor, cachedTotal, cachedLowerBound, countLookupRowsSupplier);
+        return LookupCountPolicy.resolveDetailTotal(isPostgres, hasMore, pageFloor, cachedTotal, cachedLowerBound, countLookupRowsSupplier);
     }
 
     public static DetailTotalResolution resolveDetailTotal(boolean isPostgres, boolean hasMore, boolean emptyOutOfRange,
             long pageFloor, long cachedTotal, boolean cachedLowerBound, java.util.function.LongSupplier countLookupRowsSupplier) {
-        return resolveDetailTotalCount(isPostgres, hasMore, emptyOutOfRange, pageFloor, cachedTotal, cachedLowerBound, () -> {
-            long counted = countLookupRowsSupplier.getAsLong();
-            if (counted < 0L) {
-                return new Lookup.CountResult(0L, true);
-            }
-            if (counted > LookupRaw.COUNT_CAP) {
-                return new Lookup.CountResult(LookupRaw.COUNT_CAP, true);
-            }
-            return new Lookup.CountResult(counted, false);
-        });
+        return LookupCountPolicy.resolveDetailTotal(isPostgres, hasMore, emptyOutOfRange, pageFloor,
+                cachedTotal, cachedLowerBound, countLookupRowsSupplier);
     }
 
     public static DetailTotalResolution resolveDetailTotalCount(boolean isPostgres, boolean hasMore, boolean emptyOutOfRange,
             long pageFloor, long cachedTotal, boolean cachedLowerBound, java.util.function.Supplier<Lookup.CountResult> countSupplier) {
-        return resolveDetailTotalCount(isPostgres, hasMore, emptyOutOfRange, pageFloor, Math.max(0L, pageFloor - 1L),
-                cachedTotal, cachedLowerBound, countSupplier, null);
+        return LookupCountPolicy.resolveDetailTotalCount(isPostgres, hasMore, emptyOutOfRange, pageFloor,
+                cachedTotal, cachedLowerBound, countSupplier);
     }
 
     public static DetailTotalResolution resolveDetailTotalCount(boolean isPostgres, boolean hasMore, boolean emptyOutOfRange,
             long pageFloor, long pageEndRows, long cachedTotal, boolean cachedLowerBound,
             java.util.function.Supplier<Lookup.CountResult> countSupplier,
             java.util.function.IntFunction<Lookup.CountResult> frontierCountSupplier) {
-        if (emptyOutOfRange) {
-            if (cachedTotal > 0L) {
-                if (isPostgres) {
-                    return new DetailTotalResolution(cachedTotal, cachedLowerBound);
-                }
-                boolean lowerBound = cachedTotal > LookupRaw.COUNT_CAP;
-                return new DetailTotalResolution(lowerBound ? LookupRaw.COUNT_CAP : cachedTotal, lowerBound);
-            }
-            Lookup.CountResult counted = countSupplier.get();
-            if (counted == null) {
-                return new DetailTotalResolution(0L, false);
-            }
-            if (counted.lowerBound() || counted.rows() > LookupRaw.COUNT_CAP) {
-                long clamped = Math.min(Math.max(0L, counted.rows()), LookupRaw.COUNT_CAP);
-                return new DetailTotalResolution(clamped, clamped > 0L);
-            }
-            return new DetailTotalResolution(Math.max(0L, counted.rows()), false);
-        }
-        if (!hasMore) {
-            return new DetailTotalResolution(pageFloor, false);
-        }
-        if (isPostgres) {
-            if (cachedTotal > 0L && !cachedLowerBound && cachedTotal >= pageFloor) {
-                return new DetailTotalResolution(cachedTotal, false);
-            }
-            if (cachedTotal > 0L && cachedLowerBound) {
-                if (frontierCountSupplier != null
-                        && cachedTotal >= LookupRaw.COUNT_CAP
-                        && pageEndRows >= cachedTotal
-                        && pageEndRows < LookupRaw.MAX_OFFSET_ROWS) {
-                    int remainingCap = (int) Math.min(LookupRaw.COUNT_CAP, LookupRaw.MAX_OFFSET_ROWS - pageEndRows);
-                    Lookup.CountResult older = frontierCountSupplier.apply(remainingCap);
-                    if (older == null) {
-                        return new DetailTotalResolution(Math.max(pageFloor, cachedTotal), true);
-                    }
-                    if (older.lowerBound() || older.rows() > remainingCap) {
-                        long advance = Math.min(Math.max(0L, older.rows()), remainingCap);
-                        return new DetailTotalResolution(Math.max(pageFloor, Math.max(cachedTotal, pageEndRows + advance)), true);
-                    }
-                    long exactTotal = pageEndRows + Math.max(0L, older.rows());
-                    return new DetailTotalResolution(exactTotal, false);
-                }
-                return new DetailTotalResolution(Math.max(pageFloor, cachedTotal), true);
-            }
-        }
-        else if (cachedTotal > 0L && cachedTotal >= pageFloor) {
-            boolean lowerBound = cachedTotal > LookupRaw.COUNT_CAP;
-            return new DetailTotalResolution(lowerBound ? Math.max(LookupRaw.COUNT_CAP, pageFloor) : cachedTotal, lowerBound);
-        }
-        Lookup.CountResult counted = countSupplier.get();
-        if (counted == null) {
-            return new DetailTotalResolution(pageFloor, true);
-        }
-        if (counted.rows() > LookupRaw.COUNT_CAP) {
-            return new DetailTotalResolution(Math.max(LookupRaw.COUNT_CAP, pageFloor), true);
-        }
-        if (counted.lowerBound()) {
-            return new DetailTotalResolution(Math.max(pageFloor, counted.rows()), true);
-        }
-        if (counted.rows() >= pageFloor) {
-            return new DetailTotalResolution(counted.rows(), false);
-        }
-        return new DetailTotalResolution(pageFloor, true);
+        return LookupCountPolicy.resolveDetailTotalCount(isPostgres, hasMore, emptyOutOfRange, pageFloor,
+                pageEndRows, cachedTotal, cachedLowerBound, countSupplier, frontierCountSupplier);
     }
 
+    // Keep existing callers source-compatible while formatting stays in the renderer.
     public static String formatCount(long rows) {
-        return NumberFormat.getInstance().format(Math.max(0L, rows));
+        return LookupResultRenderer.formatCount(rows);
     }
 
     public static String formatCountLowerBound(long rows) {
-        return NumberFormat.getInstance().format(Math.max(0L, rows)) + "+";
+        return LookupResultRenderer.formatCountLowerBound(rows);
     }
 
-    private void outputRowCount(long rows) {
-        outputRowCount(rows, false);
+    static String inventoryTypeName(Material filteredType, int typeId, int data) {
+        return LookupResultRenderer.inventoryTypeName(filteredType, typeId, data);
     }
 
-    private void outputRowCount(long rows, boolean lowerBound) {
-        String formattedRows = lowerBound ? formatCountLowerBound(rows) : formatCount(rows);
-        Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.LOOKUP_ROWS_FOUND, formattedRows, rows == 1 && !lowerBound ? Selector.FIRST : Selector.SECOND));
+    static String makeGivableLookupToken(CommandSender viewer, byte[] metadata, int dtype, int amount, Material fallbackMaterial, String sourceInfo) {
+        return LookupResultRenderer.makeGivableLookupToken(viewer, metadata, dtype, amount, fallbackMaterial, sourceInfo);
     }
 
-    private void outputSummary(Connection connection, List<LookupSummaryRow> summaryRows, long totalRows, long recordRows) {
-        if (summaryRows.isEmpty()) {
-            if (request.page == 1 && recordRows > 0) {
-                outputRowCount(recordRows);
-            }
-            else {
-                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_RESULTS_PAGE, Selector.FIRST));
-            }
-            return;
-        }
-
-        NumberFormat numberFormat = NumberFormat.getInstance();
-        String rowsFound = Phrase.build(Phrase.LOOKUP_ROWS_FOUND, formatCount(recordRows), recordRows == 1 ? Selector.FIRST : Selector.SECOND);
-        Chat.sendMessage(player, Color.WHITE + "----- " + Color.DARK_AQUA + "HyperProtect" + Color.WHITE + " | " + Color.DARK_AQUA + rowsFound + Color.WHITE + " -----");
-        for (LookupSummaryRow row : summaryRows) {
-            if (!senderConnection.isConnected()) {
-                return;
-            }
-            String userName = UserStatement.getName(connection, row.getUserId());
-            if (userName == null || userName.isEmpty()) {
-                userName = Phrase.build(Phrase.LOOKUP_UNKNOWN_USER);
-            }
-
-            String materialName = MaterialUtils.getBlockDisplayName(row.getMaterialId(), 0);
-            if (materialName == null || materialName.isEmpty()) {
-                materialName = MaterialUtils.getBlockNameShort(row.getMaterialId());
-            }
-            if (materialName == null || materialName.isEmpty()) {
-                materialName = "#" + row.getMaterialId();
-            }
-            materialName = stripMinecraftNamespace(materialName);
-
-            long removedAmount = row.getRemovedAmount();
-            long placedAmount = row.getPlacedAmount();
-            long netAmount = row.getAmount();
-            String formattedNetAmount = (netAmount >= 0 ? "+" : "") + numberFormat.format(netAmount);
-            String actorDisplay = LocalizedNames.formatActorComponent(userName, command.getName());
-            String materialDisplay = LocalizedNames.formatMaterialComponent(materialName, null);
-            Chat.sendComponent(player, Color.DARK_AQUA + actorDisplay + Color.WHITE + ": " + Color.RED + "-" + numberFormat.format(removedAmount)
-                    + Color.GREY + " / " + Color.GREEN + "+" + numberFormat.format(placedAmount) + Color.WHITE + " = " + formattedNetAmount
-                    + Color.WHITE + " " + Color.DARK_AQUA + materialDisplay + Color.WHITE);
-        }
-
-        if (totalRows > request.pageSize && senderConnection.isConnected()) {
-            int totalPages = (int) Math.ceil(totalRows / (request.pageSize + 0.0));
-            Chat.sendComponent(player, ChatUtils.getPageNavigation(command.getName(), request.page, totalPages));
-        }
+    static Integer makeGivableLookupItem(byte[] metadata, int dtype, int amount, Material fallbackMaterial) {
+        return LookupResultRenderer.makeGivableLookupItem(metadata, dtype, amount, fallbackMaterial);
     }
 
     static String stripMinecraftNamespace(String name) {
-        return name.startsWith("minecraft:") ? name.substring("minecraft:".length()) : name;
-    }
-
-    private void sendLookupCoordinates(String leftPadding, int worldId, int x, int y, int z, String action, EntityDisplayLocation entityLocation) {
-        TeleportCommand.recordLookupCoordinate(player, worldId, x, y, z);
-        String coordinates = ChatUtils.getCoordinates(command.getName(), worldId, x, y, z, true, true);
-        String coordinateInfo = entityLocation == null ? "" : entityLocation.getOriginTooltip();
-        Chat.sendComponent(player, Color.WHITE + leftPadding + Color.GREY + "^ " + coordinates + Color.GREY + Color.ITALIC + action + coordinateInfo);
-    }
-
-    private static String computeLeftPadding(int time, int now) {
-        String formatted = ChatUtils.getTimeSince(time, now, false);
-        int digits = 0;
-        for (int i = 0; i < formatted.length(); i++) {
-            char character = formatted.charAt(i);
-            if (character >= '0' && character <= '9') {
-                digits++;
-            }
-        }
-        int width = 50 + digits * 6;
-        return width % 4 == 0 ? " ".repeat(width / 4) : Color.BOLD + " ".repeat(10) + Color.WHITE + " ".repeat((width - 50) / 4);
-    }
-
-    private static int trackingRowId(String[] data) {
-        if (data.length > 14 && data[13] != null && data[14] != null) {
-            int source = Integer.parseInt(data[13]);
-            if (source == InventorySources.ENTITY_CONTAINER || source == InventorySources.ENTITY_INTERACTION) {
-                return Integer.parseInt(data[14]);
-            }
-        }
-        if (data.length > 7 && data[6] != null && data[7] != null && Integer.parseInt(data[7]) == LookupActions.ENTITY_SPAWN) {
-            return Integer.parseInt(data[6]);
-        }
-        return 0;
-    }
-
-    private static EntityDisplayLocation resolveEntityDisplayLocation(String[] data, Map<Integer, EntitySpawnRecord> records, Map<UUID, Location> loadedLocations) {
-        int trackingRowId = trackingRowId(data);
-        if (trackingRowId == 0 || data.length <= 14) {
-            return null;
-        }
-
-        EntitySpawnRecord record = records.get(trackingRowId);
-        if (record == null) {
-            return null;
-        }
-
-        int currentWorldId = record.getWorldId();
-        int currentX = (int) Math.floor(record.getX());
-        int currentY = (int) Math.floor(record.getY());
-        int currentZ = (int) Math.floor(record.getZ());
-        Location loadedLocation = loadedLocations.get(record.getUuid());
-        if (loadedLocation != null && loadedLocation.getWorld() != null) {
-            currentWorldId = WorldUtils.getWorldId(loadedLocation.getWorld().getName());
-            currentX = loadedLocation.getBlockX();
-            currentY = loadedLocation.getBlockY();
-            currentZ = loadedLocation.getBlockZ();
-        }
-
-        boolean interactionOrigin = data[13] != null && Integer.parseInt(data[13]) == InventorySources.ENTITY_INTERACTION;
-        return new EntityDisplayLocation(currentWorldId, currentX, currentY, currentZ, Integer.parseInt(data[9]), Integer.parseInt(data[2]), Integer.parseInt(data[3]), Integer.parseInt(data[4]), interactionOrigin);
-    }
-
-    private static final class EntityDisplayLocation {
-        private final int worldId;
-        private final int x;
-        private final int y;
-        private final int z;
-        private final int originWorldId;
-        private final int originX;
-        private final int originY;
-        private final int originZ;
-        private final boolean interactionOrigin;
-
-        private EntityDisplayLocation(int worldId, int x, int y, int z, int originWorldId, int originX, int originY, int originZ, boolean interactionOrigin) {
-            this.worldId = worldId;
-            this.x = x;
-            this.y = y;
-            this.z = z;
-            this.originWorldId = originWorldId;
-            this.originX = originX;
-            this.originY = originY;
-            this.originZ = originZ;
-            this.interactionOrigin = interactionOrigin;
-        }
-
-        private String getOriginTooltip() {
-            if (worldId == originWorldId && x == originX && y == originY && z == originZ) {
-                return "";
-            }
-            Phrase originPhrase = interactionOrigin ? Phrase.LOOKUP_ENTITY_INTERACTION_ORIGIN : Phrase.LOOKUP_ENTITY_ORIGIN;
-            return ChatUtils.getCoordinateTooltip(originWorldId, originX, originY, originZ, Phrase.build(originPhrase), true);
-        }
+        return LookupResultRenderer.stripMinecraftNamespace(name);
     }
 }

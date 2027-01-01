@@ -97,6 +97,18 @@ final class LookupSummarySql {
         String userColumn = ctx.type.getUserColumn();
         String selectPrefix = pgSummaryTxnSelectPrefix(ctx);
         boolean driven = isDrivenByRollbackState("entity_container", ctx);
+        appendPostgresSummaryEntityContainerSpatialArm(target, needsUnionAll, ctx, selectPrefix, userColumn, driven);
+        if (!driven && (!ctx.resolvedEntitySpawns.isResolved()
+                || distinctInts(ctx.resolvedEntitySpawns.entitySpawnRowIds()).length > ENTITY_ARM2_LATERAL_MAX_IDS)) {
+            appendPostgresSummaryEntityContainerMovedCte(ctx, selectPrefix, userColumn);
+            target.append(" UNION ALL (SELECT * FROM hp_ec_arm2_hits)");
+            return;
+        }
+        appendPostgresSummaryEntityContainerMovedInline(target, ctx, selectPrefix, userColumn, driven);
+    }
+
+    private static void appendPostgresSummaryEntityContainerSpatialArm(SqlBuilder target, boolean needsUnionAll,
+            FilterContext ctx, String selectPrefix, String userColumn, boolean driven) {
         // Arm 1: pure spatial pre-aggregated
         if (needsUnionAll) {
             target.append(" UNION ALL ");
@@ -114,70 +126,79 @@ final class LookupSummarySql {
         appendOriginalLocation(target, "entity_container", ctx);
         appendExtraTablePredicates(target, "entity_container", ctx, true);
         appendCommonNonLocationPredicates(target, "entity_container", ctx, false, false);
-        target.append(" AND amount <> -1 AND action BETWEEN ? AND ? GROUP BY ").append(userColumn).append(",type)")
-                .addInt(ItemTransactionActions.REMOVE).addInt(ItemTransactionActions.BUY);
+        appendPostgresSummaryTxnGroupBy(target, userColumn, true);
+    }
 
-        // Arm 2: moved entities pre-aggregated
-        if (!driven && (!ctx.resolvedEntitySpawns.isResolved()
-                || distinctInts(ctx.resolvedEntitySpawns.entitySpawnRowIds()).length > ENTITY_ARM2_LATERAL_MAX_IDS)) {
-            SqlBuilder cte = new SqlBuilder();
-            cte.append(selectPrefix).append(" FROM ").append(sourceTable("entity_container", ctx));
-            if (ctx.resolvedEntitySpawns.isResolved()) {
-                cte.append(" e INNER JOIN unnest(?::int[]) AS s(id) ON e.entity_spawn_rowid = s.id WHERE ")
-                        .addIntArray(distinctInts(ctx.resolvedEntitySpawns.entitySpawnRowIds()));
-            }
-            else {
-                ctx.needsCandidateCte = true;
-                cte.append(" e INNER JOIN hp_near_candidates c ON e.entity_spawn_rowid = c.nc_rowid")
-                        .append(" WHERE ");
-            }
-            cte.append("NOT (");
-            appendOriginalLocation(cte, "entity_container", ctx);
-            cte.append(')');
-            appendExtraTablePredicates(cte, "entity_container", ctx, true);
-            appendCommonNonLocationPredicates(cte, "entity_container", ctx, false, false);
-            cte.append(" AND amount <> -1 AND action BETWEEN ? AND ? GROUP BY ").append(userColumn).append(",type")
-                    .addInt(ItemTransactionActions.REMOVE).addInt(ItemTransactionActions.BUY);
-            ctx.addMaterializedCte("hp_ec_arm2_hits", cte.build());
-            target.append(" UNION ALL (SELECT * FROM hp_ec_arm2_hits)");
-            return;
+    private static void appendPostgresSummaryEntityContainerMovedCte(FilterContext ctx, String selectPrefix,
+            String userColumn) {
+        // Arm 2: moved entities pre-aggregated inside MATERIALIZED CTE
+        SqlBuilder cte = new SqlBuilder();
+        cte.append(selectPrefix).append(" FROM ").append(sourceTable("entity_container", ctx));
+        if (ctx.resolvedEntitySpawns.isResolved()) {
+            cte.append(" e INNER JOIN unnest(?::int[]) AS s(id) ON e.entity_spawn_rowid = s.id WHERE ")
+                    .addIntArray(distinctInts(ctx.resolvedEntitySpawns.entitySpawnRowIds()));
         }
+        else {
+            ctx.needsCandidateCte = true;
+            cte.append(" e INNER JOIN hp_near_candidates c ON e.entity_spawn_rowid = c.nc_rowid")
+                    .append(" WHERE ");
+        }
+        appendPostgresSummaryEntityContainerMovedTail(cte, ctx, userColumn, false);
+        ctx.addMaterializedCte("hp_ec_arm2_hits", cte.build());
+    }
 
+    private static void appendPostgresSummaryEntityContainerMovedInline(SqlBuilder target, FilterContext ctx,
+            String selectPrefix, String userColumn, boolean driven) {
         target.append(" UNION ALL (").append(selectPrefix);
         if (driven) {
-            if (!ctx.resolvedEntitySpawns.isResolved()) {
-                ctx.needsCandidateCte = true;
-                appendRollbackStateDriverFromWithJoin(target, "entity_container",
-                        "INNER JOIN hp_near_candidates c ON e.entity_spawn_rowid = c.nc_rowid", ctx);
-                appendRollbackStateDriverWhere(target, "entity_container", ctx);
-            }
-            else {
-                int[] spawnIds = distinctInts(ctx.resolvedEntitySpawns.entitySpawnRowIds());
-                if (spawnIds.length > ENTITY_ARM2_LATERAL_MAX_IDS) {
-                    appendRollbackStateDriverFromWithJoin(target, "entity_container",
-                            "INNER JOIN unnest(?::int[]) AS s(id) ON e.entity_spawn_rowid = s.id", ctx);
-                    target.addIntArray(spawnIds);
-                    appendRollbackStateDriverWhere(target, "entity_container", ctx);
-                }
-                else {
-                    appendRollbackStateDriverFrom(target, "entity_container", ctx);
-                    appendRollbackStateDriverWhere(target, "entity_container", ctx);
-                    target.append(" AND ");
-                    appendResolvedOrSubqueryEntitySpawnId(target, ctx);
-                }
-            }
+            appendDrivenSummaryEntityContainerMovedFromWhere(target, ctx);
         }
         else {
             target.append(" FROM ").append(sourceTable("entity_container", ctx)).append(" WHERE ");
             appendResolvedOrSubqueryEntitySpawnId(target, ctx);
         }
-        target.append(" AND NOT (");
-        appendOriginalLocation(target, "entity_container", ctx);
-        target.append(')');
-        appendExtraTablePredicates(target, "entity_container", ctx, true);
-        appendCommonNonLocationPredicates(target, "entity_container", ctx, false, false);
-        target.append(" AND amount <> -1 AND action BETWEEN ? AND ? GROUP BY ").append(userColumn).append(",type)")
-                .addInt(ItemTransactionActions.REMOVE).addInt(ItemTransactionActions.BUY);
+        target.append(" AND ");
+        appendPostgresSummaryEntityContainerMovedTail(target, ctx, userColumn, true);
+    }
+
+    private static void appendDrivenSummaryEntityContainerMovedFromWhere(SqlBuilder target, FilterContext ctx) {
+        if (!ctx.resolvedEntitySpawns.isResolved()) {
+            ctx.needsCandidateCte = true;
+            appendRollbackStateDriverFromWithJoin(target, "entity_container",
+                    "INNER JOIN hp_near_candidates c ON e.entity_spawn_rowid = c.nc_rowid", ctx);
+            appendRollbackStateDriverWhere(target, "entity_container", ctx);
+            return;
+        }
+        int[] spawnIds = distinctInts(ctx.resolvedEntitySpawns.entitySpawnRowIds());
+        if (spawnIds.length > ENTITY_ARM2_LATERAL_MAX_IDS) {
+            appendRollbackStateDriverFromWithJoin(target, "entity_container",
+                    "INNER JOIN unnest(?::int[]) AS s(id) ON e.entity_spawn_rowid = s.id", ctx);
+            target.addIntArray(spawnIds);
+            appendRollbackStateDriverWhere(target, "entity_container", ctx);
+            return;
+        }
+        appendRollbackStateDriverFrom(target, "entity_container", ctx);
+        appendRollbackStateDriverWhere(target, "entity_container", ctx);
+        target.append(" AND ");
+        appendResolvedOrSubqueryEntitySpawnId(target, ctx);
+    }
+
+    private static void appendPostgresSummaryEntityContainerMovedTail(SqlBuilder sb, FilterContext ctx,
+            String userColumn, boolean closeParen) {
+        sb.append("NOT (");
+        appendOriginalLocation(sb, "entity_container", ctx);
+        sb.append(')');
+        appendExtraTablePredicates(sb, "entity_container", ctx, true);
+        appendCommonNonLocationPredicates(sb, "entity_container", ctx, false, false);
+        appendPostgresSummaryTxnGroupBy(sb, userColumn, closeParen);
+    }
+
+    private static void appendPostgresSummaryTxnGroupBy(SqlBuilder sb, String userColumn, boolean closeParen) {
+        sb.append(" AND amount <> -1 AND action BETWEEN ? AND ? GROUP BY ").append(userColumn).append(",type");
+        if (closeParen) {
+            sb.append(')');
+        }
+        sb.addInt(ItemTransactionActions.REMOVE).addInt(ItemTransactionActions.BUY);
     }
 
     static BoundSql buildPostgresSummarySql(BoundSql preAggregatedArmsSql, boolean multipleArms,

@@ -15,8 +15,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
-import org.bukkit.Location;
-
 import net.coreprotect.database.DatabaseType;
 import net.coreprotect.database.QueryGuard;
 import net.coreprotect.database.TablePrefix;
@@ -97,107 +95,118 @@ final class LookupPredicates {
     static void appendTableWhere(SqlBuilder sb, String baseTable, FilterContext ctx,
             boolean forceBlockPlaceForInventory, boolean applyItemActionExclude, boolean hasPrefixPredicate) {
         int startLen = sb.length();
-        boolean prefixWritten = hasPrefixPredicate;
-        // 1. Location predicate
-        if ("block".equals(baseTable) && ctx.entitySpawnLocation) {
-            if (prefixWritten) {
-                sb.append(" AND ");
-            }
-            if (ctx.type.isPostgreSQL() && ctx.resolvedEntitySpawns.isResolved() && !ctx.resolvedEntitySpawns.hasSpawnBlocks()) {
-                // 0 matching entity_spawn rows with block_rowid: pure spatial predicate with no OR or Arm 2!
-                if (ctx.lookup) {
-                    appendOriginalLocation(sb, baseTable, ctx);
-                }
-                else {
-                    sb.append('(');
-                    appendOriginalLocation(sb, baseTable, ctx);
-                    sb.append(" AND action <> ?)").addInt(LookupActions.ENTITY_SPAWN);
-                }
-            }
-            else {
-                sb.append("((action = ? AND ").addInt(LookupActions.ENTITY_SPAWN);
-                if (ctx.lookup) {
-                    sb.append('(');
-                    appendOriginalLocation(sb, baseTable, ctx);
-                    sb.append(" OR ");
-                    appendResolvedOrSubqueryBlockSpawn(sb, ctx);
-                    sb.append(')');
-                }
-                else {
-                    appendResolvedOrSubqueryBlockSpawn(sb, ctx);
-                }
-                sb.append(") OR (action <> ? AND ").addInt(LookupActions.ENTITY_SPAWN);
-                appendOriginalLocation(sb, baseTable, ctx);
-                sb.append("))");
-            }
-            prefixWritten = true;
-        }
-        else if ("entity_container".equals(baseTable) && ctx.entityContainerLocation) {
-            if (prefixWritten) {
-                sb.append(" AND ");
-            }
-            if (ctx.type.isPostgreSQL() && ctx.resolvedEntitySpawns.isResolved()) {
-                if (!ctx.resolvedEntitySpawns.hasEntitySpawns()) {
-                    if (ctx.lookup) {
-                        appendOriginalLocation(sb, baseTable, ctx);
-                    }
-                    else {
-                        sb.append("1=0");
-                    }
-                }
-                else if (ctx.lookup) {
-                    sb.append('(');
-                    appendOriginalLocation(sb, baseTable, ctx);
-                    sb.append(" OR ");
-                    appendResolvedOrSubqueryEntitySpawnId(sb, ctx);
-                    sb.append(')');
-                }
-                else {
-                    appendResolvedOrSubqueryEntitySpawnId(sb, ctx);
-                }
-            }
-            else if (ctx.lookup) {
-                sb.append('(');
-                appendOriginalLocation(sb, baseTable, ctx);
-                sb.append(" OR ");
-                appendEntitySpawnContainerRowIdIn(sb, ctx);
-                sb.append(')');
-            }
-            else {
-                appendEntitySpawnContainerRowIdIn(sb, ctx);
-            }
-            prefixWritten = true;
-        }
-        else if ("entity_interaction".equals(baseTable) && ctx.entityInteractionLocation) {
-            if (prefixWritten) {
-                sb.append(" AND ");
-            }
-            if (ctx.type.isPostgreSQL() && ctx.resolvedEntitySpawns.isResolved() && !ctx.resolvedEntitySpawns.hasEntitySpawns()) {
-                appendOriginalLocation(sb, baseTable, ctx);
-            }
-            else {
-                sb.append('(');
-                appendOriginalLocation(sb, baseTable, ctx);
-                sb.append(" OR ");
-                appendResolvedOrSubqueryEntitySpawnId(sb, ctx);
-                sb.append(')');
-            }
-            prefixWritten = true;
-        }
-        else if (ctx.restrictWorld || ctx.radius != null) {
-            if (prefixWritten) {
-                sb.append(" AND ");
-            }
-            appendOriginalLocation(sb, baseTable, ctx);
-            prefixWritten = true;
-        }
-
+        boolean prefixWritten = appendTableLocationPredicate(sb, baseTable, ctx, hasPrefixPredicate);
         appendExtraTablePredicates(sb, baseTable, ctx, prefixWritten);
-
         if (!prefixWritten && sb.length() == startLen) {
             sb.append("1=1");
         }
         appendCommonNonLocationPredicates(sb, baseTable, ctx, forceBlockPlaceForInventory, applyItemActionExclude);
+    }
+
+    private static boolean appendTableLocationPredicate(SqlBuilder sb, String baseTable, FilterContext ctx,
+            boolean prefixWritten) {
+        if ("block".equals(baseTable) && ctx.entitySpawnLocation) {
+            appendAndIf(sb, prefixWritten);
+            appendBlockEntitySpawnLocationWhere(sb, ctx);
+            return true;
+        }
+        if ("entity_container".equals(baseTable) && ctx.entityContainerLocation) {
+            appendAndIf(sb, prefixWritten);
+            appendEntityContainerLocationWhere(sb, ctx);
+            return true;
+        }
+        if ("entity_interaction".equals(baseTable) && ctx.entityInteractionLocation) {
+            appendAndIf(sb, prefixWritten);
+            appendEntityInteractionLocationWhere(sb, ctx);
+            return true;
+        }
+        if (ctx.restrictWorld || ctx.radius != null) {
+            appendAndIf(sb, prefixWritten);
+            appendOriginalLocation(sb, baseTable, ctx);
+            return true;
+        }
+        return prefixWritten;
+    }
+
+    private static void appendAndIf(SqlBuilder sb, boolean needAnd) {
+        if (needAnd) {
+            sb.append(" AND ");
+        }
+    }
+
+    private static void appendBlockEntitySpawnLocationWhere(SqlBuilder sb, FilterContext ctx) {
+        if (ctx.type.isPostgreSQL() && ctx.resolvedEntitySpawns.isResolved() && !ctx.resolvedEntitySpawns.hasSpawnBlocks()) {
+            // 0 matching entity_spawn rows with block_rowid: pure spatial predicate with no OR or Arm 2!
+            if (ctx.lookup) {
+                appendOriginalLocation(sb, "block", ctx);
+            }
+            else {
+                sb.append('(');
+                appendOriginalLocation(sb, "block", ctx);
+                sb.append(" AND action <> ?)").addInt(LookupActions.ENTITY_SPAWN);
+            }
+            return;
+        }
+        sb.append("((action = ? AND ").addInt(LookupActions.ENTITY_SPAWN);
+        if (ctx.lookup) {
+            sb.append('(');
+            appendOriginalLocation(sb, "block", ctx);
+            sb.append(" OR ");
+            appendResolvedOrSubqueryBlockSpawn(sb, ctx);
+            sb.append(')');
+        }
+        else {
+            appendResolvedOrSubqueryBlockSpawn(sb, ctx);
+        }
+        sb.append(") OR (action <> ? AND ").addInt(LookupActions.ENTITY_SPAWN);
+        appendOriginalLocation(sb, "block", ctx);
+        sb.append("))");
+    }
+
+    private static void appendEntityContainerLocationWhere(SqlBuilder sb, FilterContext ctx) {
+        if (ctx.type.isPostgreSQL() && ctx.resolvedEntitySpawns.isResolved()) {
+            if (!ctx.resolvedEntitySpawns.hasEntitySpawns()) {
+                if (ctx.lookup) {
+                    appendOriginalLocation(sb, "entity_container", ctx);
+                }
+                else {
+                    sb.append("1=0");
+                }
+            }
+            else if (ctx.lookup) {
+                sb.append('(');
+                appendOriginalLocation(sb, "entity_container", ctx);
+                sb.append(" OR ");
+                appendResolvedOrSubqueryEntitySpawnId(sb, ctx);
+                sb.append(')');
+            }
+            else {
+                appendResolvedOrSubqueryEntitySpawnId(sb, ctx);
+            }
+            return;
+        }
+        if (ctx.lookup) {
+            sb.append('(');
+            appendOriginalLocation(sb, "entity_container", ctx);
+            sb.append(" OR ");
+            appendEntitySpawnContainerRowIdIn(sb, ctx);
+            sb.append(')');
+        }
+        else {
+            appendEntitySpawnContainerRowIdIn(sb, ctx);
+        }
+    }
+
+    private static void appendEntityInteractionLocationWhere(SqlBuilder sb, FilterContext ctx) {
+        if (ctx.type.isPostgreSQL() && ctx.resolvedEntitySpawns.isResolved() && !ctx.resolvedEntitySpawns.hasEntitySpawns()) {
+            appendOriginalLocation(sb, "entity_interaction", ctx);
+            return;
+        }
+        sb.append('(');
+        appendOriginalLocation(sb, "entity_interaction", ctx);
+        sb.append(" OR ");
+        appendResolvedOrSubqueryEntitySpawnId(sb, ctx);
+        sb.append(')');
     }
 
     static void appendExtraTablePredicates(SqlBuilder sb, String baseTable, FilterContext ctx, boolean hasPrefixPredicate) {
@@ -244,6 +253,16 @@ final class LookupPredicates {
     static void appendCommonNonLocationPredicates(SqlBuilder sb, String baseTable, FilterContext ctx,
             boolean forceBlockPlaceForInventory, boolean applyItemActionExclude, LateralKeyMode lateralKeyMode,
             boolean skipActionPredicate) {
+        appendWindowAndAmountPredicates(sb, baseTable, ctx);
+        appendCommonActionPredicate(sb, baseTable, ctx, forceBlockPlaceForInventory, applyItemActionExclude, skipActionPredicate);
+        appendUsernameUuidPredicates(sb, ctx);
+        appendUserIdPredicates(sb, ctx, lateralKeyMode);
+        appendTimeBoundsPredicate(sb, baseTable, ctx);
+        appendRollbackColumnPredicate(sb, baseTable, ctx);
+        appendSignTypeAndMessagePredicates(sb, baseTable, ctx, lateralKeyMode);
+    }
+
+    private static void appendWindowAndAmountPredicates(SqlBuilder sb, String baseTable, FilterContext ctx) {
         if (ctx.windowTail != null) {
             int source = top.minesunshineone.hyperprotect.lookup.LookupPaginationGuidance.resolveWindowSource(
                     baseTable, ctx.inventoryQuery || ctx.actionList.isEmpty(), ctx.actionList.contains(LookupActions.CHAT));
@@ -253,67 +272,79 @@ final class LookupPredicates {
         }
         if (ctx.amountRange != null) {
             switch (baseTable) {
-                case "container", "entity_container", "item" -> sb.append(" AND amount BETWEEN ? AND ?").addInt(ctx.amountRange.min()).addInt(ctx.amountRange.max());
+                case "container", "entity_container", "item" ->
+                        sb.append(" AND amount BETWEEN ? AND ?").addInt(ctx.amountRange.min()).addInt(ctx.amountRange.max());
                 case "block" -> {
-                    if (ctx.amountRange.min() > 1) sb.append(" AND 1=0");
-                    else sb.append(" AND action IN (0,1)");
+                    if (ctx.amountRange.min() > 1) {
+                        sb.append(" AND 1=0");
+                    }
+                    else {
+                        sb.append(" AND action IN (0,1)");
+                    }
                 }
                 default -> sb.append(" AND 1=0");
             }
         }
-        // 2. Action predicate
-        if (!skipActionPredicate && !"entity_interaction".equals(baseTable)) {
-            if (forceBlockPlaceForInventory) {
-                sb.append(" AND action = ?").addInt(LookupActions.BLOCK_PLACE);
+    }
+
+    private static void appendCommonActionPredicate(SqlBuilder sb, String baseTable, FilterContext ctx,
+            boolean forceBlockPlaceForInventory, boolean applyItemActionExclude, boolean skipActionPredicate) {
+        if (skipActionPredicate || "entity_interaction".equals(baseTable)) {
+            return;
+        }
+        if (forceBlockPlaceForInventory) {
+            sb.append(" AND action = ?").addInt(LookupActions.BLOCK_PLACE);
+        }
+        else if (ctx.summary && "block".equals(baseTable)) {
+            int[] summaryBlockActions = resolveSummaryBlockActions(ctx);
+            sb.append(" AND ");
+            sb.appendIntList("action", summaryBlockActions, false, ctx.type);
+        }
+        else if (ctx.validAction) {
+            sb.append(" AND ");
+            if (ctx.standardActionLookup) {
+                appendBlockActionPredicate(sb, ctx.resolvedActions, ctx.actionList, ctx.entityActionFilter, ctx.type);
             }
-            else if (ctx.summary && "block".equals(baseTable)) {
-                int[] summaryBlockActions = resolveSummaryBlockActions(ctx);
-                sb.append(" AND ");
-                sb.appendIntList("action", summaryBlockActions, false, ctx.type);
-            }
-            else if (ctx.validAction) {
-                sb.append(" AND ");
-                if (ctx.standardActionLookup) {
-                    appendBlockActionPredicate(sb, ctx.resolvedActions, ctx.actionList, ctx.entityActionFilter, ctx.type);
-                }
-                else {
-                    sb.appendIntList("action", ctx.resolvedActions, false, ctx.type);
-                }
-            }
-            else if (applyItemActionExclude && ctx.itemExcludeActions.length > 0) {
-                sb.append(" AND ");
-                sb.appendIntList("action", ctx.itemExcludeActions, true, ctx.type);
+            else {
+                sb.appendIntList("action", ctx.resolvedActions, false, ctx.type);
             }
         }
+        else if (applyItemActionExclude && ctx.itemExcludeActions.length > 0) {
+            sb.append(" AND ");
+            sb.appendIntList("action", ctx.itemExcludeActions, true, ctx.type);
+        }
+    }
 
-        // 3. Username / UUID predicates
-        if (ctx.usernameLookup) {
+    private static void appendUsernameUuidPredicates(SqlBuilder sb, FilterContext ctx) {
+        if (!ctx.usernameLookup) {
             if (!ctx.checkUuids.isEmpty()) {
-                sb.append(" AND ");
-                sb.appendStringList("uuid", ctx.checkUuids.toArray(new String[0]), false, ctx.type);
-            }
-            if (ctx.usernameCheckNonGlobal) {
-                if (ctx.includedUsernameUuids.isEmpty()) {
-                    sb.append(" AND 1=0");
-                }
-                else {
-                    sb.append(" AND ");
-                    sb.appendStringList("uuid", ctx.includedUsernameUuids.toArray(new String[0]), false, ctx.type);
-                }
-            }
-            if (!ctx.excludedUsernameUuids.isEmpty()) {
-                sb.append(" AND ");
-                sb.appendStringList("uuid", ctx.excludedUsernameUuids.toArray(new String[0]), true, ctx.type);
-            }
-            if (ctx.unsupportedLocation) {
                 sb.append(" AND 1=0");
             }
+            return;
         }
-        else if (!ctx.checkUuids.isEmpty()) {
+        if (!ctx.checkUuids.isEmpty()) {
+            sb.append(" AND ");
+            sb.appendStringList("uuid", ctx.checkUuids.toArray(new String[0]), false, ctx.type);
+        }
+        if (ctx.usernameCheckNonGlobal) {
+            if (ctx.includedUsernameUuids.isEmpty()) {
+                sb.append(" AND 1=0");
+            }
+            else {
+                sb.append(" AND ");
+                sb.appendStringList("uuid", ctx.includedUsernameUuids.toArray(new String[0]), false, ctx.type);
+            }
+        }
+        if (!ctx.excludedUsernameUuids.isEmpty()) {
+            sb.append(" AND ");
+            sb.appendStringList("uuid", ctx.excludedUsernameUuids.toArray(new String[0]), true, ctx.type);
+        }
+        if (ctx.unsupportedLocation) {
             sb.append(" AND 1=0");
         }
+    }
 
-        // 4. User IDs
+    private static void appendUserIdPredicates(SqlBuilder sb, FilterContext ctx, LateralKeyMode lateralKeyMode) {
         String userColumn = ctx.type.getUserColumn();
         if (lateralKeyMode != LateralKeyMode.USER && ctx.includedUserIds.length > 0) {
             sb.append(" AND ");
@@ -326,58 +357,74 @@ final class LookupPredicates {
         else if (ctx.hasExcludeUsersFilter) {
             sb.append(" AND ").append(userColumn).append(" IS NOT NULL");
         }
+    }
 
-        // 5. Time bounds (when driven by rollback_state with tightened bounds, e.time >= ? AND e.time <= ? is already emitted)
+    private static void appendTimeBoundsPredicate(SqlBuilder sb, String baseTable, FilterContext ctx) {
+        // When driven by rollback_state with tightened bounds, e.time >= ? AND e.time <= ? is already emitted.
         boolean tightenedByRollbackDriver = isDrivenByRollbackState(baseTable, ctx)
                 && ctx.rolledBackBounds != null && ctx.rolledBackBounds.hasTightenedBounds();
-        if (!tightenedByRollbackDriver) {
-            if (ctx.startTime > 0L) {
-                sb.append(" AND time > ?").addLong(ctx.startTime);
-            }
-            if (ctx.endTime > 0L) {
-                sb.append(" AND time <= ?").addLong(ctx.endTime);
-            }
+        if (tightenedByRollbackDriver) {
+            return;
         }
-
-        // 6. Rollback state
-        if (ctx.rollbackState != null && ctx.rollbackState != LookupRollbackState.ANY && !isDrivenByRollbackState(baseTable, ctx)) {
-            boolean hasRollbackColumn = !ctx.usernameLookup && !ctx.messageLookup && !ctx.sessionLookup;
-            sb.append(" AND ");
-            if (hasRollbackColumn) {
-                appendRollbackStatePredicate(sb, baseTable, "", ctx.rollbackState, ctx.actionList.contains(LookupActions.ITEM), ctx.prefix, ctx.type);
-            }
-            else {
-                sb.append("1=0");
-            }
+        if (ctx.startTime > 0L) {
+            sb.append(" AND time > ?").addLong(ctx.startTime);
         }
+        if (ctx.endTime > 0L) {
+            sb.append(" AND time <= ?").addLong(ctx.endTime);
+        }
+    }
 
-        // 7. Sign action predicate
+    private static void appendRollbackColumnPredicate(SqlBuilder sb, String baseTable, FilterContext ctx) {
+        if (ctx.rollbackState == null || ctx.rollbackState == LookupRollbackState.ANY
+                || isDrivenByRollbackState(baseTable, ctx)) {
+            return;
+        }
+        boolean hasRollbackColumn = !ctx.usernameLookup && !ctx.messageLookup && !ctx.sessionLookup;
+        sb.append(" AND ");
+        if (hasRollbackColumn) {
+            appendRollbackStatePredicate(sb, baseTable, "", ctx.rollbackState,
+                    ctx.actionList.contains(LookupActions.ITEM), ctx.prefix, ctx.type);
+        }
+        else {
+            sb.append("1=0");
+        }
+    }
+
+    private static void appendSignTypeAndMessagePredicates(SqlBuilder sb, String baseTable, FilterContext ctx,
+            LateralKeyMode lateralKeyMode) {
         if (ctx.signLookup && "sign".equals(baseTable)) {
             sb.append(" AND ");
             sb.appendIntList("action", new int[] { SignActions.PLACE, SignActions.EDIT }, false, ctx.type);
-            if (ctx.lookup) sb.append(" AND ").append(SignLookupText.HAS_VISIBLE_TEXT);
+            if (ctx.lookup) {
+                sb.append(" AND ").append(SignLookupText.HAS_VISIBLE_TEXT);
+            }
         }
+        appendTableTypePredicate(sb, baseTable, ctx, lateralKeyMode == LateralKeyMode.TYPE);
+        if ("chat".equals(baseTable) || "command".equals(baseTable) || "sign".equals(baseTable)) {
+            appendMessageFiltersToBuilder(sb, ctx.messageFilters, baseTable, ctx.type);
+        }
+    }
 
-        // 8. Type / material / entity predicates
-        boolean typeBoundByLateral = lateralKeyMode == LateralKeyMode.TYPE;
+    private static void appendTableTypePredicate(SqlBuilder sb, String baseTable, FilterContext ctx,
+            boolean typeBoundByLateral) {
         if ("block".equals(baseTable)) {
             appendBlockTypePredicate(sb, ctx, typeBoundByLateral);
         }
-        else if ("container".equals(baseTable) || "entity_container".equals(baseTable) || "item".equals(baseTable)) {
-            appendSourceTypePredicate(sb, ctx.restrictTypes, ctx.includeBlockArr, ctx.excludeBlockArr, ctx.hasExcludeMaterial, ctx.type, typeBoundByLateral);
+        else if (isMaterialTypedTable(baseTable)) {
+            appendSourceTypePredicate(sb, ctx.restrictTypes, ctx.includeBlockArr, ctx.excludeBlockArr,
+                    ctx.hasExcludeMaterial, ctx.type, typeBoundByLateral);
         }
         else if ("entity_interaction".equals(baseTable)) {
-            appendSourceTypePredicate(sb, ctx.restrictTypes, ctx.includeEntityArr, ctx.excludeEntityArr, ctx.hasExcludeEntity, ctx.type, false);
+            appendSourceTypePredicate(sb, ctx.restrictTypes, ctx.includeEntityArr, ctx.excludeEntityArr,
+                    ctx.hasExcludeEntity, ctx.type, false);
         }
         else if (ctx.restrictTypes && (ctx.lookup || !"sign".equals(baseTable))) {
             sb.append(" AND 1=0");
         }
+    }
 
-        // 9. Message filters
-        if ("chat".equals(baseTable) || "command".equals(baseTable) || "sign".equals(baseTable)) {
-            appendMessageFiltersToBuilder(sb, ctx.messageFilters, baseTable, ctx.type);
-        }
-
+    private static boolean isMaterialTypedTable(String baseTable) {
+        return "container".equals(baseTable) || "entity_container".equals(baseTable) || "item".equals(baseTable);
     }
 
     static void appendOriginalLocation(SqlBuilder sb, String baseTable, FilterContext ctx) {
@@ -535,6 +582,12 @@ final class LookupPredicates {
         if (radius == null) {
             return true;
         }
+        return matchesEntitySpawnXz(row, radius, currentEntityRadius)
+                && matchesEntitySpawnY(row, radius, currentEntityRadius);
+    }
+
+    private static boolean matchesEntitySpawnXz(EntityLookupContext.Row row, Integer[] radius,
+            boolean currentEntityRadius) {
         Double rx = row.getX();
         Double rz = row.getZ();
         if (rx == null || rz == null) {
@@ -552,20 +605,20 @@ final class LookupPredicates {
         }
         double x = rx.doubleValue();
         double z = rz.doubleValue();
-        if (x < entityMinX || x >= entityMaxX || z < entityMinZ || z >= entityMaxZ) {
+        return !(x < entityMinX || x >= entityMaxX || z < entityMinZ || z >= entityMaxZ);
+    }
+
+    private static boolean matchesEntitySpawnY(EntityLookupContext.Row row, Integer[] radius,
+            boolean currentEntityRadius) {
+        if (currentEntityRadius || radius[3] == null || radius[4] == null) {
+            return true;
+        }
+        Double ry = row.getY();
+        if (ry == null) {
             return false;
         }
-        if (!currentEntityRadius && radius[3] != null && radius[4] != null) {
-            Double ry = row.getY();
-            if (ry == null) {
-                return false;
-            }
-            double y = ry.doubleValue();
-            if (y < radius[3].intValue() || y >= (long) radius[4].intValue() + 1L) {
-                return false;
-            }
-        }
-        return true;
+        double y = ry.doubleValue();
+        return !(y < radius[3].intValue() || y >= (long) radius[4].intValue() + 1L);
     }
 
     static ResolvedEntitySpawns resolveEntitySpawns(Connection connection, TablePrefix prefix, DatabaseType type,
@@ -654,12 +707,7 @@ final class LookupPredicates {
             sb.appendIntList("action", actions, false, type);
             return;
         }
-        List<Integer> nonEntity = new ArrayList<>();
-        for (int act : actions) {
-            if (act != LookupActions.ENTITY_KILL && act != LookupActions.ENTITY_SPAWN) {
-                nonEntity.add(act);
-            }
-        }
+        int[] nonEntity = collectNonEntityActions(actions);
         int[] placedEntityTypes = placedEntityTypeIdArray();
         boolean includePlacedSpawn = entityActionFilter.includesPlacedSpawn(actionList, false);
         boolean includeSpawnedEntity = entityActionFilter.includesSpawnedEntity(actionList, false);
@@ -668,14 +716,14 @@ final class LookupPredicates {
 
         boolean hasSpawn = includePlacedSpawn || includeSpawnedEntity;
         boolean hasKill = includeVehicleKill || includeKilledEntity;
-        if (nonEntity.isEmpty() && !hasSpawn && !hasKill) {
+        if (nonEntity.length == 0 && !hasSpawn && !hasKill) {
             sb.append("action = ?").addInt(-1);
             return;
         }
         sb.append('(');
         boolean first = true;
-        if (!nonEntity.isEmpty()) {
-            sb.appendIntList("action", toIntArray(nonEntity), false, type);
+        if (nonEntity.length > 0) {
+            sb.appendIntList("action", nonEntity, false, type);
             first = false;
         }
         if (hasSpawn) {
@@ -692,6 +740,16 @@ final class LookupPredicates {
             appendEntityActionClause(sb, LookupActions.ENTITY_KILL, includeVehicleKill, includeKilledEntity, placedEntityTypes, type);
         }
         sb.append(')');
+    }
+
+    private static int[] collectNonEntityActions(int[] actions) {
+        List<Integer> nonEntity = new ArrayList<>();
+        for (int act : actions) {
+            if (act != LookupActions.ENTITY_KILL && act != LookupActions.ENTITY_SPAWN) {
+                nonEntity.add(Integer.valueOf(act));
+            }
+        }
+        return toIntArray(nonEntity);
     }
 
     static void appendEntityActionClause(SqlBuilder sb, int action, boolean includePlaced, boolean includeOther,
@@ -729,60 +787,73 @@ final class LookupPredicates {
     private static void appendBlockTypePredicate(SqlBuilder sb, FilterContext ctx, boolean typeAlreadyBoundByLateral) {
         int[] entityActions = new int[] { LookupActions.ENTITY_KILL, LookupActions.ENTITY_SPAWN };
         if (ctx.restrictTypes) {
-            if (ctx.includeBlockArr.length == 0 && ctx.includeEntityArr.length == 0) {
-                sb.append(" AND 1=0");
-            }
-            else if (typeAlreadyBoundByLateral) {
-                if (ctx.includeBlockArr.length > 0 && ctx.includeEntityArr.length == 0) {
-                    sb.append(" AND ");
-                    sb.appendIntList("action", entityActions, true, ctx.type);
-                }
-                else if (ctx.includeEntityArr.length > 0 && ctx.includeBlockArr.length == 0) {
-                    sb.append(" AND ");
-                    sb.appendIntList("action", entityActions, false, ctx.type);
-                }
-                else {
-                    sb.append(" AND ((");
-                    sb.appendIntList("action", entityActions, true, ctx.type);
-                    sb.append(" AND ");
-                    sb.appendIntList("type", ctx.includeBlockArr, false, ctx.type);
-                    sb.append(") OR (");
-                    sb.appendIntList("action", entityActions, false, ctx.type);
-                    sb.append(" AND ");
-                    sb.appendIntList("type", ctx.includeEntityArr, false, ctx.type);
-                    sb.append("))");
-                }
-            }
-            else {
-                sb.append(" AND ");
-                if (ctx.includeBlockArr.length > 0 && ctx.includeEntityArr.length > 0) {
-                    int[] unionTypes = unionIntArrays(ctx.includeBlockArr, ctx.includeEntityArr);
-                    sb.appendIntList("type", unionTypes, false, ctx.type);
-                    sb.append(" AND ");
-                }
-                sb.append('(');
-                boolean first = true;
-                if (ctx.includeBlockArr.length > 0) {
-                    sb.append('(');
-                    sb.appendIntList("action", entityActions, true, ctx.type);
-                    sb.append(" AND ");
-                    sb.appendIntList("type", ctx.includeBlockArr, false, ctx.type);
-                    sb.append(')');
-                    first = false;
-                }
-                if (ctx.includeEntityArr.length > 0) {
-                    if (!first) {
-                        sb.append(" OR ");
-                    }
-                    sb.append('(');
-                    sb.appendIntList("action", entityActions, false, ctx.type);
-                    sb.append(" AND ");
-                    sb.appendIntList("type", ctx.includeEntityArr, false, ctx.type);
-                    sb.append(')');
-                }
-                sb.append(')');
-            }
+            appendBlockTypeIncludePredicate(sb, ctx, entityActions, typeAlreadyBoundByLateral);
         }
+        appendBlockTypeExcludePredicates(sb, ctx, entityActions);
+    }
+
+    private static void appendBlockTypeIncludePredicate(SqlBuilder sb, FilterContext ctx, int[] entityActions,
+            boolean typeAlreadyBoundByLateral) {
+        if (ctx.includeBlockArr.length == 0 && ctx.includeEntityArr.length == 0) {
+            sb.append(" AND 1=0");
+            return;
+        }
+        if (typeAlreadyBoundByLateral) {
+            appendLateralBoundBlockTypeInclude(sb, ctx, entityActions);
+            return;
+        }
+        sb.append(" AND ");
+        if (ctx.includeBlockArr.length > 0 && ctx.includeEntityArr.length > 0) {
+            int[] unionTypes = unionIntArrays(ctx.includeBlockArr, ctx.includeEntityArr);
+            sb.appendIntList("type", unionTypes, false, ctx.type);
+            sb.append(" AND ");
+        }
+        sb.append('(');
+        boolean first = true;
+        if (ctx.includeBlockArr.length > 0) {
+            sb.append('(');
+            sb.appendIntList("action", entityActions, true, ctx.type);
+            sb.append(" AND ");
+            sb.appendIntList("type", ctx.includeBlockArr, false, ctx.type);
+            sb.append(')');
+            first = false;
+        }
+        if (ctx.includeEntityArr.length > 0) {
+            if (!first) {
+                sb.append(" OR ");
+            }
+            sb.append('(');
+            sb.appendIntList("action", entityActions, false, ctx.type);
+            sb.append(" AND ");
+            sb.appendIntList("type", ctx.includeEntityArr, false, ctx.type);
+            sb.append(')');
+        }
+        sb.append(')');
+    }
+
+    private static void appendLateralBoundBlockTypeInclude(SqlBuilder sb, FilterContext ctx, int[] entityActions) {
+        if (ctx.includeBlockArr.length > 0 && ctx.includeEntityArr.length == 0) {
+            sb.append(" AND ");
+            sb.appendIntList("action", entityActions, true, ctx.type);
+        }
+        else if (ctx.includeEntityArr.length > 0 && ctx.includeBlockArr.length == 0) {
+            sb.append(" AND ");
+            sb.appendIntList("action", entityActions, false, ctx.type);
+        }
+        else {
+            sb.append(" AND ((");
+            sb.appendIntList("action", entityActions, true, ctx.type);
+            sb.append(" AND ");
+            sb.appendIntList("type", ctx.includeBlockArr, false, ctx.type);
+            sb.append(") OR (");
+            sb.appendIntList("action", entityActions, false, ctx.type);
+            sb.append(" AND ");
+            sb.appendIntList("type", ctx.includeEntityArr, false, ctx.type);
+            sb.append("))");
+        }
+    }
+
+    private static void appendBlockTypeExcludePredicates(SqlBuilder sb, FilterContext ctx, int[] entityActions) {
         if (ctx.excludeBlockArr.length > 0) {
             sb.append(" AND (");
             sb.appendIntList("action", entityActions, false, ctx.type);

@@ -1,11 +1,13 @@
 package net.coreprotect.command;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Supplier;
 
 import org.bukkit.Bukkit;
@@ -44,6 +46,7 @@ import net.coreprotect.model.lookup.LookupOutputMode;
 import net.coreprotect.model.lookup.LookupSession;
 import net.coreprotect.model.lookup.LookupSessionStore;
 import net.coreprotect.model.lookup.PageRequest;
+import net.coreprotect.model.lookup.RowAmountRange;
 import net.coreprotect.model.lookup.StandardLookupRequest;
 import net.coreprotect.model.lookup.LookupRollbackState;
 import net.coreprotect.services.CoreProtectRuntime;
@@ -66,6 +69,64 @@ public class LookupCommand {
             LookupActions.SESSION, "coreprotect.lookup.session",
             LookupActions.USERNAME, "coreprotect.lookup.username",
             LookupActions.SIGN, "coreprotect.lookup.sign");
+    private static final Set<Integer> TEXT_OR_SESSION_ACTIONS = Set.of(
+            LookupActions.CHAT,
+            LookupActions.COMMAND,
+            LookupActions.SESSION,
+            LookupActions.USERNAME,
+            LookupActions.SIGN);
+    private static final Set<Integer> ROLLBACK_STATE_INCOMPATIBLE_ACTIONS = Set.of(
+            LookupActions.CHAT,
+            LookupActions.COMMAND,
+            LookupActions.SESSION,
+            LookupActions.USERNAME);
+    private static final Set<Integer> CONTAINER_USER_INCOMPATIBLE_ACTIONS = Set.of(
+            LookupActions.CHAT,
+            LookupActions.COMMAND,
+            LookupActions.SESSION,
+            LookupActions.USERNAME,
+            LookupActions.SIGN,
+            LookupActions.ITEM);
+
+    private static final class LookupParseContext {
+        String[] args;
+        int rawArgCount;
+        MessageFilterParser.ParseResult messageFilterResult;
+        List<String> argFilters;
+        RowAmountRange amountRange;
+        TimeParser.ParsedTime requestedTime;
+        String worldFilterName;
+        int argWid;
+        String pendingWorldName;
+        Location location;
+        List<String> argUsers;
+        Integer[] argRadius;
+        List<Integer> argAction;
+        EntityActionFilter argEntityActionFilter;
+        List<Object> argBlocks;
+        Map<Object, Boolean> argExclude;
+        List<String> argExcludeUsers;
+        long startTime;
+        long endTime;
+        PageRequest filteredPage;
+        LookupOutputMode outputMode;
+        LookupRollbackState rollbackState;
+        boolean worldedit;
+        boolean forceglobal;
+        boolean pageLookup;
+        boolean nearCommand;
+        boolean customNearScope;
+        boolean implicitNearBlocks;
+        int rows;
+        int requestedPage;
+    }
+
+    private static final class LookupCoordinates {
+        int x;
+        int y;
+        int z;
+        int wid;
+    }
 
     protected static void runPage(CommandSender player, Command command, String label, boolean permission, String[] subArgs) {
         String[] safeSubArgs = subArgs == null ? new String[0] : subArgs;
@@ -82,11 +143,7 @@ public class LookupCommand {
     public static void runCommand(CommandSender player, Command command, String label, boolean permission, String[] args) {
         String safeLabel = resolveLabel(label, command);
         if (args == null || args.length == 0) {
-            if (!permission) {
-                sendNoPermission(player);
-                return;
-            }
-            sendLookupUsage(player, safeLabel);
+            handleEmptyLookupArgs(player, safeLabel, permission);
             return;
         }
         int resultc = args.length;
@@ -99,366 +156,567 @@ public class LookupCommand {
             sendNoPermission(player);
             return;
         }
+        LookupParseContext ctx = parseLookupContext(player, safeLabel, args, resultc);
+        if (ctx == null) {
+            return;
+        }
+        if (!validateLookupExecution(player, safeLabel, ctx)) {
+            return;
+        }
+        dispatchParsedLookup(player, command, safeLabel, permission, ctx);
+    }
+
+    private static void handleEmptyLookupArgs(CommandSender player, String safeLabel, boolean permission) {
+        if (!permission) {
+            sendNoPermission(player);
+            return;
+        }
+        sendLookupUsage(player, safeLabel);
+    }
+
+    private static LookupParseContext parseLookupContext(CommandSender player, String safeLabel, String[] rawArgs, int resultc) {
+        if (!checkLookupPayloadBounds(player, rawArgs)) {
+            return null;
+        }
+        LookupParseContext ctx = new LookupParseContext();
+        ctx.rawArgCount = resultc;
+        ctx.messageFilterResult = CommandParser.parseMessageFilters(rawArgs);
+        ctx.argFilters = ctx.messageFilterResult.getFilters();
+        if (!extractCountRangeArgs(player, ctx.messageFilterResult.getArguments(), ctx)) {
+            return null;
+        }
+        if (!validateLookupRawSyntaxAndTime(player, ctx)) {
+            return null;
+        }
+        resolveLookupWorldFilter(ctx);
+        if (!populateParsedLookupFields(player, safeLabel, ctx)) {
+            return null;
+        }
+        return ctx;
+    }
+
+    private static boolean checkLookupPayloadBounds(CommandSender player, String[] args) {
         // H5: Reject oversized command payloads and user-list bombs early.
         if (ParserUtils.isCommandLengthExceeded(args)) {
             Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.COMMAND_TOO_LONG, Integer.toString(ParserUtils.MAX_COMMAND_TOTAL_LENGTH)));
-            return;
+            return false;
         }
         if (UserParser.exceedsUserLimit(args)) {
             Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.USER_LIMIT_EXCEEDED, Integer.toString(UserParser.MAX_USERS)));
-            return;
+            return false;
         }
-        MessageFilterParser.ParseResult messageFilterResult = CommandParser.parseMessageFilters(args);
-        args = messageFilterResult.getArguments();
-        List<String> argFilters = messageFilterResult.getFilters();
-        net.coreprotect.model.lookup.RowAmountRange amountRange = null;
-        List<String> remaining = new java.util.ArrayList<>();
-        for (String arg : args) {
+        return true;
+    }
+
+    private static boolean extractCountRangeArgs(CommandSender player, String[] filterStrippedArgs, LookupParseContext ctx) {
+        List<String> remaining = new ArrayList<>();
+        for (String arg : filterStrippedArgs) {
             String token = ParserUtils.normalize(arg);
             // The existing c:x,z and c:x,y,z coordinate syntax remains unchanged.
-            if (token.startsWith("count:") || (token.startsWith("c:") && token.length() > 2 && !token.contains(","))) {
-                try {
-                    if (amountRange != null) throw new IllegalArgumentException();
-                    amountRange = net.coreprotect.model.lookup.RowAmountRange.parse(token.substring(token.indexOf(':') + 1));
-                }
-                catch (IllegalArgumentException invalid) {
-                    Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, arg));
-                    return;
+            if (isCountRangeToken(token)) {
+                if (!applyCountRangeToken(player, arg, token, ctx)) {
+                    return false;
                 }
             }
-            else remaining.add(arg);
+            else {
+                remaining.add(arg);
+            }
         }
-        args = remaining.toArray(String[]::new);
-        String unknownArgument = CommandParser.findUnknownKeyValueArgument(args, true, true);
+        ctx.args = remaining.toArray(String[]::new);
+        return true;
+    }
+
+    private static boolean isCountRangeToken(String token) {
+        return token.startsWith("count:") || (token.startsWith("c:") && token.length() > 2 && !token.contains(","));
+    }
+
+    private static boolean applyCountRangeToken(CommandSender player, String rawArg, String token, LookupParseContext ctx) {
+        try {
+            if (ctx.amountRange != null) {
+                throw new IllegalArgumentException("Duplicate count range");
+            }
+            ctx.amountRange = RowAmountRange.parse(token.substring(token.indexOf(':') + 1));
+            return true;
+        }
+        catch (IllegalArgumentException invalid) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, rawArg));
+            return false;
+        }
+    }
+
+    private static boolean validateLookupRawSyntaxAndTime(CommandSender player, LookupParseContext ctx) {
+        String unknownArgument = CommandParser.findUnknownKeyValueArgument(ctx.args, true, true);
         if (unknownArgument != null) {
             Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, unknownArgument));
-            return;
+            return false;
         }
-        if (!CommandParser.validateCoordinates(player, args)) {
-            return;
+        if (!CommandParser.validateCoordinates(player, ctx.args)) {
+            return false;
         }
-        TimeParser.ParsedTime requestedTime = TimeParser.parseDurationArguments(args);
-        if (requestedTime.invalidArgument() != null) {
-            if (requestedTime.isInvalidTimeRange()) {
-                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_TIME_RANGE, Phrase.build(Phrase.TIME_RANGE_EXAMPLE)));
-            }
-            else {
-                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, requestedTime.invalidArgument()));
-            }
-            return;
+        ctx.requestedTime = TimeParser.parseDurationArguments(ctx.args);
+        if (ctx.requestedTime.invalidArgument() != null) {
+            sendInvalidLookupTime(player, ctx.requestedTime);
+            return false;
         }
-        String worldFilterName = WorldParser.parseWorldFilterName(args, true);
-        int argWid = 0;
-        String pendingWorldName = null;
-        if (worldFilterName != null && !worldFilterName.isEmpty()) {
-            argWid = ConfigHandler.worlds.getOrDefault(worldFilterName, -1);
-            if (argWid <= 0 && (!CoreProtectRuntime.hasBoundActiveRuntime() || CoreProtectRuntime.active().isReadyForCommand())) {
-                argWid = WorldUtils.matchWorld("#" + worldFilterName);
-                if (argWid <= 0) {
-                    pendingWorldName = worldFilterName;
-                }
-            }
-        }
-        Location lo = LocationParser.parseLocation(player, args, argWid);
-        // List<String> arg_uuids = new ArrayList<String>();
-        List<String> argUsers = CommandParser.parseUsers(args);
-        Integer[] argRadius = CommandParser.parseRadius(args, player, lo);
-        ActionParser.ParseResult actionResult = CommandParser.parseActions(args, true);
-        String incompatibleAction = actionResult.getIncompatibleAction();
-        if (incompatibleAction != null) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INCOMPATIBLE_ACTION, "a:" + incompatibleAction));
-            return;
-        }
-        List<Integer> argAction = actionResult.getActions();
-        EntityActionFilter argEntityActionFilter = actionResult.getEntityActionFilter();
-        List<Object> argBlocks = CommandParser.parseRestricted(player, args, argAction);
-        Map<Object, Boolean> argExclude = CommandParser.parseExcluded(player, args, argAction);
-        List<String> argExcludeUsers = CommandParser.parseExcludedUsers(player, args);
-        long[] argTime = requestedTime.sortedSeconds();
-        long startTime = argTime[0];
-        long endTime = argTime[1];
-        PageRequest filteredPage = PageRequest.extractFilteredPage(args.length > 1 ? Arrays.asList(args).subList(1, args.length) : Collections.emptyList());
-        if (filteredPage == null) {
-            sendPageUsage(player, safeLabel);
-            return;
-        }
-        int parseRows = filteredPage.rows;
-        boolean summary = CommandParser.parseSummary(args);
-        LookupOutputMode outputMode = summary ? LookupOutputMode.SUMMARY
-                : CommandParser.parseCount(args) ? LookupOutputMode.COUNT : LookupOutputMode.DETAIL;
-        RollbackStateParser.ParseResult rollbackStateResult = CommandParser.parseRollbackState(args);
-        LookupRollbackState rollbackState = rollbackStateResult.getState();
-        boolean worldedit = CommandParser.parseWorldEdit(args);
-        boolean forceglobal = worldFilterName != null || CommandParser.parseForceGlobal(args);
+        return true;
+    }
 
-        if (argBlocks == null || argExclude == null || argExcludeUsers == null) {
+    private static void sendInvalidLookupTime(CommandSender player, TimeParser.ParsedTime requestedTime) {
+        if (requestedTime.isInvalidTimeRange()) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_TIME_RANGE, Phrase.build(Phrase.TIME_RANGE_EXAMPLE)));
             return;
         }
+        Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, requestedTime.invalidArgument()));
+    }
 
-        if (rollbackStateResult.isConflicting()) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, "#rolledback + #restored"));
+    private static void resolveLookupWorldFilter(LookupParseContext ctx) {
+        ctx.worldFilterName = WorldParser.parseWorldFilterName(ctx.args, true);
+        if (isNullOrEmpty(ctx.worldFilterName)) {
             return;
         }
-
-        if (!CommandParser.validateTargetCombination(player, argBlocks, argExclude.keySet(), argAction, argEntityActionFilter, true)) {
-            return;
-        }
-
-        if ("".equals(worldFilterName)) {
-            Chat.sendMessage(player, new ChatMessage(Phrase.build(Phrase.WORLD_NOT_FOUND, worldFilterName)).build());
-            return;
-        }
-
-        boolean pageLookup = isTextOrSessionLookup(argAction);
-
-        if (!checkMaintenance(player)) {
-            return;
-        }
-        if (resultc < 2) {
-            sendLookupUsage(player, safeLabel);
-            return;
-        }
-        if (argAction.contains(-1)) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_ACTION));
-            return;
-        }
-        if (rollbackState != LookupRollbackState.ANY && (argAction.contains(LookupActions.CHAT) || argAction.contains(LookupActions.COMMAND) || argAction.contains(LookupActions.SESSION) || argAction.contains(LookupActions.USERNAME))) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INCOMPATIBLE_ACTION, rollbackState == LookupRollbackState.ROLLED_BACK ? "#rolledback" : "#restored"));
-            return;
-        }
-        if (messageFilterResult.isSpecified()) {
-            if (messageFilterResult.exceedsFilterLimit()) {
-                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.FILTER_LIMIT_EXCEEDED, Integer.toString(MessageFilterParser.MAX_FILTER_COUNT), Integer.toString(MessageFilterParser.MAX_FILTER_LENGTH)));
-                return;
-            }
-            if (messageFilterResult.hasInvalidLength()) {
-                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MESSAGE_FILTER_TOO_SHORT, Integer.toString(MessageFilterParser.MINIMUM_FILTER_CODE_POINTS)));
-                return;
-            }
-            boolean messageLookup = !argAction.isEmpty() && argAction.stream().allMatch(action -> action == LookupActions.CHAT || action == LookupActions.COMMAND);
-            boolean signLookup = !argAction.isEmpty() && argAction.stream().allMatch(action -> action == LookupActions.SIGN);
-            if (!messageLookup && !signLookup) {
-                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INCOMPATIBLE_ACTION, "f:<filter>"));
-                return;
-            }
-        }
-        if (worldedit && argRadius == null) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_SELECTION, "WorldEdit"));
-            return;
-        }
-        if (argRadius != null && argRadius[0] == -1) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_RADIUS));
-            return;
-        }
-        if (!checkLookupThrottle(player)) {
-            return;
-        }
-        boolean nearCommand = args[0].equalsIgnoreCase("near");
-        if (nearCommand && !player.hasPermission("coreprotect.lookup.near")) {
-            sendNoPermission(player);
-            return;
-        }
-        boolean hasContainer = argUsers.contains("#container");
-        boolean customNearScope = nearCommand && (hasCoordinateFlag(args) || hasContainer
-                || worldFilterName != null || worldedit || forceglobal
-                || argRadius == null || !isExactNearDefaultRadius(lo, argRadius));
-        if (customNearScope && !player.hasPermission("coreprotect.lookup")) {
-            sendNoPermission(player);
-            return;
-        }
-        boolean boundedNear = nearCommand && !customNearScope;
-        // An empty action list is a multi-table query, not a block-only query. Keep the
-        // default useful for restricted senders without passing that wildcard to SQL.
-        boolean implicitNearBlocks = false;
-        if (!hasContainer && argAction.isEmpty() && !hasDefaultLookupPermissions(player)) {
-            if (!player.hasPermission("coreprotect.lookup.block") && (!boundedNear || player.isPermissionSet("coreprotect.lookup.block"))) {
-                sendNoPermission(player);
-                return;
-            }
-            implicitNearBlocks = boundedNear;
-            argAction.add(LookupActions.BLOCK_BREAK);
-            argAction.add(LookupActions.BLOCK_PLACE);
-        }
-        if (hasContainer && argAction.isEmpty() ? !player.hasPermission("coreprotect.lookup.block")
-                : !hasResolvedActionPermissions(player, argAction, implicitNearBlocks)) {
-            sendNoPermission(player);
-            return;
-        }
-        if (nearCommand && !hasContainer && (lo == null || lo.getWorld() == null)) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.COMMAND_PLAYERS));
-            return;
-        }
-        if (pageLookup) {
-            if (argAction.contains(LookupActions.USERNAME) && (argRadius != null || worldFilterName != null || worldedit)) {
-                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INCOMPATIBLE_ACTION, "r:"));
-                return;
-            }
-            if (argBlocks.size() > 0) {
-                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INCOMPATIBLE_ACTION, "i:"));
-                return;
-            }
-            if (argExclude.size() > 0) {
-                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INCOMPATIBLE_ACTION, "e:"));
-                return;
-            }
-        }
-
-        if (amountRange != null && (pageLookup || args[0].equalsIgnoreCase("near"))) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INCOMPATIBLE_ACTION, "count:"));
-            return;
-        }
-        if (startTime <= 0 && argRadius == null && !pageLookup && (argBlocks.size() > 0 || argUsers.size() > 0 || amountRange != null)) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_LOOKUP_TIME, Selector.FIRST));
-            return;
-        }
-
-        if (LookupActions.isInventoryLookup(argAction)) {
-            if (argUsers.size() == 0) {
-                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_ACTION_USER));
-                return;
-            }
-
-            argExclude.put(Material.FIRE, false);
-            argExclude.put(Material.WATER, false);
-            argExclude.put(Material.FARMLAND, false);
-            argExcludeUsers.add("#hopper");
-        }
-
-        int defaultRows = outputMode == LookupOutputMode.SUMMARY ? 8 : defaultLookupRows(player, lo, worldFilterName, argWid, pendingWorldName);
-        int rows = limitRows(player, parseRows > 0 ? parseRows : defaultRows);
-        int requestedPage = filteredPage.page;
-        if (exceedsDirectOffsetLimit(requestedPage, rows)) {
-            sendOffsetLimitMessage(player, rows);
-            return;
-        }
-
-        int g = 1;
-        if (argUsers.contains("#global")) {
-            if (argRadius == null) {
-                g = 0;
-            }
-        }
-
-        if (g == 1 && (pageLookup || amountRange != null || argBlocks.size() > 0 || argUsers.size() > 0 || (argUsers.size() == 0 && argRadius != null))) {
-            Integer MAX_RADIUS = Config.getGlobal().MAX_RADIUS;
-            if (argRadius != null) {
-                int radiusValue = argRadius[0];
-                if (radiusValue > MAX_RADIUS && MAX_RADIUS > 0) {
-                    Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MAXIMUM_RADIUS, MAX_RADIUS.toString(), Selector.FIRST));
-                    Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.GLOBAL_LOOKUP));
-                    return;
-                }
-            }
-
-            if (argUsers.size() == 0) {
-                argUsers.add("#global");
-            }
-            List<String> rollbackusers = argUsers;
-            int c = 0;
-            for (String ruser : rollbackusers) {
-                if (Bukkit.getServer() != null) {
-                    Player exactMatch = Bukkit.getServer().getPlayerExact(ruser);
-                    if (exactMatch != null) {
-                        rollbackusers.set(c, exactMatch.getName());
-                    }
-                }
-                c++;
-
-                if (LookupActions.isInventoryLookup(argAction)) {
-                    if (ruser.startsWith("#")) {
-                        Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_USERNAME, ruser));
-                        return;
-                    }
-                }
-            }
-
-            int x = 0;
-            int y = 0;
-            int z = 0;
-            int wid = 0;
-
-            if (lo != null) {
-                x = lo.getBlockX();
-                z = lo.getBlockZ();
-                if (lo.getWorld() != null && pendingWorldName == null) {
-                    wid = WorldUtils.getWorldId(lo.getWorld().getName());
-                }
-            }
-
-            if (rollbackusers.size() == 1 && rollbackusers.contains("#global") && argAction.contains(LookupActions.USERNAME)) {
-                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, Phrase.build(Phrase.USAGE_LOOKUP_USERNAME, "/" + safeLabel)));
-                return;
-            }
-
-            if (rollbackusers.contains("#container")) {
-                if (argAction.contains(LookupActions.CHAT) || argAction.contains(LookupActions.COMMAND) || argAction.contains(LookupActions.SESSION) || argAction.contains(LookupActions.USERNAME) || argAction.contains(LookupActions.SIGN) || argAction.contains(LookupActions.ITEM)) {
-                    Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_USERNAME, "#container"));
-                    return;
-                }
-
-                StandardLookupRequest.Scope container = containerScope(player.getName());
-                if (container != null) {
-                    if (!player.hasPermission("coreprotect.lookup.container")) {
-                        sendNoPermission(player);
-                        return;
-                    }
-                    x = container.x;
-                    y = container.y;
-                    z = container.z;
-                    wid = container.worldId;
-                    lo = container.location();
-                    if (lo == null) {
-                        lo = new Location(null, x, y, z);
-                    }
-                    argAction.add(LookupActions.INSPECT_CONTAINER);
-                    argRadius = null;
-                    argWid = 0;
-                    pendingWorldName = null;
-                }
-                else {
-                    Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_CONTAINER));
-                    return;
-                }
-            }
-
-            try {
-                long now = System.currentTimeMillis() / 1000L;
-                long timeStart = startTime > 0 ? now - startTime : 0;
-                long timeEnd = endTime > 0 ? now - endTime : 0;
-                if (amountRange != null) {
-                    argBlocks = new java.util.ArrayList<>(argBlocks);
-                    argBlocks.add(amountRange);
-                }
-                StandardLookupRequest.Filters filters = new StandardLookupRequest.Filters(rollbackusers, argBlocks, argExclude, argExcludeUsers, argAction, argEntityActionFilter, argFilters, implicitNearBlocks);
-                StandardLookupRequest.Scope scope = new StandardLookupRequest.Scope(lo, x, y, z, wid, argWid, pendingWorldName, timeStart, timeEnd, argRadius);
-                StandardLookupRequest.Origin origin = nearCommand ? StandardLookupRequest.Origin.NEAR
-                        : permission ? StandardLookupRequest.Origin.LOOKUP : StandardLookupRequest.Origin.INSPECT;
-                boolean requiresLookupPermission = origin == StandardLookupRequest.Origin.LOOKUP || customNearScope;
-                startStandardLookup(player, command, new StandardLookupRequest(filters, scope, requestedPage, rows, outputMode, rollbackState, origin, requiresLookupPermission), null);
-            }
-            catch (Exception e) {
-                ErrorReporter.report(e);
-            }
-        }
-        else {
-            // Functions.sendMessage(player, ChatColors.RED + "You did not specify a lookup radius.");
-            if (argUsers.size() == 0 && argBlocks.size() == 0 && (argWid > 0 || forceglobal)) {
-                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_LOOKUP_USER, Selector.FIRST));
-                return;
-            }
-            else if (argUsers.size() == 0 && argBlocks.size() == 0 && argRadius == null) {
-                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_LOOKUP_USER, Selector.SECOND));
-                return;
-            }
-            else {
-                sendLookupUsage(player, safeLabel);
+        ctx.argWid = ConfigHandler.worlds.getOrDefault(ctx.worldFilterName, -1);
+        if (ctx.argWid <= 0 && isRuntimeReadyForWorldMatch()) {
+            ctx.argWid = WorldUtils.matchWorld("#" + ctx.worldFilterName);
+            if (ctx.argWid <= 0) {
+                ctx.pendingWorldName = ctx.worldFilterName;
             }
         }
     }
 
+    private static boolean isRuntimeReadyForWorldMatch() {
+        return !CoreProtectRuntime.hasBoundActiveRuntime() || CoreProtectRuntime.active().isReadyForCommand();
+    }
+
+    private static boolean populateParsedLookupFields(CommandSender player, String safeLabel, LookupParseContext ctx) {
+        ctx.location = LocationParser.parseLocation(player, ctx.args, ctx.argWid);
+        ctx.argUsers = CommandParser.parseUsers(ctx.args);
+        ctx.argRadius = CommandParser.parseRadius(ctx.args, player, ctx.location);
+        ActionParser.ParseResult actionResult = CommandParser.parseActions(ctx.args, true);
+        String incompatibleAction = actionResult.getIncompatibleAction();
+        if (incompatibleAction != null) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INCOMPATIBLE_ACTION, "a:" + incompatibleAction));
+            return false;
+        }
+        ctx.argAction = actionResult.getActions();
+        ctx.argEntityActionFilter = actionResult.getEntityActionFilter();
+        ctx.argBlocks = CommandParser.parseRestricted(player, ctx.args, ctx.argAction);
+        ctx.argExclude = CommandParser.parseExcluded(player, ctx.args, ctx.argAction);
+        ctx.argExcludeUsers = CommandParser.parseExcludedUsers(player, ctx.args);
+        long[] argTime = ctx.requestedTime.sortedSeconds();
+        ctx.startTime = argTime[0];
+        ctx.endTime = argTime[1];
+        ctx.filteredPage = extractFilteredLookupPage(ctx.args);
+        if (ctx.filteredPage == null) {
+            sendPageUsage(player, safeLabel);
+            return false;
+        }
+        RollbackStateParser.ParseResult rollbackStateResult = populateLookupModifiers(ctx);
+        return validatePostParseTargets(player, ctx, rollbackStateResult);
+    }
+
+    private static PageRequest extractFilteredLookupPage(String[] args) {
+        List<String> subArgs = args.length > 1 ? Arrays.asList(args).subList(1, args.length) : Collections.emptyList();
+        return PageRequest.extractFilteredPage(subArgs);
+    }
+
+    private static RollbackStateParser.ParseResult populateLookupModifiers(LookupParseContext ctx) {
+        ctx.outputMode = resolveLookupOutputMode(ctx.args);
+        RollbackStateParser.ParseResult rollbackStateResult = CommandParser.parseRollbackState(ctx.args);
+        ctx.rollbackState = rollbackStateResult.getState();
+        ctx.worldedit = CommandParser.parseWorldEdit(ctx.args);
+        ctx.forceglobal = ctx.worldFilterName != null || CommandParser.parseForceGlobal(ctx.args);
+        ctx.pageLookup = isTextOrSessionLookup(ctx.argAction);
+        return rollbackStateResult;
+    }
+
+    private static LookupOutputMode resolveLookupOutputMode(String[] args) {
+        if (CommandParser.parseSummary(args)) {
+            return LookupOutputMode.SUMMARY;
+        }
+        return CommandParser.parseCount(args) ? LookupOutputMode.COUNT : LookupOutputMode.DETAIL;
+    }
+
+    private static boolean validatePostParseTargets(CommandSender player, LookupParseContext ctx, RollbackStateParser.ParseResult rollbackStateResult) {
+        if (ctx.argBlocks == null || ctx.argExclude == null || ctx.argExcludeUsers == null) {
+            return false;
+        }
+        if (rollbackStateResult.isConflicting()) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, "#rolledback + #restored"));
+            return false;
+        }
+        if (!CommandParser.validateTargetCombination(player, ctx.argBlocks, ctx.argExclude.keySet(), ctx.argAction, ctx.argEntityActionFilter, true)) {
+            return false;
+        }
+        if ("".equals(ctx.worldFilterName)) {
+            Chat.sendMessage(player, new ChatMessage(Phrase.build(Phrase.WORLD_NOT_FOUND, ctx.worldFilterName)).build());
+            return false;
+        }
+        return true;
+    }
+
+    private static boolean validateLookupExecution(CommandSender player, String safeLabel, LookupParseContext ctx) {
+        if (!validateLookupReadinessAndFilters(player, safeLabel, ctx)) {
+            return false;
+        }
+        if (!resolveNearAndActionPermissions(player, ctx)) {
+            return false;
+        }
+        return validateLookupConstraintsAndRows(player, ctx);
+    }
+
+    private static boolean validateLookupReadinessAndFilters(CommandSender player, String safeLabel, LookupParseContext ctx) {
+        if (!checkMaintenance(player)) {
+            return false;
+        }
+        if (ctx.rawArgCount < 2) {
+            sendLookupUsage(player, safeLabel);
+            return false;
+        }
+        if (ctx.argAction.contains(-1)) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_ACTION));
+            return false;
+        }
+        if (ctx.rollbackState != LookupRollbackState.ANY && hasAnyAction(ctx.argAction, ROLLBACK_STATE_INCOMPATIBLE_ACTIONS)) {
+            String flag = ctx.rollbackState == LookupRollbackState.ROLLED_BACK ? "#rolledback" : "#restored";
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INCOMPATIBLE_ACTION, flag));
+            return false;
+        }
+        if (ctx.messageFilterResult.isSpecified() && !validateLookupMessageFilters(player, ctx)) {
+            return false;
+        }
+        return validateRadiusAndThrottle(player, ctx);
+    }
+
+    private static boolean validateLookupMessageFilters(CommandSender player, LookupParseContext ctx) {
+        if (ctx.messageFilterResult.exceedsFilterLimit()) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(
+                    Phrase.FILTER_LIMIT_EXCEEDED,
+                    Integer.toString(MessageFilterParser.MAX_FILTER_COUNT),
+                    Integer.toString(MessageFilterParser.MAX_FILTER_LENGTH)));
+            return false;
+        }
+        if (ctx.messageFilterResult.hasInvalidLength()) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(
+                    Phrase.MESSAGE_FILTER_TOO_SHORT,
+                    Integer.toString(MessageFilterParser.MINIMUM_FILTER_CODE_POINTS)));
+            return false;
+        }
+        if (!isMessageOrSignOnlyAction(ctx.argAction)) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INCOMPATIBLE_ACTION, "f:<filter>"));
+            return false;
+        }
+        return true;
+    }
+
+    private static boolean isMessageOrSignOnlyAction(List<Integer> argAction) {
+        if (argAction.isEmpty()) {
+            return false;
+        }
+        boolean messageLookup = argAction.stream().allMatch(action -> action == LookupActions.CHAT || action == LookupActions.COMMAND);
+        boolean signLookup = argAction.stream().allMatch(action -> action == LookupActions.SIGN);
+        return messageLookup || signLookup;
+    }
+
+    private static boolean validateRadiusAndThrottle(CommandSender player, LookupParseContext ctx) {
+        if (ctx.worldedit && ctx.argRadius == null) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_SELECTION, "WorldEdit"));
+            return false;
+        }
+        if (ctx.argRadius != null && ctx.argRadius[0] == -1) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_RADIUS));
+            return false;
+        }
+        return checkLookupThrottle(player);
+    }
+
+    private static boolean resolveNearAndActionPermissions(CommandSender player, LookupParseContext ctx) {
+        ctx.nearCommand = ctx.args[0].equalsIgnoreCase("near");
+        if (ctx.nearCommand && !player.hasPermission("coreprotect.lookup.near")) {
+            sendNoPermission(player);
+            return false;
+        }
+        boolean hasContainer = ctx.argUsers.contains("#container");
+        ctx.customNearScope = ctx.nearCommand && isCustomNearScope(ctx, hasContainer);
+        if (ctx.customNearScope && !player.hasPermission("coreprotect.lookup")) {
+            sendNoPermission(player);
+            return false;
+        }
+        boolean boundedNear = ctx.nearCommand && !ctx.customNearScope;
+        if (!applyDefaultRestrictedBlockActions(player, ctx, hasContainer, boundedNear)) {
+            return false;
+        }
+        if (!hasPermittedLookupActions(player, ctx, hasContainer)) {
+            sendNoPermission(player);
+            return false;
+        }
+        if (requiresPlayerWorldForNear(ctx, hasContainer)) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.COMMAND_PLAYERS));
+            return false;
+        }
+        return true;
+    }
+
+    private static boolean isCustomNearScope(LookupParseContext ctx, boolean hasContainer) {
+        if (hasCoordinateFlag(ctx.args) || hasContainer || ctx.worldFilterName != null || ctx.worldedit || ctx.forceglobal) {
+            return true;
+        }
+        return ctx.argRadius == null || !isExactNearDefaultRadius(ctx.location, ctx.argRadius);
+    }
+
+    private static boolean applyDefaultRestrictedBlockActions(CommandSender player, LookupParseContext ctx,
+            boolean hasContainer, boolean boundedNear) {
+        // An empty action list is a multi-table query, not a block-only query. Keep the
+        // default useful for restricted senders without passing that wildcard to SQL.
+        if (hasContainer || !ctx.argAction.isEmpty() || hasDefaultLookupPermissions(player)) {
+            return true;
+        }
+        if (!player.hasPermission("coreprotect.lookup.block") && (!boundedNear || player.isPermissionSet("coreprotect.lookup.block"))) {
+            sendNoPermission(player);
+            return false;
+        }
+        ctx.implicitNearBlocks = boundedNear;
+        ctx.argAction.add(LookupActions.BLOCK_BREAK);
+        ctx.argAction.add(LookupActions.BLOCK_PLACE);
+        return true;
+    }
+
+    private static boolean hasPermittedLookupActions(CommandSender player, LookupParseContext ctx, boolean hasContainer) {
+        if (hasContainer && ctx.argAction.isEmpty()) {
+            return player.hasPermission("coreprotect.lookup.block");
+        }
+        return hasResolvedActionPermissions(player, ctx.argAction, ctx.implicitNearBlocks);
+    }
+
+    private static boolean requiresPlayerWorldForNear(LookupParseContext ctx, boolean hasContainer) {
+        return ctx.nearCommand && !hasContainer && (ctx.location == null || ctx.location.getWorld() == null);
+    }
+
+    private static boolean validateLookupConstraintsAndRows(CommandSender player, LookupParseContext ctx) {
+        if (ctx.pageLookup && !validatePageLookupConstraints(player, ctx)) {
+            return false;
+        }
+        if (ctx.amountRange != null && (ctx.pageLookup || ctx.nearCommand)) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INCOMPATIBLE_ACTION, "count:"));
+            return false;
+        }
+        if (isMissingLookupTime(ctx)) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_LOOKUP_TIME, Selector.FIRST));
+            return false;
+        }
+        if (LookupActions.isInventoryLookup(ctx.argAction) && !applyLookupInventoryExclusions(player, ctx)) {
+            return false;
+        }
+        int parseRows = ctx.filteredPage.rows;
+        int defaultRows = ctx.outputMode == LookupOutputMode.SUMMARY
+                ? 8
+                : defaultLookupRows(player, ctx.location, ctx.worldFilterName, ctx.argWid, ctx.pendingWorldName);
+        ctx.rows = limitRows(player, parseRows > 0 ? parseRows : defaultRows);
+        ctx.requestedPage = ctx.filteredPage.page;
+        if (exceedsDirectOffsetLimit(ctx.requestedPage, ctx.rows)) {
+            sendOffsetLimitMessage(player, ctx.rows);
+            return false;
+        }
+        return true;
+    }
+
+    private static boolean validatePageLookupConstraints(CommandSender player, LookupParseContext ctx) {
+        if (ctx.argAction.contains(LookupActions.USERNAME) && (ctx.argRadius != null || ctx.worldFilterName != null || ctx.worldedit)) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INCOMPATIBLE_ACTION, "r:"));
+            return false;
+        }
+        if (!ctx.argBlocks.isEmpty()) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INCOMPATIBLE_ACTION, "i:"));
+            return false;
+        }
+        if (!ctx.argExclude.isEmpty()) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INCOMPATIBLE_ACTION, "e:"));
+            return false;
+        }
+        return true;
+    }
+
+    private static boolean isMissingLookupTime(LookupParseContext ctx) {
+        if (ctx.startTime > 0 || ctx.argRadius != null || ctx.pageLookup) {
+            return false;
+        }
+        return !ctx.argBlocks.isEmpty() || !ctx.argUsers.isEmpty() || ctx.amountRange != null;
+    }
+
+    private static boolean applyLookupInventoryExclusions(CommandSender player, LookupParseContext ctx) {
+        if (ctx.argUsers.isEmpty()) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_ACTION_USER));
+            return false;
+        }
+        ctx.argExclude.put(Material.FIRE, false);
+        ctx.argExclude.put(Material.WATER, false);
+        ctx.argExclude.put(Material.FARMLAND, false);
+        ctx.argExcludeUsers.add("#hopper");
+        return true;
+    }
+
+    private static void dispatchParsedLookup(CommandSender player, Command command, String safeLabel, boolean permission, LookupParseContext ctx) {
+        boolean globalWithoutRadius = ctx.argUsers.contains("#global") && ctx.argRadius == null;
+        if (globalWithoutRadius || !hasExecutableLookupTarget(ctx)) {
+            sendMissingLookupParameter(player, safeLabel, ctx);
+            return;
+        }
+        if (!validateMaxLookupRadius(player, ctx.argRadius)) {
+            return;
+        }
+        if (ctx.argUsers.isEmpty()) {
+            ctx.argUsers.add("#global");
+        }
+        if (!normalizeAndValidateLookupUsers(player, safeLabel, ctx)) {
+            return;
+        }
+        LookupCoordinates coords = resolveLookupCoordinates(player, ctx);
+        if (coords == null) {
+            return;
+        }
+        launchStandardLookupRequest(player, command, permission, ctx, coords);
+    }
+
+    private static boolean hasExecutableLookupTarget(LookupParseContext ctx) {
+        return ctx.pageLookup || ctx.amountRange != null || !ctx.argBlocks.isEmpty() || !ctx.argUsers.isEmpty() || ctx.argRadius != null;
+    }
+
+    private static boolean validateMaxLookupRadius(CommandSender player, Integer[] argRadius) {
+        Integer maxRadius = Config.getGlobal().MAX_RADIUS;
+        if (argRadius != null && maxRadius > 0 && argRadius[0] > maxRadius) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MAXIMUM_RADIUS, maxRadius.toString(), Selector.FIRST));
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.GLOBAL_LOOKUP));
+            return false;
+        }
+        return true;
+    }
+
+    private static boolean normalizeAndValidateLookupUsers(CommandSender player, String safeLabel, LookupParseContext ctx) {
+        boolean inventoryLookup = LookupActions.isInventoryLookup(ctx.argAction);
+        for (int index = 0; index < ctx.argUsers.size(); index++) {
+            String ruser = normalizeExactOnlineName(ctx.argUsers.get(index));
+            ctx.argUsers.set(index, ruser);
+            if (inventoryLookup && ruser.startsWith("#")) {
+                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_USERNAME, ruser));
+                return false;
+            }
+        }
+        if (ctx.argUsers.size() == 1 && ctx.argUsers.contains("#global") && ctx.argAction.contains(LookupActions.USERNAME)) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(
+                    Phrase.MISSING_PARAMETERS, Phrase.build(Phrase.USAGE_LOOKUP_USERNAME, "/" + safeLabel)));
+            return false;
+        }
+        return true;
+    }
+
+    private static String normalizeExactOnlineName(String username) {
+        if (Bukkit.getServer() == null) {
+            return username;
+        }
+        Player exactMatch = Bukkit.getServer().getPlayerExact(username);
+        return exactMatch != null ? exactMatch.getName() : username;
+    }
+
+    private static LookupCoordinates resolveLookupCoordinates(CommandSender player, LookupParseContext ctx) {
+        LookupCoordinates coords = new LookupCoordinates();
+        if (ctx.location != null) {
+            coords.x = ctx.location.getBlockX();
+            coords.z = ctx.location.getBlockZ();
+            if (ctx.location.getWorld() != null && ctx.pendingWorldName == null) {
+                coords.wid = WorldUtils.getWorldId(ctx.location.getWorld().getName());
+            }
+        }
+        if (ctx.argUsers.contains("#container") && !applyContainerLookupScope(player, ctx, coords)) {
+            return null;
+        }
+        return coords;
+    }
+
+    private static boolean applyContainerLookupScope(CommandSender player, LookupParseContext ctx, LookupCoordinates coords) {
+        if (hasAnyAction(ctx.argAction, CONTAINER_USER_INCOMPATIBLE_ACTIONS)) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_USERNAME, "#container"));
+            return false;
+        }
+        StandardLookupRequest.Scope container = containerScope(player.getName());
+        if (container == null) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_CONTAINER));
+            return false;
+        }
+        if (!player.hasPermission("coreprotect.lookup.container")) {
+            sendNoPermission(player);
+            return false;
+        }
+        coords.x = container.x;
+        coords.y = container.y;
+        coords.z = container.z;
+        coords.wid = container.worldId;
+        Location containerLocation = container.location();
+        ctx.location = containerLocation != null ? containerLocation : new Location(null, coords.x, coords.y, coords.z);
+        ctx.argAction.add(LookupActions.INSPECT_CONTAINER);
+        ctx.argRadius = null;
+        ctx.argWid = 0;
+        ctx.pendingWorldName = null;
+        return true;
+    }
+
+    private static void launchStandardLookupRequest(CommandSender player, Command command, boolean permission,
+            LookupParseContext ctx, LookupCoordinates coords) {
+        try {
+            long now = System.currentTimeMillis() / 1000L;
+            long timeStart = ctx.startTime > 0 ? now - ctx.startTime : 0;
+            long timeEnd = ctx.endTime > 0 ? now - ctx.endTime : 0;
+            List<Object> blocks = ctx.argBlocks;
+            if (ctx.amountRange != null) {
+                blocks = new ArrayList<>(blocks);
+                blocks.add(ctx.amountRange);
+            }
+            StandardLookupRequest.Filters filters = new StandardLookupRequest.Filters(
+                    ctx.argUsers, blocks, ctx.argExclude, ctx.argExcludeUsers,
+                    ctx.argAction, ctx.argEntityActionFilter, ctx.argFilters, ctx.implicitNearBlocks);
+            StandardLookupRequest.Scope scope = new StandardLookupRequest.Scope(
+                    ctx.location, coords.x, coords.y, coords.z, coords.wid,
+                    ctx.argWid, ctx.pendingWorldName, timeStart, timeEnd, ctx.argRadius);
+            StandardLookupRequest.Origin origin = resolveLookupOrigin(ctx.nearCommand, permission);
+            boolean requiresLookupPermission = origin == StandardLookupRequest.Origin.LOOKUP || ctx.customNearScope;
+            startStandardLookup(player, command, new StandardLookupRequest(
+                    filters, scope, ctx.requestedPage, ctx.rows, ctx.outputMode, ctx.rollbackState, origin, requiresLookupPermission), null);
+        }
+        catch (Exception e) {
+            ErrorReporter.report(e);
+        }
+    }
+
+    private static StandardLookupRequest.Origin resolveLookupOrigin(boolean nearCommand, boolean permission) {
+        if (nearCommand) {
+            return StandardLookupRequest.Origin.NEAR;
+        }
+        return permission ? StandardLookupRequest.Origin.LOOKUP : StandardLookupRequest.Origin.INSPECT;
+    }
+
+    private static void sendMissingLookupParameter(CommandSender player, String safeLabel, LookupParseContext ctx) {
+        if (ctx.argUsers.isEmpty() && ctx.argBlocks.isEmpty()) {
+            if (ctx.argWid > 0 || ctx.forceglobal) {
+                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_LOOKUP_USER, Selector.FIRST));
+                return;
+            }
+            if (ctx.argRadius == null) {
+                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_LOOKUP_USER, Selector.SECOND));
+                return;
+            }
+        }
+        sendLookupUsage(player, safeLabel);
+    }
+
+    private static boolean hasAnyAction(List<Integer> actions, Set<Integer> candidates) {
+        for (Integer action : actions) {
+            if (action != null && candidates.contains(action)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static boolean isTextOrSessionLookup(List<Integer> actions) {
-        return actions.contains(LookupActions.CHAT) || actions.contains(LookupActions.COMMAND)
-                || actions.contains(LookupActions.SESSION) || actions.contains(LookupActions.USERNAME) || actions.contains(LookupActions.SIGN);
+        return hasAnyAction(actions, TEXT_OR_SESSION_ACTIONS);
     }
 
     private static boolean hasDefaultLookupPermissions(CommandSender player) {
@@ -477,27 +735,42 @@ public class LookupCommand {
 
     private static boolean hasLookupActionPermissions(CommandSender player, List<Integer> actions) {
         boolean inspectedContainer = actions.contains(LookupActions.INSPECT_CONTAINER);
-        boolean blocks = !isTextOrSessionLookup(actions) && ((inspectedContainer && actions.size() == 1)
-                || actions.contains(LookupActions.BLOCK_BREAK) || actions.contains(LookupActions.BLOCK_PLACE));
-        if (blocks && !player.hasPermission("coreprotect.lookup.block")) {
+        if (requiresBlockLookupPermission(actions, inspectedContainer) && !player.hasPermission("coreprotect.lookup.block")) {
             return false;
         }
-
-        boolean container = actions.contains(LookupActions.CONTAINER);
-        boolean item = actions.contains(LookupActions.ITEM);
-        if ((inspectedContainer || (container && !item)) && !player.hasPermission("coreprotect.lookup.container")) {
+        if (!hasContainerAndItemLookupPermissions(player, actions, inspectedContainer)) {
             return false;
         }
-        if (item && !player.hasPermission(container ? "coreprotect.lookup.inventory" : "coreprotect.lookup.item")) {
-            return false;
-        }
-
         for (Map.Entry<Integer, String> permission : LOOKUP_ACTION_PERMISSIONS.entrySet()) {
             if (actions.contains(permission.getKey()) && !player.hasPermission(permission.getValue())) {
                 return false;
             }
         }
         return true;
+    }
+
+    private static boolean requiresBlockLookupPermission(List<Integer> actions, boolean inspectedContainer) {
+        if (isTextOrSessionLookup(actions)) {
+            return false;
+        }
+        if (inspectedContainer && actions.size() == 1) {
+            return true;
+        }
+        return actions.contains(LookupActions.BLOCK_BREAK) || actions.contains(LookupActions.BLOCK_PLACE);
+    }
+
+    private static boolean hasContainerAndItemLookupPermissions(CommandSender player, List<Integer> actions, boolean inspectedContainer) {
+        boolean container = actions.contains(LookupActions.CONTAINER);
+        boolean item = actions.contains(LookupActions.ITEM);
+        boolean needsContainerPermission = inspectedContainer || (container && !item);
+        if (needsContainerPermission && !player.hasPermission("coreprotect.lookup.container")) {
+            return false;
+        }
+        if (!item) {
+            return true;
+        }
+        String itemPermission = container ? "coreprotect.lookup.inventory" : "coreprotect.lookup.item";
+        return player.hasPermission(itemPermission);
     }
 
     private static boolean hasCoordinateFlag(String[] args) {
@@ -652,48 +925,68 @@ public class LookupCommand {
         }
 
         if (page.older) {
-            if (lookupSession == null || (inspectSession != null && shouldUseInspect(lookupSession, inspectSession, name))) {
-                sendNoSavedLookup(player);
-                return;
-            }
-            LookupSession session = lookupSession.session();
-            if (!canResumeStandardLookup(player, session.request)) {
-                sendNoPermission(player);
-                return;
-            }
-            int rows = pageRows(player, page, session.request.pageSize);
-            if (rows == 0) {
-                return;
-            }
-            if (session.request.outputMode != LookupOutputMode.DETAIL || session.cursor == null || session.cursor.getTime() <= 0L) {
-                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_RESULTS_PAGE, Selector.FIRST));
-                return;
-            }
-            long nextEndTime = LookupPaginationGuidance.resolveOlderWindowEndTime(
-                    session.request.scope.startTime, session.request.scope.endTime, session.cursor.getTime());
-            if (nextEndTime <= 0L) {
-                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_RESULTS_PAGE, Selector.FIRST));
-                return;
-            }
-            startStandardLookup(player, command, LookupPaginationGuidance.olderWindow(session.request, session.cursor, rows), null);
+            resumeOlderLookupWindow(player, command, name, page, lookupSession, inspectSession);
             return;
         }
 
         if (inspectSession != null && (lookupSession == null || shouldUseInspect(lookupSession, inspectSession, name))) {
-            int type = inspectSession.type();
-            if (type == 9) {
-                resumeEntityInteractionLookup(player, command, page, name, inspectSession);
-            }
-            else if (type == 1 || type == 2 || type == 3 || type == 7 || type == 8) {
-                resumeBlockLookup(player, command, page, inspectSession, name);
-            }
-            else {
-                sendNoSavedLookup(player);
-            }
+            resumeInspectLookup(player, command, page, name, inspectSession);
             return;
         }
 
+        resumeStandardLookupPage(player, command, label, page, lookupSession.session());
+    }
+
+    private static void resumeOlderLookupWindow(CommandSender player, Command command, String name, PageRequest page,
+            LookupSessionStore.Session lookupSession, InspectSessionStore.InspectSession inspectSession) {
+        if (lookupSession == null || (inspectSession != null && shouldUseInspect(lookupSession, inspectSession, name))) {
+            sendNoSavedLookup(player);
+            return;
+        }
         LookupSession session = lookupSession.session();
+        if (!canResumeStandardLookup(player, session.request)) {
+            sendNoPermission(player);
+            return;
+        }
+        int rows = pageRows(player, page, session.request.pageSize);
+        if (rows == 0) {
+            return;
+        }
+        long nextEndTime = resolveNextOlderWindowEndTime(session);
+        if (nextEndTime <= 0L) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_RESULTS_PAGE, Selector.FIRST));
+            return;
+        }
+        startStandardLookup(player, command, LookupPaginationGuidance.olderWindow(session.request, session.cursor, rows), null);
+    }
+
+    private static long resolveNextOlderWindowEndTime(LookupSession session) {
+        if (session.request.outputMode != LookupOutputMode.DETAIL || session.cursor == null || session.cursor.getTime() <= 0L) {
+            return 0L;
+        }
+        return LookupPaginationGuidance.resolveOlderWindowEndTime(
+                session.request.scope.startTime, session.request.scope.endTime, session.cursor.getTime());
+    }
+
+    private static void resumeInspectLookup(CommandSender player, Command command, PageRequest page, String name,
+            InspectSessionStore.InspectSession inspectSession) {
+        int type = inspectSession.type();
+        if (type == 9) {
+            resumeEntityInteractionLookup(player, command, page, name, inspectSession);
+            return;
+        }
+        if (isBlockInspectType(type)) {
+            resumeBlockLookup(player, command, page, inspectSession, name);
+            return;
+        }
+        sendNoSavedLookup(player);
+    }
+
+    private static boolean isBlockInspectType(int type) {
+        return type == 1 || type == 2 || type == 3 || type == 7 || type == 8;
+    }
+
+    private static void resumeStandardLookupPage(CommandSender player, Command command, String label, PageRequest page, LookupSession session) {
         if (!canResumeStandardLookup(player, session.request)) {
             sendNoPermission(player);
             return;
@@ -703,12 +996,16 @@ public class LookupCommand {
         if (rows == 0) {
             return;
         }
-        boolean sequentialNext = session.cursor != null && targetPage == session.cursor.getNextPage() && rows == session.cursor.getPageSize();
-        if ((!sequentialNext && exceedsDirectOffsetLimit(targetPage, rows)) || (long) targetPage * rows > Integer.MAX_VALUE) {
+        if (exceedsResumedPageOffset(session, targetPage, rows)) {
             sendOffsetLimitMessage(player, resolveLabel(label, command), rows, session);
             return;
         }
         startStandardLookup(player, command, session.request.forPage(targetPage, rows), session);
+    }
+
+    private static boolean exceedsResumedPageOffset(LookupSession session, int targetPage, int rows) {
+        boolean sequentialNext = session.cursor != null && targetPage == session.cursor.getNextPage() && rows == session.cursor.getPageSize();
+        return (!sequentialNext && exceedsDirectOffsetLimit(targetPage, rows)) || (long) targetPage * rows > Integer.MAX_VALUE;
     }
 
     private static boolean shouldUseInspect(LookupSessionStore.Session lookupSession, InspectSessionStore.InspectSession inspectSession, String name) {
@@ -733,65 +1030,85 @@ public class LookupCommand {
 
         String history = inspectSession.history() != null ? inspectSession.history() : ConfigHandler.lookupCommand.get(name);
         String[] data = history != null ? history.split("\\.", -1) : null;
-        int defaultRows = 0;
-        if (data != null && data.length == 6 && "9".equals(data[4])) {
-            defaultRows = parsePositiveInt(data[5]);
-        }
-        if (defaultRows <= 0) {
-            defaultRows = fallbackEntityInteractionRows(player, data);
-        }
-
-        int rows = pageRows(player, page, defaultRows);
+        int rows = pageRows(player, page, resolveEntityInteractionDefaultRows(player, data));
         if (rows <= 0) {
             return;
         }
-        int savedPage = inspectSession.page() > 0 ? inspectSession.page() : ConfigHandler.lookupPage.getOrDefault(name, 1);
-        int targetPage = page.page > 0 ? page.page : Math.max(1, savedPage);
+        int targetPage = resolveInspectTargetPage(page, inspectSession, name);
         if (exceedsDirectOffsetLimit(targetPage, rows)) {
             sendOffsetLimitMessage(player, rows);
             return;
         }
+        LookupWorker lookup = commitEntityInteractionResume(player, command, name, inspectSession, entity, history, data, targetPage, rows);
+        if (lookup != null) {
+            lookup.start();
+        }
+    }
+
+    private static int resolveEntityInteractionDefaultRows(CommandSender player, String[] data) {
+        int defaultRows = isEntityInteractionHistory(data) ? parsePositiveInt(data[5]) : 0;
+        return defaultRows > 0 ? defaultRows : fallbackEntityInteractionRows(player, data);
+    }
+
+    private static boolean isEntityInteractionHistory(String[] data) {
+        return data != null && data.length == 6 && "9".equals(data[4]);
+    }
+
+    private static int resolveInspectTargetPage(PageRequest page, InspectSessionStore.InspectSession inspectSession, String name) {
+        int savedPage = inspectSession.page() > 0 ? inspectSession.page() : ConfigHandler.lookupPage.getOrDefault(name, 1);
+        return page.page > 0 ? page.page : Math.max(1, savedPage);
+    }
+
+    private static LookupWorker commitEntityInteractionResume(CommandSender player, Command command, String name,
+            InspectSessionStore.InspectSession inspectSession, Integer entity, String history, String[] data, int targetPage, int rows) {
         long inspectGeneration = ConfigHandler.inspectSessionStore().generation();
         boolean fromStore = ConfigHandler.inspectSessionStore().get(name) == inspectSession;
-
-        LookupWorker lookup;
         synchronized (ConfigHandler.lookupThrottle) {
-            if (inspectGeneration != ConfigHandler.inspectSessionStore().generation()) {
-                return;
+            if (!isInspectSessionUnchanged(inspectGeneration, fromStore, name, inspectSession, history)) {
+                return null;
             }
-            if (fromStore) {
-                if (ConfigHandler.inspectSessionStore().get(name) != inspectSession) {
-                    return;
-                }
+            if (!fromStore && !entity.equals(ConfigHandler.lookupEntityInteraction.get(name))) {
+                return null;
             }
-            else if (!entity.equals(ConfigHandler.lookupEntityInteraction.get(name))
-                    || !Objects.equals(history, ConfigHandler.lookupCommand.get(name))) {
-                return;
-            }
-            String updatedHistory;
-            if (data != null && data.length == 6 && "9".equals(data[4])) {
-                data[5] = Integer.toString(rows);
-                updatedHistory = String.join(".", data);
-            }
-            else {
-                updatedHistory = "0.0.0.0.9." + rows;
-            }
-            InspectSessionStore.InspectSession updatedInspect = inspectSession.withPageAndRows(targetPage, rows, updatedHistory, ConfigHandler.nextSessionTimestamp());
-            if (fromStore) {
-                if (!ConfigHandler.inspectSessionStore().replaceIfCurrent(inspectGeneration, name, inspectSession, updatedInspect)) {
-                    return;
-                }
-            }
-            else if (!ConfigHandler.inspectSessionStore().putIfCurrent(inspectGeneration, name, updatedInspect)) {
-                return;
+            String updatedHistory = formatEntityInteractionHistory(data, rows);
+            InspectSessionStore.InspectSession updatedInspect = inspectSession.withPageAndRows(
+                    targetPage, rows, updatedHistory, ConfigHandler.nextSessionTimestamp());
+            if (!storeUpdatedInspectSession(inspectGeneration, fromStore, name, inspectSession, updatedInspect)) {
+                return null;
             }
             ConfigHandler.lookupType.put(name, 9);
             ConfigHandler.lookupPage.put(name, targetPage);
             ConfigHandler.lookupCommand.put(name, updatedHistory);
             ConfigHandler.lookupEntityInteraction.put(name, entity);
-            lookup = new EntityInteractionLookupThread(player, command, targetPage, rows);
+            return new EntityInteractionLookupThread(player, command, targetPage, rows);
         }
-        lookup.start();
+    }
+
+    private static String formatEntityInteractionHistory(String[] data, int rows) {
+        if (isEntityInteractionHistory(data)) {
+            data[5] = Integer.toString(rows);
+            return String.join(".", data);
+        }
+        return "0.0.0.0.9." + rows;
+    }
+
+    private static boolean isInspectSessionUnchanged(long inspectGeneration, boolean fromStore, String name,
+            InspectSessionStore.InspectSession inspectSession, String history) {
+        if (inspectGeneration != ConfigHandler.inspectSessionStore().generation()) {
+            return false;
+        }
+        if (fromStore) {
+            return ConfigHandler.inspectSessionStore().get(name) == inspectSession;
+        }
+        return Objects.equals(history, ConfigHandler.lookupCommand.get(name));
+    }
+
+    private static boolean storeUpdatedInspectSession(long inspectGeneration, boolean fromStore, String name,
+            InspectSessionStore.InspectSession inspectSession, InspectSessionStore.InspectSession updatedInspect) {
+        if (fromStore) {
+            return ConfigHandler.inspectSessionStore().replaceIfCurrent(inspectGeneration, name, inspectSession, updatedInspect);
+        }
+        return ConfigHandler.inspectSessionStore().putIfCurrent(inspectGeneration, name, updatedInspect);
     }
 
     private static int fallbackEntityInteractionRows(CommandSender player, String[] data) {
@@ -811,17 +1128,25 @@ public class LookupCommand {
         return rows > 0 ? rows : Config.DEFAULT_LOOKUP_ROWS;
     }
 
+    private static boolean isNullOrEmpty(String value) {
+        return value == null || value.isEmpty();
+    }
+
+    private static String resolveFilterWorldName(String worldFilterName, int argWid, String pendingWorldName) {
+        String resolvedWorldName = argWid > 0 ? WorldUtils.getWorldName(argWid) : null;
+        if (!isNullOrEmpty(resolvedWorldName)) {
+            return resolvedWorldName;
+        }
+        return pendingWorldName != null ? pendingWorldName : worldFilterName;
+    }
+
     private static int defaultLookupRows(CommandSender player, Location lo, String worldFilterName, int argWid, String pendingWorldName) {
         int rows;
-        if (pendingWorldName == null && lo != null && lo.getWorld() != null && (worldFilterName == null || worldFilterName.isEmpty())) {
-            rows = Config.lookupRows(lo.getWorld());
+        if (!isNullOrEmpty(worldFilterName)) {
+            rows = lookupRowsForWorldName(resolveFilterWorldName(worldFilterName, argWid, pendingWorldName));
         }
-        else if (worldFilterName != null && !worldFilterName.isEmpty()) {
-            String resolvedWorldName = argWid > 0 ? WorldUtils.getWorldName(argWid) : null;
-            if (resolvedWorldName == null || resolvedWorldName.isEmpty()) {
-                resolvedWorldName = pendingWorldName != null ? pendingWorldName : worldFilterName;
-            }
-            rows = lookupRowsForWorldName(resolvedWorldName);
+        else if (pendingWorldName == null && lo != null && lo.getWorld() != null) {
+            rows = Config.lookupRows(lo.getWorld());
         }
         else {
             rows = Config.lookupRows(player instanceof Player ? ((Player) player).getWorld() : null);
@@ -859,78 +1184,77 @@ public class LookupCommand {
         }
 
         try {
-            int x = Integer.parseInt(data[0]);
-            int y = Integer.parseInt(data[1]);
-            int z = Integer.parseInt(data[2]);
-            String worldName = WorldUtils.getWorldName(Integer.parseInt(data[3]));
-            int rows = pageRows(player, page, Integer.parseInt(data[rowIndex]));
-            if (rows == 0) {
-                return;
-            }
-            int savedPage = inspectSession.page() > 0 ? inspectSession.page() : ConfigHandler.lookupPage.getOrDefault(name, 1);
-            int targetPage = page.page > 0 ? page.page : Math.max(1, savedPage);
-            if (exceedsDirectOffsetLimit(targetPage, rows)) {
-                sendOffsetLimitMessage(player, rows);
-                return;
-            }
-
-            int worldId = Integer.parseInt(data[3]);
-            World world = Bukkit.getServer().getWorld(worldName);
-            if (world == null) {
-                Chat.sendMessage(player, new ChatMessage(Phrase.build(Phrase.WORLD_NOT_FOUND, worldName)).build());
-                return;
-            }
-
-            Supplier<LookupWorker> worker;
-            if (type == 1) {
-                Location location = containerHistoryLocation(world, x, y, z, data);
-                worker = () -> new ChestTransactionLookupThread(player, command, location, targetPage, rows);
-            }
-            else {
-                // C3 (Folia): Never call world.getBlockAt(x, y, z).getState() across Regions!
-                // Pass pure numeric coordinates from the saved inspect session.
-                Integer entitySpawnRowId = type == 2 && data.length > 6 ? Integer.valueOf(data[6]) : null;
-                worker = () -> new BlockLookupThread(player, command, worldId, x, y, z, targetPage, rows, type, entitySpawnRowId);
-            }
-
-            long inspectGeneration = ConfigHandler.inspectSessionStore().generation();
-            boolean fromStore = ConfigHandler.inspectSessionStore().get(name) == inspectSession;
-            LookupWorker lookup;
-            synchronized (ConfigHandler.lookupThrottle) {
-                if (inspectGeneration != ConfigHandler.inspectSessionStore().generation()) {
-                    return;
-                }
-                if (fromStore) {
-                    if (ConfigHandler.inspectSessionStore().get(name) != inspectSession) {
-                        return;
-                    }
-                }
-                else if (!history.equals(ConfigHandler.lookupCommand.get(name))) {
-                    return;
-                }
-                data[rowIndex] = Integer.toString(rows);
-                String updatedHistory = String.join(".", data);
-                InspectSessionStore.InspectSession updatedInspect = inspectSession.withPageAndRows(targetPage, rows, updatedHistory, ConfigHandler.nextSessionTimestamp());
-                if (fromStore) {
-                    if (!ConfigHandler.inspectSessionStore().replaceIfCurrent(inspectGeneration, name, inspectSession, updatedInspect)) {
-                        return;
-                    }
-                }
-                else if (!ConfigHandler.inspectSessionStore().putIfCurrent(inspectGeneration, name, updatedInspect)) {
-                    return;
-                }
-                ConfigHandler.lookupType.put(name, type);
-                ConfigHandler.lookupPage.put(name, targetPage);
-                ConfigHandler.lookupCommand.put(name, updatedHistory);
-                if (type == 1 && inspectSession.entitySpawnRowId() != null) {
-                    ConfigHandler.lookupEntityContainer.put(name, inspectSession.entitySpawnRowId());
-                }
-                lookup = worker.get();
-            }
-            lookup.start();
+            resumeParsedBlockLookup(player, command, page, inspectSession, name, type, history, data, rowIndex);
         }
         catch (NumberFormatException e) {
             sendNoSavedLookup(player);
+        }
+    }
+
+    private static void resumeParsedBlockLookup(CommandSender player, Command command, PageRequest page,
+            InspectSessionStore.InspectSession inspectSession, String name, int type, String history, String[] data, int rowIndex) {
+        int x = Integer.parseInt(data[0]);
+        int y = Integer.parseInt(data[1]);
+        int z = Integer.parseInt(data[2]);
+        int worldId = Integer.parseInt(data[3]);
+        String worldName = WorldUtils.getWorldName(worldId);
+        int rows = pageRows(player, page, Integer.parseInt(data[rowIndex]));
+        if (rows == 0) {
+            return;
+        }
+        int targetPage = resolveInspectTargetPage(page, inspectSession, name);
+        if (exceedsDirectOffsetLimit(targetPage, rows)) {
+            sendOffsetLimitMessage(player, rows);
+            return;
+        }
+
+        World world = Bukkit.getServer().getWorld(worldName);
+        if (world == null) {
+            Chat.sendMessage(player, new ChatMessage(Phrase.build(Phrase.WORLD_NOT_FOUND, worldName)).build());
+            return;
+        }
+
+        Supplier<LookupWorker> worker = createBlockLookupWorker(player, command, type, world, worldId, x, y, z, data, targetPage, rows);
+        LookupWorker lookup = commitBlockLookupResume(name, inspectSession, type, history, data, rowIndex, targetPage, rows, worker);
+        if (lookup != null) {
+            lookup.start();
+        }
+    }
+
+    private static Supplier<LookupWorker> createBlockLookupWorker(CommandSender player, Command command, int type,
+            World world, int worldId, int x, int y, int z, String[] data, int targetPage, int rows) {
+        if (type == 1) {
+            Location location = containerHistoryLocation(world, x, y, z, data);
+            return () -> new ChestTransactionLookupThread(player, command, location, targetPage, rows);
+        }
+        // C3 (Folia): Never call world.getBlockAt(x, y, z).getState() across Regions!
+        // Pass pure numeric coordinates from the saved inspect session.
+        Integer entitySpawnRowId = type == 2 && data.length > 6 ? Integer.valueOf(data[6]) : null;
+        return () -> new BlockLookupThread(player, command, worldId, x, y, z, targetPage, rows, type, entitySpawnRowId);
+    }
+
+    private static LookupWorker commitBlockLookupResume(String name, InspectSessionStore.InspectSession inspectSession,
+            int type, String history, String[] data, int rowIndex, int targetPage, int rows, Supplier<LookupWorker> worker) {
+        long inspectGeneration = ConfigHandler.inspectSessionStore().generation();
+        boolean fromStore = ConfigHandler.inspectSessionStore().get(name) == inspectSession;
+        synchronized (ConfigHandler.lookupThrottle) {
+            if (!isInspectSessionUnchanged(inspectGeneration, fromStore, name, inspectSession, history)) {
+                return null;
+            }
+            data[rowIndex] = Integer.toString(rows);
+            String updatedHistory = String.join(".", data);
+            InspectSessionStore.InspectSession updatedInspect = inspectSession.withPageAndRows(
+                    targetPage, rows, updatedHistory, ConfigHandler.nextSessionTimestamp());
+            if (!storeUpdatedInspectSession(inspectGeneration, fromStore, name, inspectSession, updatedInspect)) {
+                return null;
+            }
+            ConfigHandler.lookupType.put(name, type);
+            ConfigHandler.lookupPage.put(name, targetPage);
+            ConfigHandler.lookupCommand.put(name, updatedHistory);
+            if (type == 1 && inspectSession.entitySpawnRowId() != null) {
+                ConfigHandler.lookupEntityContainer.put(name, inspectSession.entitySpawnRowId());
+            }
+            return worker.get();
         }
     }
 

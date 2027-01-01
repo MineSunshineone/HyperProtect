@@ -214,67 +214,95 @@ public class Lookup extends Queue {
             LookupRaw.EntitySpawnCache sharedEntitySpawnCache, LookupCursor cursor, int cap,
             List<CountMilestone> milestonesOut) {
         DatabaseType dbType = net.coreprotect.config.ConfigHandler.databaseType;
-        boolean rollbackStateDriven = rollbackState == LookupRollbackState.ROLLED_BACK
-                && LookupRaw.useRollbackStateTable(dbType);
-        boolean useStepped = !rollbackStateDriven && !actionList.contains(LookupActions.USERNAME);
-        long effectiveEndTime = endTime;
-        if (cursor != null && cursor.getTime() > 0L) {
-            effectiveEndTime = effectiveEndTime > 0L ? Math.min(effectiveEndTime, cursor.getTime()) : cursor.getTime();
-        }
-        List<TimeSlice> slices;
-        if (useStepped) {
-            boolean isGlobalUnfiltered = isGlobalUnfilteredProbe(actionList, checkUsers, restrictList, messageFilters,
-                    radius, restrictWorld, explicitWorldId, entityContainerId, rollbackState);
-            long anchor = effectiveEndTime > 0L ? effectiveEndTime : (System.currentTimeMillis() / 1000L);
-            slices = steppedCountSlices(startTime, effectiveEndTime, anchor, isGlobalUnfiltered);
-        }
-        else {
-            slices = List.of(new TimeSlice(startTime, effectiveEndTime));
-        }
-
+        boolean useStepped = shouldUseSteppedPostgresCount(actionList, rollbackState, dbType);
+        long effectiveEndTime = resolveCursorBoundedEndTime(endTime, cursor);
+        List<TimeSlice> slices = buildPostgresCountSlices(useStepped, startTime, effectiveEndTime, actionList,
+                checkUsers, restrictList, messageFilters, radius, restrictWorld, explicitWorldId,
+                entityContainerId, rollbackState);
         LookupRaw.EntitySpawnCache entitySpawnCache = sharedEntitySpawnCache != null
                 ? sharedEntitySpawnCache
                 : new LookupRaw.EntitySpawnCache();
         long[] perTable = rowData != null ? new long[rowData.length] : null;
         int effectiveCap = Math.max(1, Math.min(cap, LookupRaw.COUNT_CAP));
+        List<CountMilestone> effectiveMilestones = (useStepped && cursor == null) ? milestonesOut : null;
 
         try {
             CountResult result = executeSteppedCount(slices, effectiveCap, deadlineMillis, (slice, remainingCap, timeoutSeconds) -> {
-                long sliceRows = 0L;
-                LookupCursor sliceCursor = (cursor != null && (slice.endTime() == 0L || slice.endTime() >= cursor.getTime()))
-                        ? cursor
-                        : null;
+                LookupCursor sliceCursor = resolveSliceCursor(slice, cursor);
                 try (QueryGuard.Permit ignored = QueryGuard.acquire();
                         ResultSet results = LookupRaw.rawCountResultSet(statement, user, checkUuids, checkUsers,
                                 restrictList, excludeList, excludeUserList, actionList, entityActionFilter, messageFilters,
                                 entityContext, location, radius, slice.startTime(), slice.endTime(), restrictWorld, lookup,
                                 entityContainerId, rollbackState, explicitWorldId, remainingCap, timeoutSeconds, entitySpawnCache, sliceCursor)) {
-                    if (results == null) {
-                        return 0L;
-                    }
-                    while (results.next()) {
-                        int resultTable = results.getInt("tbl");
-                        long count = results.getLong("count");
-                        if (perTable != null && resultTable >= 0 && resultTable < perTable.length) {
-                            perTable[resultTable] += count;
-                        }
-                        sliceRows += count;
-                    }
+                    return accumulateCountResults(results, perTable);
                 }
-                return sliceRows;
-            }, bestEffort, useStepped && cursor == null ? milestonesOut : null);
-            if (rowData != null && perTable != null) {
-                for (int i = 0; i < perTable.length; i++) {
-                    if (perTable[i] > 0L) {
-                        rowData[i] = perTable[i];
-                    }
-                }
-            }
+            }, bestEffort, effectiveMilestones);
+            copyPositiveTableCounts(perTable, rowData);
             return result;
         }
         catch (Exception e) {
             handleQueryFailure(e, failOnError);
             return new CountResult(0L, bestEffort);
+        }
+    }
+
+    private static boolean shouldUseSteppedPostgresCount(List<Integer> actionList, LookupRollbackState rollbackState, DatabaseType dbType) {
+        boolean rollbackStateDriven = rollbackState == LookupRollbackState.ROLLED_BACK
+                && LookupRaw.useRollbackStateTable(dbType);
+        return !rollbackStateDriven && !actionList.contains(LookupActions.USERNAME);
+    }
+
+    private static long resolveCursorBoundedEndTime(long endTime, LookupCursor cursor) {
+        if (cursor == null || cursor.getTime() <= 0L) {
+            return endTime;
+        }
+        return endTime > 0L ? Math.min(endTime, cursor.getTime()) : cursor.getTime();
+    }
+
+    private static List<TimeSlice> buildPostgresCountSlices(boolean useStepped, long startTime, long effectiveEndTime,
+            List<Integer> actionList, List<String> checkUsers, List<Object> restrictList, List<String> messageFilters,
+            Integer[] radius, boolean restrictWorld, int explicitWorldId, Integer entityContainerId,
+            LookupRollbackState rollbackState) {
+        if (!useStepped) {
+            return List.of(new TimeSlice(startTime, effectiveEndTime));
+        }
+        boolean isGlobalUnfiltered = isGlobalUnfilteredProbe(actionList, checkUsers, restrictList, messageFilters,
+                radius, restrictWorld, explicitWorldId, entityContainerId, rollbackState);
+        long anchor = effectiveEndTime > 0L ? effectiveEndTime : (System.currentTimeMillis() / 1000L);
+        return steppedCountSlices(startTime, effectiveEndTime, anchor, isGlobalUnfiltered);
+    }
+
+    private static LookupCursor resolveSliceCursor(TimeSlice slice, LookupCursor cursor) {
+        if (cursor == null) {
+            return null;
+        }
+        return (slice.endTime() == 0L || slice.endTime() >= cursor.getTime()) ? cursor : null;
+    }
+
+    private static long accumulateCountResults(ResultSet results, long[] perTable) throws SQLException {
+        if (results == null) {
+            return 0L;
+        }
+        long sliceRows = 0L;
+        while (results.next()) {
+            int resultTable = results.getInt("tbl");
+            long count = results.getLong("count");
+            if (perTable != null && resultTable >= 0 && resultTable < perTable.length) {
+                perTable[resultTable] += count;
+            }
+            sliceRows += count;
+        }
+        return sliceRows;
+    }
+
+    private static void copyPositiveTableCounts(long[] perTable, Long[] rowData) {
+        if (rowData == null || perTable == null) {
+            return;
+        }
+        for (int i = 0; i < perTable.length; i++) {
+            if (perTable[i] > 0L) {
+                rowData[i] = perTable[i];
+            }
         }
     }
 
@@ -295,13 +323,9 @@ public class Lookup extends Queue {
                 : -1;
         long total = 0L;
         for (int i = 0; i < slices.size(); i++) {
-            int timeoutSeconds = -1;
-            if (deadlineNanos > 0L) {
-                long remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L;
-                if (remainingMs <= 0L || (i > 0 && remainingMs < 50L)) {
-                    return new CountResult(Math.min(total, cap), true);
-                }
-                timeoutSeconds = (int) Math.max(1L, Math.min(maxTimeoutSeconds, (remainingMs + 999L) / 1_000L));
+            int timeoutSeconds = resolveSliceTimeoutSeconds(deadlineNanos, maxTimeoutSeconds, i);
+            if (timeoutSeconds == 0) {
+                return new CountResult(Math.min(total, cap), true);
             }
             int remainingCap = (int) Math.min((long) cap + 1L, ((long) cap + 1L) - total);
             TimeSlice slice = slices.get(i);
@@ -313,27 +337,50 @@ public class Lookup extends Queue {
                 if (total > cap) {
                     return new CountResult(cap, true);
                 }
-                if (milestonesOut != null && slice.startTime() > 0L) {
-                    milestonesOut.add(new CountMilestone(slice.startTime(), total));
-                }
+                recordCountMilestone(milestonesOut, slice, total);
             }
             catch (QueryGuard.QueryBusyException busy) {
-                if (bestEffort) {
-                    return new CountResult(Math.min(total, cap), true);
-                }
-                throw busy;
+                return handleSteppedCountBusy(busy, total, cap, bestEffort);
             }
             catch (java.sql.SQLException sqlEx) {
-                if (bestEffort) {
-                    if (!QueryGuard.isTimeoutException(sqlEx)) {
-                        Database.reportDatabaseFailure(sqlEx);
-                    }
-                    return new CountResult(Math.min(total, cap), true);
-                }
-                throw sqlEx;
+                return handleSteppedCountSqlFailure(sqlEx, total, cap, bestEffort);
             }
         }
         return new CountResult(total, false);
+    }
+
+    private static int resolveSliceTimeoutSeconds(long deadlineNanos, int maxTimeoutSeconds, int sliceIndex) {
+        if (deadlineNanos <= 0L) {
+            return -1;
+        }
+        long remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L;
+        if (remainingMs <= 0L || (sliceIndex > 0 && remainingMs < 50L)) {
+            return 0;
+        }
+        return (int) Math.max(1L, Math.min(maxTimeoutSeconds, (remainingMs + 999L) / 1_000L));
+    }
+
+    private static CountResult handleSteppedCountBusy(QueryGuard.QueryBusyException busy, long total, int cap, boolean bestEffort) {
+        if (!bestEffort) {
+            throw busy;
+        }
+        return new CountResult(Math.min(total, cap), true);
+    }
+
+    private static CountResult handleSteppedCountSqlFailure(SQLException sqlEx, long total, int cap, boolean bestEffort) throws SQLException {
+        if (!bestEffort) {
+            throw sqlEx;
+        }
+        if (!QueryGuard.isTimeoutException(sqlEx)) {
+            Database.reportDatabaseFailure(sqlEx);
+        }
+        return new CountResult(Math.min(total, cap), true);
+    }
+
+    private static void recordCountMilestone(List<CountMilestone> milestonesOut, TimeSlice slice, long total) {
+        if (milestonesOut != null && slice.startTime() > 0L) {
+            milestonesOut.add(new CountMilestone(slice.startTime(), total));
+        }
     }
 
     /**
@@ -546,23 +593,37 @@ public class Lookup extends Queue {
             String driver = safeMetaString(metadata::getDriverName);
             int major = safeMetaInt(metadata::getDatabaseMajorVersion);
             int minor = safeMetaInt(metadata::getDatabaseMinorVersion);
-            if (product == null && productVersion == null && url == null && driver == null && major <= 0) {
+            if (!hasCacheableWindowMetadata(product, productVersion, url, driver, major)) {
                 return null;
             }
-            boolean isPostgres = (product != null && product.toLowerCase(java.util.Locale.ROOT).contains("postgres"))
-                    || (url != null && url.toLowerCase(java.util.Locale.ROOT).contains("postgres"));
-            if (!isPostgres && (productVersion == null || productVersion.isBlank()) && major <= 0) {
-                return null;
-            }
-            return (url == null ? "" : url) + '|'
-                    + (driver == null ? "" : driver) + '|'
-                    + (product == null ? "" : product) + '|'
-                    + (productVersion == null ? "" : productVersion) + '|'
+            return nullToEmpty(url) + '|'
+                    + nullToEmpty(driver) + '|'
+                    + nullToEmpty(product) + '|'
+                    + nullToEmpty(productVersion) + '|'
                     + major + '.' + minor;
         }
         catch (SQLException | RuntimeException ignored) {
             return null;
         }
+    }
+
+    private static boolean hasCacheableWindowMetadata(String product, String productVersion, String url, String driver, int major) {
+        boolean hasIdentity = product != null || productVersion != null || url != null || driver != null || major > 0;
+        if (!hasIdentity) {
+            return false;
+        }
+        if (containsIgnoreCaseAscii(product, "postgres") || containsIgnoreCaseAscii(url, "postgres")) {
+            return true;
+        }
+        return (productVersion != null && !productVersion.isBlank()) || major > 0;
+    }
+
+    private static boolean containsIgnoreCaseAscii(String value, String needleLower) {
+        return value != null && value.toLowerCase(java.util.Locale.ROOT).contains(needleLower);
+    }
+
+    private static String nullToEmpty(String value) {
+        return value == null ? "" : value;
     }
 
     @FunctionalInterface
@@ -817,27 +878,41 @@ public class Lookup extends Queue {
         if (radius != null || restrictWorld || worldId > 0 || entityContainerId != null) {
             return false;
         }
-        if (restrictList != null && !restrictList.isEmpty()) {
+        if (isNonEmptyList(restrictList) || isNonEmptyList(messageFilters) || !isUnfilteredRollbackState(rollbackState)) {
             return false;
         }
-        if (messageFilters != null && !messageFilters.isEmpty()) {
-            return false;
+        return areOnlyGlobalUsers(checkUsers) && areOnlyDefaultBlockActions(actions);
+    }
+
+    private static boolean isNonEmptyList(List<?> list) {
+        return list != null && !list.isEmpty();
+    }
+
+    private static boolean isUnfilteredRollbackState(LookupRollbackState rollbackState) {
+        return rollbackState == null
+                || rollbackState == LookupRollbackState.ANY
+                || rollbackState == LookupRollbackState.NOT_ROLLED_BACK;
+    }
+
+    private static boolean areOnlyGlobalUsers(List<String> checkUsers) {
+        if (checkUsers == null) {
+            return true;
         }
-        if (rollbackState != null && rollbackState != LookupRollbackState.ANY && rollbackState != LookupRollbackState.NOT_ROLLED_BACK) {
-            return false;
-        }
-        if (checkUsers != null && !checkUsers.isEmpty()) {
-            for (String u : checkUsers) {
-                if (!"#global".equals(u)) {
-                    return false;
-                }
+        for (String user : checkUsers) {
+            if (!"#global".equals(user)) {
+                return false;
             }
         }
-        if (actions != null && !actions.isEmpty()) {
-            for (Integer action : actions) {
-                if (action == null || (action != LookupActions.BLOCK_BREAK && action != LookupActions.BLOCK_PLACE)) {
-                    return false;
-                }
+        return true;
+    }
+
+    private static boolean areOnlyDefaultBlockActions(List<Integer> actions) {
+        if (actions == null) {
+            return true;
+        }
+        for (Integer action : actions) {
+            if (action == null || (action != LookupActions.BLOCK_BREAK && action != LookupActions.BLOCK_PLACE)) {
+                return false;
             }
         }
         return true;
