@@ -103,105 +103,132 @@ public class ConfigFile {
 
     private static void load(final InputStream in, final Map<String, String> config, boolean forceCase, boolean strictUtf8) throws IOException {
         try (final InputStream in0 = in) {
-            BufferedReader reader = new BufferedReader(strictUtf8
-                    ? new InputStreamReader(in, StandardCharsets.UTF_8.newDecoder())
-                    : new InputStreamReader(in, StandardCharsets.UTF_8));
+            BufferedReader reader = createUtf8Reader(in, strictUtf8);
             boolean firstLine = true;
             for (String line = reader.readLine(); line != null; line = reader.readLine()) {
                 if (firstLine) {
                     firstLine = false;
-                    if (!line.isEmpty() && line.charAt(0) == '\uFEFF') {
-                        line = line.substring(1);
-                    }
+                    line = stripLeadingBom(line);
                 }
-                String trimmedLine = line.strip();
-                if (trimmedLine.isEmpty() || trimmedLine.startsWith("#")) {
-                    continue;
-                }
-                // Ignore nested YAML sections (e.g. logging.*, farm-control.*, memory.*) and YAML list items
-                // when parsing flat top-level config.yml keys so nested keys never shadow top-level options.
-                if (!forceCase && (Character.isWhitespace(line.charAt(0)) || trimmedLine.startsWith("-"))) {
-                    continue;
-                }
-
-                final int split = line.indexOf(':');
-
-                if (split == -1) {
-                    continue;
-                }
-
-                String key = line.substring(0, split).strip();
-                if (key.isEmpty()) {
-                    continue;
-                }
-                String rawValue = line.substring(split + 1);
-                int valueStart = 0;
-                while (valueStart < rawValue.length() && Character.isWhitespace(rawValue.charAt(valueStart))) {
-                    valueStart++;
-                }
-                char firstChar = valueStart < rawValue.length() ? rawValue.charAt(valueStart) : '\0';
-                if (!forceCase || firstChar == '\'' || firstChar == '"') {
-                    int commentIndex = DatabaseConfigWriter.findComment(rawValue, valueStart);
-                    if (commentIndex >= 0) {
-                        rawValue = rawValue.substring(0, commentIndex);
-                    }
-                }
-                String value = unescapeValue(rawValue.strip(), forceCase);
-
-                key = forceCase ? key.toUpperCase(Locale.ROOT) : key.toLowerCase(Locale.ROOT);
-                config.put(key, value);
+                parseConfigLine(line, config, forceCase);
             }
 
             reader.close();
         }
     }
 
+    private static BufferedReader createUtf8Reader(final InputStream in, boolean strictUtf8) {
+        return new BufferedReader(strictUtf8
+                ? new InputStreamReader(in, StandardCharsets.UTF_8.newDecoder())
+                : new InputStreamReader(in, StandardCharsets.UTF_8));
+    }
+
+    private static String stripLeadingBom(String line) {
+        if (!line.isEmpty() && line.charAt(0) == '\uFEFF') {
+            return line.substring(1);
+        }
+        return line;
+    }
+
+    private static void parseConfigLine(String line, final Map<String, String> config, boolean forceCase) {
+        String trimmedLine = line.strip();
+        if (shouldSkipConfigLine(line, trimmedLine, forceCase)) {
+            return;
+        }
+
+        final int split = line.indexOf(':');
+        if (split == -1) {
+            return;
+        }
+
+        String key = line.substring(0, split).strip();
+        if (key.isEmpty()) {
+            return;
+        }
+
+        String rawValue = stripInlineCommentIfApplicable(line.substring(split + 1), forceCase);
+        String value = unescapeValue(rawValue.strip(), forceCase);
+        String normalizedKey = forceCase ? key.toUpperCase(Locale.ROOT) : key.toLowerCase(Locale.ROOT);
+        config.put(normalizedKey, value);
+    }
+
+    private static boolean shouldSkipConfigLine(String line, String trimmedLine, boolean forceCase) {
+        if (trimmedLine.isEmpty() || trimmedLine.startsWith("#")) {
+            return true;
+        }
+        // Ignore nested YAML sections (e.g. logging.*, farm-control.*, memory.*) and YAML list items
+        // when parsing flat top-level config.yml keys so nested keys never shadow top-level options.
+        return !forceCase && (Character.isWhitespace(line.charAt(0)) || trimmedLine.startsWith("-"));
+    }
+
+    private static String stripInlineCommentIfApplicable(String rawValue, boolean forceCase) {
+        int valueStart = 0;
+        while (valueStart < rawValue.length() && Character.isWhitespace(rawValue.charAt(valueStart))) {
+            valueStart++;
+        }
+        char firstChar = valueStart < rawValue.length() ? rawValue.charAt(valueStart) : '\0';
+        if (!forceCase || firstChar == '\'' || firstChar == '"') {
+            int commentIndex = DatabaseConfigWriter.findComment(rawValue, valueStart);
+            if (commentIndex >= 0) {
+                return rawValue.substring(0, commentIndex);
+            }
+        }
+        return rawValue;
+    }
+
     private static String unescapeValue(String value, boolean unescapeLineBreaks) {
         if (value.length() >= 2 && value.startsWith("'") && value.endsWith("'")) {
-            String inner = value.substring(1, value.length() - 1);
-            StringBuilder sb = new StringBuilder(inner.length());
-            for (int i = 0; i < inner.length(); i++) {
-                char c = inner.charAt(i);
-                if (c == '\'' && i + 1 < inner.length() && inner.charAt(i + 1) == '\'') {
-                    sb.append('\'');
-                    i++;
-                }
-                else {
-                    sb.append(c);
-                }
-            }
-            return sb.toString();
+            return unescapeSingleQuoted(value.substring(1, value.length() - 1));
         }
         if (value.length() >= 2 && value.startsWith("\"") && value.endsWith("\"")) {
-            String inner = value.substring(1, value.length() - 1);
-            StringBuilder sb = new StringBuilder(inner.length());
-            for (int i = 0; i < inner.length(); i++) {
-                char c = inner.charAt(i);
-                if (c == '\\' && i + 1 < inner.length()) {
-                    char next = inner.charAt(i + 1);
-                    if (next == '"' || next == '\\') {
-                        sb.append(next);
-                        i++;
-                    }
-                    else if (unescapeLineBreaks && next == 'n') {
-                        sb.append('\n');
-                        i++;
-                    }
-                    else if (unescapeLineBreaks && next == 'r') {
-                        sb.append('\r');
-                        i++;
-                    }
-                    else {
-                        sb.append(c);
-                    }
-                }
-                else {
-                    sb.append(c);
-                }
-            }
-            return sb.toString();
+            return unescapeDoubleQuoted(value.substring(1, value.length() - 1), unescapeLineBreaks);
         }
         return value;
+    }
+
+    private static String unescapeSingleQuoted(String inner) {
+        StringBuilder sb = new StringBuilder(inner.length());
+        for (int i = 0; i < inner.length(); i++) {
+            char c = inner.charAt(i);
+            if (c == '\'' && i + 1 < inner.length() && inner.charAt(i + 1) == '\'') {
+                sb.append('\'');
+                i++;
+            }
+            else {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
+    }
+
+    private static String unescapeDoubleQuoted(String inner, boolean unescapeLineBreaks) {
+        StringBuilder sb = new StringBuilder(inner.length());
+        for (int i = 0; i < inner.length(); i++) {
+            char c = inner.charAt(i);
+            if (c == '\\' && i + 1 < inner.length()) {
+                int replaced = resolveDoubleQuoteEscape(inner.charAt(i + 1), unescapeLineBreaks);
+                if (replaced >= 0) {
+                    sb.append((char) replaced);
+                    i++;
+                    continue;
+                }
+            }
+            sb.append(c);
+        }
+        return sb.toString();
+    }
+
+    private static int resolveDoubleQuoteEscape(char next, boolean unescapeLineBreaks) {
+        if (next == '"' || next == '\\') {
+            return next;
+        }
+        if (unescapeLineBreaks && next == 'n') {
+            return '\n';
+        }
+        if (unescapeLineBreaks && next == 'r') {
+            return '\r';
+        }
+        return -1;
     }
 
     private static Path resolveDataDirectory() {

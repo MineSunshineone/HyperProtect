@@ -439,6 +439,10 @@ public class Config {
     }
 
     public static final long MIN_AUTO_PURGE_RETENTION_SECONDS = 86_400L; // 24 hours safety floor
+    private static final Set<String> AUTO_PURGE_DISABLED_VALUES = Set.of(
+            "false", "off", "0", "no", "none", "disabled");
+    private static final Set<String> AUTO_PURGE_LEGACY_ENABLE_VALUES = Set.of(
+            "true", "on", "yes");
 
     /**
      * Parses {@code auto-purge} (e.g. {@code 30d}, {@code 90d}, {@code 12w}, {@code 6mo}, or {@code false})
@@ -450,29 +454,17 @@ public class Config {
             return 0L;
         }
         final String normalized = autoPurgeRaw.strip().toLowerCase(Locale.ROOT);
-        if (normalized.equals("false") || normalized.equals("off") || normalized.equals("0")
-                || normalized.equals("no") || normalized.equals("none") || normalized.equals("disabled")) {
+        if (AUTO_PURGE_DISABLED_VALUES.contains(normalized)) {
             return 0L;
         }
         String spec = normalized;
-        if (normalized.equals("true") || normalized.equals("on") || normalized.equals("yes")) {
+        if (AUTO_PURGE_LEGACY_ENABLE_VALUES.contains(normalized)) {
             if (isBlank(legacyAutoPurgeTimeRaw)) {
                 return 0L;
             }
             spec = legacyAutoPurgeTimeRaw.strip().toLowerCase(Locale.ROOT);
         }
-        long seconds;
-        if (spec.matches("\\d+")) {
-            try {
-                seconds = Math.multiplyExact(Long.parseLong(spec), 86_400L);
-            }
-            catch (ArithmeticException | NumberFormatException ignored) {
-                seconds = 0L;
-            }
-        }
-        else {
-            seconds = TimeParser.parseDurationSeconds(spec);
-        }
+        long seconds = parseRetentionSpecSeconds(spec);
         if (seconds <= 0L) {
             java.util.logging.Logger.getLogger("HyperProtect")
                     .warning("auto-purge: invalid duration '" + autoPurgeRaw + "'; auto-purge disabled");
@@ -484,6 +476,19 @@ public class Config {
             return 0L;
         }
         return seconds;
+    }
+
+    private static long parseRetentionSpecSeconds(final String spec) {
+        if (!spec.matches("\\d+")) {
+            return TimeParser.parseDurationSeconds(spec);
+        }
+        try {
+            return Math.multiplyExact(Long.parseLong(spec), 86_400L);
+        }
+        catch (ArithmeticException | NumberFormatException ignored) {
+            // Overflow or unparseable integer duration disables auto-purge.
+            return 0L;
+        }
     }
 
     public long autoPurgeRetentionSeconds() {
@@ -925,19 +930,8 @@ public class Config {
 
     public void addMissingOptions(final File file) throws IOException {
         final boolean writeHeader = !file.exists() || file.length() == 0;
-        if (writeHeader) {
-            try (InputStream bundled = Config.class.getResourceAsStream("/config.yml")) {
-                if (bundled != null) {
-                    String template = new String(bundled.readAllBytes(), StandardCharsets.UTF_8);
-                    if (!template.isBlank()) {
-                        if (file.getParentFile() != null) {
-                            file.getParentFile().mkdirs();
-                        }
-                        Files.writeString(file.toPath(), template, StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
-                        return;
-                    }
-                }
-            }
+        if (writeHeader && writeBundledConfigTemplate(file)) {
+            return;
         }
 
         StringBuilder additions = new StringBuilder();
@@ -945,96 +939,132 @@ public class Config {
             additions.append(DEFAULT_FILE_HEADER).append(LINE_SEPARATOR);
         }
 
-        for (Map.Entry<String, String> entry : DEFAULT_VALUES.entrySet()) {
-            String key = entry.getKey();
-            if (this.config.get(key) != null || key.equals("auto-purge") && VersionUtils.isCommunityEdition()) {
-                continue;
-            }
-
-            String defaultValue = entry.getValue();
-            if (key.equals("database-type") && !writeHeader) {
-                defaultValue = this.getBoolean("use-mysql") ? "mysql" : "postgresql";
-            }
-
-            String[] header = HEADERS.get(key);
-            if (header != null) {
-                additions.append(LINE_SEPARATOR);
-                for (String headerLine : header) {
-                    additions.append(headerLine).append(LINE_SEPARATOR);
-                }
-            }
-
-            additions.append(key).append(": ").append(defaultValue).append(LINE_SEPARATOR);
-        }
+        appendMissingDefaultEntries(additions, writeHeader);
 
         if (writeHeader) {
-            additions.append(LINE_SEPARATOR)
-                    .append("# Memory").append(LINE_SEPARATOR)
-                    .append("memory:").append(LINE_SEPARATOR)
-                    .append("  profile: auto").append(LINE_SEPARATOR)
-                    .append("  queue: auto").append(LINE_SEPARATOR)
-                    .append("  disk-spill: auto").append(LINE_SEPARATOR)
-                    .append("  rollback: auto").append(LINE_SEPARATOR)
-                    .append("  cache: auto").append(LINE_SEPARATOR)
-                    .append("  dedup-cache: auto").append(LINE_SEPARATOR)
-                    .append(LINE_SEPARATOR)
-                    .append("# Fine-grained machine & mob logging toggles").append(LINE_SEPARATOR)
-                    .append("logging:").append(LINE_SEPARATOR)
-                    .append("  hopper-container-transfer: false").append(LINE_SEPARATOR)
-                    .append("  hopper-pickup: false").append(LINE_SEPARATOR)
-                    .append("  hopper-pickup-keep-player-drops: true").append(LINE_SEPARATOR)
-                    .append("  hopper-pickup-keep-valuable-meta: true").append(LINE_SEPARATOR)
-                    .append("  dispenser-bonemeal: false").append(LINE_SEPARATOR)
-                    .append("  dispenser-shear: false").append(LINE_SEPARATOR)
-                    .append("  copper-golem-transactions: false").append(LINE_SEPARATOR)
-                    .append("  crafter-transactions: false").append(LINE_SEPARATOR)
-                    .append("  furnace-transactions: false").append(LINE_SEPARATOR)
-                    .append("  cobble-generator: false").append(LINE_SEPARATOR)
-                    .append("  frost-walker: false").append(LINE_SEPARATOR)
-                    .append("  sponge-absorb: true").append(LINE_SEPARATOR)
-                    .append("  cauldron-change: true").append(LINE_SEPARATOR)
-                    .append("  cauldron-natural-change: false").append(LINE_SEPARATOR)
-                    .append("  player-block-modify: true").append(LINE_SEPARATOR)
-                    .append("  bucket-entity: true").append(LINE_SEPARATOR)
-                    .append("  indirect-player-attribution: true").append(LINE_SEPARATOR)
-                    .append("  explosion-player-attribution: false").append(LINE_SEPARATOR)
-                    .append("  liquid-tracking-max-age-seconds: 120").append(LINE_SEPARATOR)
-                    .append("  fire-tracking-max-age-seconds: 120").append(LINE_SEPARATOR)
-                    .append("  entity-change:").append(LINE_SEPARATOR)
-                    .append("    wither-block-change: true").append(LINE_SEPARATOR)
-                    .append("    enderdragon: true").append(LINE_SEPARATOR)
-                    .append("    enderman: false").append(LINE_SEPARATOR)
-                    .append("    villager-farming: false").append(LINE_SEPARATOR)
-                    .append("    sheep-grazing: false").append(LINE_SEPARATOR)
-                    .append("    fox-berries: false").append(LINE_SEPARATOR)
-                    .append("    snowman-snow: false").append(LINE_SEPARATOR)
-                    .append("    ravager-zombie-silverfish: true").append(LINE_SEPARATOR)
-                    .append("    boat-lily-pad: false").append(LINE_SEPARATOR)
-                    .append("  mob-farms:").append(LINE_SEPARATOR)
-                    .append("    entity-kills-environmental: false").append(LINE_SEPARATOR)
-                    .append("    vehicle-destroy-environmental: false").append(LINE_SEPARATOR)
-                    .append("    mob-farm-kills: true").append(LINE_SEPARATOR)
-                    .append("    mob-farm-spawns: false").append(LINE_SEPARATOR)
-                    .append("    mob-farm-drops-pickup: false").append(LINE_SEPARATOR)
-                    .append("    protect-equipped-mobs: true").append(LINE_SEPARATOR)
-                    .append(LINE_SEPARATOR)
-                    .append("# Machine container coalescing (x9999) & interaction deduplication").append(LINE_SEPARATOR)
-                    .append("farm-control:").append(LINE_SEPARATOR)
-                    .append("  enabled: true").append(LINE_SEPARATOR)
-                    .append("  container-coalescing:").append(LINE_SEPARATOR)
-                    .append("    enabled: true").append(LINE_SEPARATOR)
-                    .append("    window-seconds: auto").append(LINE_SEPARATOR)
-                    .append("    hot-summary-max-amount: 9999").append(LINE_SEPARATOR)
-                    .append("  player-interaction-dedup:").append(LINE_SEPARATOR)
-                    .append("    enabled: true").append(LINE_SEPARATOR)
-                    .append("  rules:").append(LINE_SEPARATOR)
-                    .append("    machine-container:").append(LINE_SEPARATOR)
-                    .append("      mode: enforce").append(LINE_SEPARATOR)
-                    .append("      action: COALESCE").append(LINE_SEPARATOR);
+            appendDefaultSections(additions);
         }
 
         if (additions.length() > 0) {
             Files.writeString(file.toPath(), additions, StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
         }
+    }
+
+    private static boolean writeBundledConfigTemplate(final File file) throws IOException {
+        try (InputStream bundled = Config.class.getResourceAsStream("/config.yml")) {
+            if (bundled == null) {
+                return false;
+            }
+            String template = new String(bundled.readAllBytes(), StandardCharsets.UTF_8);
+            if (template.isBlank()) {
+                return false;
+            }
+            if (file.getParentFile() != null) {
+                file.getParentFile().mkdirs();
+            }
+            Files.writeString(file.toPath(), template, StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+            return true;
+        }
+    }
+
+    private void appendMissingDefaultEntries(final StringBuilder additions, final boolean writeHeader) {
+        for (Map.Entry<String, String> entry : DEFAULT_VALUES.entrySet()) {
+            String key = entry.getKey();
+            if (shouldSkipMissingOption(key)) {
+                continue;
+            }
+
+            String defaultValue = resolveMissingDefaultValue(key, entry.getValue(), writeHeader);
+            appendOptionHeader(additions, key);
+            additions.append(key).append(": ").append(defaultValue).append(LINE_SEPARATOR);
+        }
+    }
+
+    private boolean shouldSkipMissingOption(final String key) {
+        return this.config.get(key) != null || (key.equals("auto-purge") && VersionUtils.isCommunityEdition());
+    }
+
+    private String resolveMissingDefaultValue(final String key, final String fallbackValue, final boolean writeHeader) {
+        if (key.equals("database-type") && !writeHeader) {
+            return this.getBoolean("use-mysql") ? "mysql" : "postgresql";
+        }
+        return fallbackValue;
+    }
+
+    private static void appendOptionHeader(final StringBuilder additions, final String key) {
+        String[] header = HEADERS.get(key);
+        if (header == null) {
+            return;
+        }
+        additions.append(LINE_SEPARATOR);
+        for (String headerLine : header) {
+            additions.append(headerLine).append(LINE_SEPARATOR);
+        }
+    }
+
+    private static void appendDefaultSections(final StringBuilder additions) {
+        additions.append(LINE_SEPARATOR)
+                .append("# Memory").append(LINE_SEPARATOR)
+                .append("memory:").append(LINE_SEPARATOR)
+                .append("  profile: auto").append(LINE_SEPARATOR)
+                .append("  queue: auto").append(LINE_SEPARATOR)
+                .append("  disk-spill: auto").append(LINE_SEPARATOR)
+                .append("  rollback: auto").append(LINE_SEPARATOR)
+                .append("  cache: auto").append(LINE_SEPARATOR)
+                .append("  dedup-cache: auto").append(LINE_SEPARATOR)
+                .append(LINE_SEPARATOR)
+                .append("# Fine-grained machine & mob logging toggles").append(LINE_SEPARATOR)
+                .append("logging:").append(LINE_SEPARATOR)
+                .append("  hopper-container-transfer: false").append(LINE_SEPARATOR)
+                .append("  hopper-pickup: false").append(LINE_SEPARATOR)
+                .append("  hopper-pickup-keep-player-drops: true").append(LINE_SEPARATOR)
+                .append("  hopper-pickup-keep-valuable-meta: true").append(LINE_SEPARATOR)
+                .append("  dispenser-bonemeal: false").append(LINE_SEPARATOR)
+                .append("  dispenser-shear: false").append(LINE_SEPARATOR)
+                .append("  copper-golem-transactions: false").append(LINE_SEPARATOR)
+                .append("  crafter-transactions: false").append(LINE_SEPARATOR)
+                .append("  furnace-transactions: false").append(LINE_SEPARATOR)
+                .append("  cobble-generator: false").append(LINE_SEPARATOR)
+                .append("  frost-walker: false").append(LINE_SEPARATOR)
+                .append("  sponge-absorb: true").append(LINE_SEPARATOR)
+                .append("  cauldron-change: true").append(LINE_SEPARATOR)
+                .append("  cauldron-natural-change: false").append(LINE_SEPARATOR)
+                .append("  player-block-modify: true").append(LINE_SEPARATOR)
+                .append("  bucket-entity: true").append(LINE_SEPARATOR)
+                .append("  indirect-player-attribution: true").append(LINE_SEPARATOR)
+                .append("  explosion-player-attribution: false").append(LINE_SEPARATOR)
+                .append("  liquid-tracking-max-age-seconds: 120").append(LINE_SEPARATOR)
+                .append("  fire-tracking-max-age-seconds: 120").append(LINE_SEPARATOR)
+                .append("  entity-change:").append(LINE_SEPARATOR)
+                .append("    wither-block-change: true").append(LINE_SEPARATOR)
+                .append("    enderdragon: true").append(LINE_SEPARATOR)
+                .append("    enderman: false").append(LINE_SEPARATOR)
+                .append("    villager-farming: false").append(LINE_SEPARATOR)
+                .append("    sheep-grazing: false").append(LINE_SEPARATOR)
+                .append("    fox-berries: false").append(LINE_SEPARATOR)
+                .append("    snowman-snow: false").append(LINE_SEPARATOR)
+                .append("    ravager-zombie-silverfish: true").append(LINE_SEPARATOR)
+                .append("    boat-lily-pad: false").append(LINE_SEPARATOR)
+                .append("  mob-farms:").append(LINE_SEPARATOR)
+                .append("    entity-kills-environmental: false").append(LINE_SEPARATOR)
+                .append("    vehicle-destroy-environmental: false").append(LINE_SEPARATOR)
+                .append("    mob-farm-kills: true").append(LINE_SEPARATOR)
+                .append("    mob-farm-spawns: false").append(LINE_SEPARATOR)
+                .append("    mob-farm-drops-pickup: false").append(LINE_SEPARATOR)
+                .append("    protect-equipped-mobs: true").append(LINE_SEPARATOR)
+                .append(LINE_SEPARATOR)
+                .append("# Machine container coalescing (x9999) & interaction deduplication").append(LINE_SEPARATOR)
+                .append("farm-control:").append(LINE_SEPARATOR)
+                .append("  enabled: true").append(LINE_SEPARATOR)
+                .append("  container-coalescing:").append(LINE_SEPARATOR)
+                .append("    enabled: true").append(LINE_SEPARATOR)
+                .append("    window-seconds: auto").append(LINE_SEPARATOR)
+                .append("    hot-summary-max-amount: 9999").append(LINE_SEPARATOR)
+                .append("  player-interaction-dedup:").append(LINE_SEPARATOR)
+                .append("    enabled: true").append(LINE_SEPARATOR)
+                .append("  rules:").append(LINE_SEPARATOR)
+                .append("    machine-container:").append(LINE_SEPARATOR)
+                .append("      mode: enforce").append(LINE_SEPARATOR)
+                .append("      action: COALESCE").append(LINE_SEPARATOR);
     }
 }

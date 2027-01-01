@@ -3,6 +3,7 @@ package net.coreprotect.config;
 import java.io.File;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.YamlConfiguration;
@@ -35,6 +36,7 @@ public final class MemoryConfig {
     private static final long MIN_DEDUP_BYTES = 1L * MIB;
     private static final long MAX_DEDUP_BYTES = 512L * MIB;
     private static final long BASE_CACHE_REFERENCE_BYTES = 16L * MIB;
+    private static final Set<String> ZERO_KEYWORDS = Set.of("0", "off", "false", "none", "disabled");
 
     public enum Profile {
         AUTO("auto", MemoryPolicy.AUTO),
@@ -208,66 +210,94 @@ public final class MemoryConfig {
             return defaultBytes;
         }
         String s = spec.trim().toLowerCase(Locale.ROOT).replace("_", "").replace(" ", "");
-        if (s.isEmpty() || "auto".equals(s) || "default".equals(s)) {
+        if (isDefaultSizeKeyword(s)) {
             return defaultBytes;
         }
-        if (allowZero && ("0".equals(s) || "off".equals(s) || "false".equals(s) || "none".equals(s) || "disabled".equals(s))) {
+        if (allowZero && ZERO_KEYWORDS.contains(s)) {
             return 0L;
         }
         if (s.endsWith("%")) {
-            String numPart = s.substring(0, s.length() - 1).trim();
-            try {
-                double pct = Double.parseDouble(numPart);
-                if (!Double.isFinite(pct) || pct < 0.0d || (!allowZero && pct == 0.0d)) {
-                    return defaultBytes;
-                }
-                if (pct == 0.0d) {
-                    return 0L;
-                }
-                long safeHeap = Math.max(256L * MIB, maxHeapBytes);
-                return Math.round(safeHeap * (pct / 100.0d));
-            }
-            catch (NumberFormatException ignored) {
-                return defaultBytes;
-            }
+            return parsePercentageSpec(s, maxHeapBytes, defaultBytes, allowZero);
         }
+        return parseByteSizeSpec(s, defaultBytes, allowZero);
+    }
 
-        long multiplier = MIB; // bare numbers default to MiB
-        String numPart = s;
-        if (s.endsWith("gib") || s.endsWith("gb") || s.endsWith("g")) {
-            multiplier = GIB;
-            numPart = stripSuffix(s, "gib", "gb", "g");
-        }
-        else if (s.endsWith("mib") || s.endsWith("mb") || s.endsWith("m")) {
-            multiplier = MIB;
-            numPart = stripSuffix(s, "mib", "mb", "m");
-        }
-        else if (s.endsWith("kib") || s.endsWith("kb") || s.endsWith("k")) {
-            multiplier = KIB;
-            numPart = stripSuffix(s, "kib", "kb", "k");
-        }
-        else if (s.endsWith("b")) {
-            multiplier = 1L;
-            numPart = s.substring(0, s.length() - 1);
-        }
+    private static boolean isDefaultSizeKeyword(String s) {
+        return s.isEmpty() || "auto".equals(s) || "default".equals(s);
+    }
 
-        try {
-            double value = Double.parseDouble(numPart);
-            if (!Double.isFinite(value) || value < 0.0d || (!allowZero && value == 0.0d)) {
-                return defaultBytes;
-            }
-            if (value == 0.0d) {
-                return 0L;
-            }
-            double bytes = value * (double) multiplier;
-            if (bytes >= (double) Long.MAX_VALUE) {
-                return Long.MAX_VALUE;
-            }
-            return Math.max(1L, Math.round(bytes));
-        }
-        catch (NumberFormatException ignored) {
+    private static long parsePercentageSpec(String s, long maxHeapBytes, long defaultBytes, boolean allowZero) {
+        String numPart = s.substring(0, s.length() - 1).trim();
+        double pct = parseValidNonNegativeDouble(numPart, allowZero);
+        if (Double.isNaN(pct)) {
             return defaultBytes;
         }
+        if (pct == 0.0d) {
+            return 0L;
+        }
+        long safeHeap = Math.max(256L * MIB, maxHeapBytes);
+        return Math.round(safeHeap * (pct / 100.0d));
+    }
+
+    private static long parseByteSizeSpec(String s, long defaultBytes, boolean allowZero) {
+        ScaledNumber scaled = extractScaledNumber(s);
+        double value = parseValidNonNegativeDouble(scaled.numberPart(), allowZero);
+        if (Double.isNaN(value)) {
+            return defaultBytes;
+        }
+        if (value == 0.0d) {
+            return 0L;
+        }
+        double bytes = value * (double) scaled.multiplier();
+        if (bytes >= (double) Long.MAX_VALUE) {
+            return Long.MAX_VALUE;
+        }
+        return Math.max(1L, Math.round(bytes));
+    }
+
+    private static double parseValidNonNegativeDouble(String numPart, boolean allowZero) {
+        try {
+            double value = Double.parseDouble(numPart);
+            if (!Double.isFinite(value) || value < 0.0d) {
+                return Double.NaN;
+            }
+            if (!allowZero && value == 0.0d) {
+                return Double.NaN;
+            }
+            return value;
+        }
+        catch (NumberFormatException ignored) {
+            // Invalid numeric input falls back to caller default.
+            return Double.NaN;
+        }
+    }
+
+    private record ScaledNumber(String numberPart, long multiplier) {
+    }
+
+    private static ScaledNumber extractScaledNumber(String s) {
+        if (hasAnySuffix(s, "gib", "gb", "g")) {
+            return new ScaledNumber(stripSuffix(s, "gib", "gb", "g"), GIB);
+        }
+        if (hasAnySuffix(s, "mib", "mb", "m")) {
+            return new ScaledNumber(stripSuffix(s, "mib", "mb", "m"), MIB);
+        }
+        if (hasAnySuffix(s, "kib", "kb", "k")) {
+            return new ScaledNumber(stripSuffix(s, "kib", "kb", "k"), KIB);
+        }
+        if (s.endsWith("b")) {
+            return new ScaledNumber(s.substring(0, s.length() - 1), 1L);
+        }
+        return new ScaledNumber(s, MIB); // bare numbers default to MiB
+    }
+
+    private static boolean hasAnySuffix(String value, String... suffixes) {
+        for (String suffix : suffixes) {
+            if (value.endsWith(suffix)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static double resolveFarmTrackerScale(String spec, Profile profile, long maxHeapBytes) {

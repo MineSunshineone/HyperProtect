@@ -104,73 +104,87 @@ public final class DatabaseConfigWriter {
 
         int offset = firstLineStart;
         while (offset < content.length()) {
-            int lineEnd = offset;
-            while (lineEnd < content.length() && content.charAt(lineEnd) != '\r' && content.charAt(lineEnd) != '\n') {
-                lineEnd++;
-            }
-            int nextOffset = lineEnd;
-            if (nextOffset < content.length()) {
-                char separator = content.charAt(nextOffset++);
-                if (separator == '\r' && nextOffset < content.length() && content.charAt(nextOffset) == '\n') {
-                    nextOffset++;
-                }
-            }
+            int lineEnd = findLineEnd(content, offset);
+            int nextOffset = advancePastLineBreak(content, lineEnd);
 
             String line = content.substring(offset, lineEnd);
-            String replaced = replaceScalar(line, "database-type", databaseType);
-            if (replaced != null) {
+            if (appendUpdatedConfigLine(updated, line, databaseType, type.isMySQL())) {
                 foundDatabaseType = true;
-                updated.append(replaced);
-            }
-            else {
-                replaced = replaceScalar(line, "use-mysql", Boolean.toString(type.isMySQL()));
-                updated.append(replaced == null ? line : replaced);
             }
             updated.append(content, lineEnd, nextOffset);
             offset = nextOffset;
         }
 
         if (!foundDatabaseType) {
-            if (updated.length() > firstLineStart && updated.charAt(updated.length() - 1) != '\n' && updated.charAt(updated.length() - 1) != '\r') {
-                updated.append(lineSeparator);
-            }
-            updated.append("database-type: ").append(databaseType);
-            if (terminalLineSeparator) {
-                updated.append(lineSeparator);
-            }
+            appendMissingDatabaseTypeLine(updated, firstLineStart, databaseType, lineSeparator, terminalLineSeparator);
         }
         return updated.toString().getBytes(StandardCharsets.UTF_8);
     }
 
+    private static int findLineEnd(String content, int offset) {
+        int lineEnd = offset;
+        while (lineEnd < content.length() && content.charAt(lineEnd) != '\r' && content.charAt(lineEnd) != '\n') {
+            lineEnd++;
+        }
+        return lineEnd;
+    }
+
+    private static int advancePastLineBreak(String content, int lineEnd) {
+        int nextOffset = lineEnd;
+        if (nextOffset < content.length()) {
+            char separator = content.charAt(nextOffset++);
+            if (separator == '\r' && nextOffset < content.length() && content.charAt(nextOffset) == '\n') {
+                nextOffset++;
+            }
+        }
+        return nextOffset;
+    }
+
+    private static boolean appendUpdatedConfigLine(StringBuilder updated, String line, String databaseType, boolean useMysql) {
+        String replaced = replaceScalar(line, "database-type", databaseType);
+        if (replaced != null) {
+            updated.append(replaced);
+            return true;
+        }
+        String mysqlReplaced = replaceScalar(line, "use-mysql", Boolean.toString(useMysql));
+        updated.append(mysqlReplaced == null ? line : mysqlReplaced);
+        return false;
+    }
+
+    private static void appendMissingDatabaseTypeLine(
+            StringBuilder updated,
+            int firstLineStart,
+            String databaseType,
+            String lineSeparator,
+            boolean terminalLineSeparator) {
+        if (needsLeadingLineSeparator(updated, firstLineStart)) {
+            updated.append(lineSeparator);
+        }
+        updated.append("database-type: ").append(databaseType);
+        if (terminalLineSeparator) {
+            updated.append(lineSeparator);
+        }
+    }
+
+    private static boolean needsLeadingLineSeparator(StringBuilder updated, int firstLineStart) {
+        if (updated.length() <= firstLineStart) {
+            return false;
+        }
+        char lastChar = updated.charAt(updated.length() - 1);
+        return lastChar != '\n' && lastChar != '\r';
+    }
+
     private static String replaceScalar(String line, String expectedKey, String value) {
-        int first = 0;
-        while (first < line.length() && Character.isWhitespace(line.charAt(first))) {
-            first++;
-        }
-        if (first == line.length() || line.charAt(first) == '#') {
+        int colon = findMatchingKeyColon(line, expectedKey);
+        if (colon < 0) {
             return null;
         }
 
-        int colon = line.indexOf(':', first);
-        if (colon < 0 || !line.substring(first, colon).trim().equalsIgnoreCase(expectedKey)) {
-            return null;
-        }
-
-        int valueStart = colon + 1;
-        while (valueStart < line.length() && Character.isWhitespace(line.charAt(valueStart))) {
-            valueStart++;
-        }
+        int valueStart = skipWhitespaceForward(line, colon + 1);
         int comment = findComment(line, valueStart);
-        int valueEnd = comment < 0 ? line.length() : comment;
-        while (valueEnd > valueStart && Character.isWhitespace(line.charAt(valueEnd - 1))) {
-            valueEnd--;
-        }
+        int valueEnd = trimWhitespaceBackward(line, valueStart, comment < 0 ? line.length() : comment);
 
-        String replacement = value;
-        if (valueStart < valueEnd && (line.charAt(valueStart) == '\'' || line.charAt(valueStart) == '"')) {
-            char quote = line.charAt(valueStart);
-            replacement = quote + value + quote;
-        }
+        String replacement = formatScalarReplacement(line, valueStart, valueEnd, value);
         String whitespace = line.substring(colon + 1, valueStart);
         if (whitespace.isEmpty()) {
             whitespace = " ";
@@ -182,29 +196,78 @@ public final class DatabaseConfigWriter {
         return line.substring(0, colon + 1) + whitespace + replacement + suffix;
     }
 
-    static int findComment(String line, int start) {
-        char quote = start < line.length() ? line.charAt(start) : '\0';
-        boolean quoted = quote == '\'' || quote == '"';
-        for (int index = quoted ? start + 1 : start; index < line.length(); index++) {
-            char character = line.charAt(index);
-            if (quoted) {
-                if (quote == '"' && character == '\\') {
-                    index++;
-                }
-                else if (character == quote) {
-                    if (quote == '\'' && index + 1 < line.length() && line.charAt(index + 1) == quote) {
-                        index++;
-                    }
-                    else {
-                        quoted = false;
-                    }
-                }
+    private static int findMatchingKeyColon(String line, String expectedKey) {
+        int first = skipWhitespaceForward(line, 0);
+        if (first == line.length() || line.charAt(first) == '#') {
+            return -1;
+        }
+        int colon = line.indexOf(':', first);
+        if (colon < 0 || !line.substring(first, colon).trim().equalsIgnoreCase(expectedKey)) {
+            return -1;
+        }
+        return colon;
+    }
+
+    private static int skipWhitespaceForward(String line, int start) {
+        int index = start;
+        while (index < line.length() && Character.isWhitespace(line.charAt(index))) {
+            index++;
+        }
+        return index;
+    }
+
+    private static int trimWhitespaceBackward(String line, int start, int end) {
+        int index = end;
+        while (index > start && Character.isWhitespace(line.charAt(index - 1))) {
+            index--;
+        }
+        return index;
+    }
+
+    private static String formatScalarReplacement(String line, int valueStart, int valueEnd, String value) {
+        if (valueStart < valueEnd) {
+            char firstChar = line.charAt(valueStart);
+            if (firstChar == '\'' || firstChar == '"') {
+                return firstChar + value + firstChar;
             }
-            else if (character == '#' && (index == start || Character.isWhitespace(line.charAt(index - 1)))) {
+        }
+        return value;
+    }
+
+    static int findComment(String line, int start) {
+        char first = start < line.length() ? line.charAt(start) : '\0';
+        int scanStart = (first == '\'' || first == '"')
+                ? scanPastQuotedPrefix(line, start, first)
+                : start;
+        for (int index = scanStart; index < line.length(); index++) {
+            if (isCommentStart(line, start, index)) {
                 return index;
             }
         }
         return -1;
+    }
+
+    private static int scanPastQuotedPrefix(String line, int start, char quote) {
+        for (int index = start + 1; index < line.length(); index++) {
+            char character = line.charAt(index);
+            if (quote == '"' && character == '\\') {
+                index++;
+            }
+            else if (character == quote) {
+                if (quote == '\'' && index + 1 < line.length() && line.charAt(index + 1) == quote) {
+                    index++;
+                }
+                else {
+                    return index + 1;
+                }
+            }
+        }
+        return line.length();
+    }
+
+    private static boolean isCommentStart(String line, int valueStart, int index) {
+        return line.charAt(index) == '#'
+                && (index == valueStart || Character.isWhitespace(line.charAt(index - 1)));
     }
 
     private static String detectLineSeparator(String content) {
@@ -216,53 +279,76 @@ public final class DatabaseConfigWriter {
     }
 
     private static void copyAttributes(Path source, Path target) throws IOException {
-        boolean ownerCopied = false;
+        boolean posixOwnerCopied = copyPosixAttributes(source, target);
+        boolean aclOwnerCopied = copyAclAttributes(source, target);
+        if (!posixOwnerCopied && !aclOwnerCopied) {
+            copyOwnerAttribute(source, target);
+        }
+        copyDosAttributes(source, target);
+    }
+
+    private static boolean copyPosixAttributes(Path source, Path target) throws IOException {
         PosixFileAttributeView sourcePosix = Files.getFileAttributeView(source, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
         PosixFileAttributeView targetPosix = Files.getFileAttributeView(target, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
-        if (sourcePosix != null && targetPosix != null) {
-            PosixFileAttributes attributes = sourcePosix.readAttributes();
-            try {
-                targetPosix.setOwner(attributes.owner());
-                ownerCopied = true;
-            }
-            catch (FileSystemException | UnsupportedOperationException ignored) {
-            }
-            try {
-                targetPosix.setGroup(attributes.group());
-            }
-            catch (FileSystemException | UnsupportedOperationException ignored) {
-            }
-            targetPosix.setPermissions(attributes.permissions());
+        if (sourcePosix == null || targetPosix == null) {
+            return false;
         }
+        boolean ownerCopied = false;
+        PosixFileAttributes attributes = sourcePosix.readAttributes();
+        try {
+            targetPosix.setOwner(attributes.owner());
+            ownerCopied = true;
+        }
+        catch (FileSystemException | UnsupportedOperationException ignored) {
+            // Owner modification unsupported or unprivileged on target filesystem.
+        }
+        try {
+            targetPosix.setGroup(attributes.group());
+        }
+        catch (FileSystemException | UnsupportedOperationException ignored) {
+            // Group modification unsupported or unprivileged on target filesystem.
+        }
+        targetPosix.setPermissions(attributes.permissions());
+        return ownerCopied;
+    }
 
+    private static boolean copyAclAttributes(Path source, Path target) throws IOException {
         AclFileAttributeView sourceAcl = Files.getFileAttributeView(source, AclFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
         AclFileAttributeView targetAcl = Files.getFileAttributeView(target, AclFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
-        if (sourceAcl != null && targetAcl != null) {
+        if (sourceAcl == null || targetAcl == null) {
+            return false;
+        }
+        boolean ownerCopied = false;
+        try {
+            targetAcl.setOwner(sourceAcl.getOwner());
+            ownerCopied = true;
+        }
+        catch (FileSystemException | UnsupportedOperationException ignored) {
+            // ACL owner modification unsupported on target filesystem.
+        }
+        try {
+            targetAcl.setAcl(sourceAcl.getAcl());
+        }
+        catch (FileSystemException | UnsupportedOperationException ignored) {
+            // ACL entries unsupported on target filesystem.
+        }
+        return ownerCopied;
+    }
+
+    private static void copyOwnerAttribute(Path source, Path target) throws IOException {
+        FileOwnerAttributeView sourceOwner = Files.getFileAttributeView(source, FileOwnerAttributeView.class, LinkOption.NOFOLLOW_LINKS);
+        FileOwnerAttributeView targetOwner = Files.getFileAttributeView(target, FileOwnerAttributeView.class, LinkOption.NOFOLLOW_LINKS);
+        if (sourceOwner != null && targetOwner != null) {
             try {
-                targetAcl.setOwner(sourceAcl.getOwner());
-                ownerCopied = true;
+                targetOwner.setOwner(sourceOwner.getOwner());
             }
             catch (FileSystemException | UnsupportedOperationException ignored) {
-            }
-            try {
-                targetAcl.setAcl(sourceAcl.getAcl());
-            }
-            catch (FileSystemException | UnsupportedOperationException ignored) {
+                // Owner preservation unsupported on target filesystem.
             }
         }
+    }
 
-        if (!ownerCopied) {
-            FileOwnerAttributeView sourceOwner = Files.getFileAttributeView(source, FileOwnerAttributeView.class, LinkOption.NOFOLLOW_LINKS);
-            FileOwnerAttributeView targetOwner = Files.getFileAttributeView(target, FileOwnerAttributeView.class, LinkOption.NOFOLLOW_LINKS);
-            if (sourceOwner != null && targetOwner != null) {
-                try {
-                    targetOwner.setOwner(sourceOwner.getOwner());
-                }
-                catch (FileSystemException | UnsupportedOperationException ignored) {
-                }
-            }
-        }
-
+    private static void copyDosAttributes(Path source, Path target) throws IOException {
         DosFileAttributeView sourceDos = Files.getFileAttributeView(source, DosFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
         DosFileAttributeView targetDos = Files.getFileAttributeView(target, DosFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
         if (sourceDos != null && targetDos != null) {
