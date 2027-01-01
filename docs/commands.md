@@ -57,6 +57,7 @@ Deletes historical records (never world blocks or live entities). **Back up your
 ```
 
 - **Minimum age**: `≥30d` in-game; `≥24h` from console. Example: `/hp purge t:30d` keeps the last 30 days.
+- **Online cleanup**: A cutoff alone runs online on all backends. Manual filters and two-sided time ranges pause audit writes. For scheduled online cleanup by log category and world, see [Automatic Data Retention](config.md#automatic-data-retention).
 - **World filter**: `r:#world_nether` limits deletion to that world.
 - **Radius filter (in-game only)**: `r:50` or `r:50x10` (horizontal × vertical, capped by `max-radius`). Must be combined with `i:` or `a:kill`; applies to your current world only (cannot combine with `r:#world`).
 - **Blocks & entity kills**:
@@ -64,7 +65,7 @@ Deletes historical records (never world blocks or live entities). **Back up your
   - `/hp purge t:30d a:kill` removes all entity kills and their saved rollback data.
   - `/hp purge t:30d i:zombie,skeleton` removes matching kills (blocks and entities can mix in `i:`, but `a:kill` cannot mix with blocks).
   - `/hp purge t:30d a:kill e:villager,wolf` removes kills except those types. `e:` accepts entity types only, requires `a:kill` or an entity `i:`, takes precedence over `i:`, and aborts on unknown IDs.
-- **Preview**: Add `#preview` (e.g. `/hp purge t:30d a:kill i:zombie r:#world #preview`) for a read-only estimate (`1000+` is a lower bound; auxiliary records excluded; never runs `#optimize`).
+- **Preview**: For block or kill filters, add `#preview` (e.g. `/hp purge t:30d a:kill i:zombie r:#world #preview`) for a read-only estimate (`1000+` is a lower bound; auxiliary records excluded; never runs `#optimize`).
 - **Database optimization (`#optimize`)**: Allowed on unfiltered time purges only (rejected with world or target filters).
   - **PostgreSQL / TimescaleDB**: Sweeps orphaned entity records, collects unused deduplication dictionary entries (briefly pausing writes), and runs `VACUUM ANALYZE` on mutable tables (plus optional native PG 19+ `REPACK` when `postgres-repack-max-mib` is configured).
   - **MySQL / MariaDB**: Sweeps orphaned entity records (requires `CREATE TEMPORARY TABLES`) and runs `OPTIMIZE LOCAL TABLE` (can be slow and is usually unnecessary).

@@ -1,5 +1,6 @@
 package net.coreprotect.thread;
 
+import java.time.LocalDateTime;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -348,6 +349,7 @@ public class CacheHandler implements Runnable {
                     MachineContainerCoalescer.active().flushExpired();
 
                     if (tick % 5 == 0) {
+                        owner.databaseResources().maintenance().dispatchDailyAutoPurge(LocalDateTime.now(), this::dispatchMaintenance);
                         cleanupDispenserCache();
                         cleanupPopulatedChunks();
                         cleanupHopperCaches();
@@ -394,17 +396,21 @@ public class CacheHandler implements Runnable {
             asyncExecutor.accept(Database::ensureNativePartitions);
         }
         Config global = Config.getGlobal();
-        dispatchPeriodicAutoPurge(tick, databaseType, global != null ? global.autoPurgeRetentionSeconds() : 0L, asyncExecutor);
+        dispatchPeriodicAutoPurge(tick, databaseType, global.autoPurgeRetentionSeconds(), asyncExecutor);
     }
 
     public static void dispatchPeriodicAutoPurge(int tick, DatabaseType databaseType, long retentionSeconds, Consumer<Runnable> asyncExecutor) {
         if (tick <= 0 || tick % POSTGRES_MAINTENANCE_INTERVAL_TICKS != 0
-                || databaseType == null || !databaseType.isPostgreSQL()
+                || databaseType == null
                 || retentionSeconds < Config.MIN_AUTO_PURGE_RETENTION_SECONDS
                 || asyncExecutor == null) {
             return;
         }
-        asyncExecutor.accept(Database::runAutoPurgeIfEnabled);
+        Config scheduled = Config.getGlobal();
+        if (scheduled.AUTO_PURGE_POLICY.dailyAt() != null) return;
+        asyncExecutor.accept(() -> {
+            if (scheduled == Config.getGlobal()) Database.runAutoPurgeIfEnabled();
+        });
     }
 
     private static void cleanupEntityBlockMapper() {

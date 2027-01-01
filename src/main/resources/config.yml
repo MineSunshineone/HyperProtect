@@ -53,6 +53,12 @@ mysql-password: ""
 language: en
 # Automatically purge expired data (e.g. 30d, 90d, 12w, 6mo; false to disable)
 auto-purge: false
+# Every ~6 hours (interval), or daily at server-local HH:mm, e.g. "03:30"
+auto-purge-time: interval
+# all, or a comma-separated list: chat, command, session, sign, item, container, entity_container, entity_interaction
+auto-purge-tables: all
+# "*" for every world, or an exact world name with an explicit table list
+auto-purge-world: "*"
 # Check for updates on startup
 check-updates: true
 

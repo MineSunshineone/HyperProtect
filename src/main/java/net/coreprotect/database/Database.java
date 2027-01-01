@@ -9,7 +9,6 @@ import java.sql.SQLException;
 import java.sql.SQLIntegrityConstraintViolationException;
 import java.sql.Statement;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -25,6 +24,7 @@ import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.inventory.ItemStack;
 
+import net.coreprotect.config.AutoPurgePolicy;
 import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.config.MemoryConfig;
@@ -41,9 +41,11 @@ import net.coreprotect.utility.Color;
 import net.coreprotect.utility.ErrorReporter;
 import net.coreprotect.utility.ItemUtils;
 import net.coreprotect.utility.Throwables;
+import net.coreprotect.utility.WorldUtils;
 
 import top.minesunshineone.hyperprotect.config.ConnectionPoolSettings;
 import top.minesunshineone.hyperprotect.database.capability.DatabaseCatalogProbe;
+import top.minesunshineone.hyperprotect.database.mysql.MysqlPurgeExecutor;
 import top.minesunshineone.hyperprotect.database.mysql.MysqlSchema;
 import top.minesunshineone.hyperprotect.database.postgres.DeduplicationStore;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresAdvisoryLock;
@@ -522,13 +524,23 @@ public class Database extends Queue {
     }
 
     static Connection openMaintenanceConnection(DatabaseResources owner, boolean force) {
+        return openMaintenanceConnection(owner, force, false);
+    }
+
+    /** Do not monopolize the only pooled audit writer during online retention. */
+    public static Connection openOnlinePurgeConnection(DatabaseResources owner) {
+        return openMaintenanceConnection(owner, false, true);
+    }
+
+    private static Connection openMaintenanceConnection(DatabaseResources owner, boolean force, boolean dedicated) {
         if (!databaseAccessAllowed(force)) return null;
         Consumer.lockDatabaseAccess();
         try {
             if (owner != CoreProtectRuntime.installed().databaseResources() || !databaseAccessAllowed(force)) return null;
             DatabaseType type = ConfigHandler.databaseType;
-            if (type == null || !type.isPostgreSQL()) return openRegisteredConnection(owner, force, true);
-            Connection connection = openDirectPostgresMaintenanceConnection(type);
+            if (dedicated && (type == null || !isActiveDatabaseOpen())) return null;
+            if (type == null || (type.isMySQL() && !dedicated)) return openRegisteredConnection(owner, force, true);
+            Connection connection = type.isMySQL() ? openDirectMySQLConnection(40_000) : openDirectPostgresMaintenanceConnection(type);
             if (owner != CoreProtectRuntime.installed().databaseResources()) {
                 connection.close();
                 return null;
@@ -1125,7 +1137,7 @@ public class Database extends Queue {
     }
 
     /**
-     * Executes scheduled online auto-purge when {@code auto-purge} is enabled on PostgreSQL / TimescaleDB.
+     * Executes scheduled online retention for the active database.
      * Runs on a dedicated maintenance connection without pausing the Consumer write loop.
      */
     public static void runAutoPurgeIfEnabled() {
@@ -1139,18 +1151,32 @@ public class Database extends Queue {
             long retentionSeconds,
             long nowEpochSeconds,
             PostgresPurgeExecutor.CancellationCheck cancellationCheck) throws SQLException, InterruptedException {
-        if (connection == null || databaseType == null || !databaseType.isPostgreSQL()
-                || retentionSeconds < Config.MIN_AUTO_PURGE_RETENTION_SECONDS) {
-            return null;
+        return runAutoPurge(connection, databaseType, prefix, retentionSeconds, nowEpochSeconds,
+                AutoPurgePolicy.DEFAULT, cancellationCheck);
+    }
+
+    static PostgresPurgeExecutor.PurgeSummary runAutoPurge(Connection connection, DatabaseType databaseType,
+            String prefix, long retentionSeconds, long nowEpochSeconds, AutoPurgePolicy policy,
+            PostgresPurgeExecutor.CancellationCheck cancellationCheck) throws SQLException, InterruptedException {
+        if (connection == null || databaseType == null || retentionSeconds < Config.MIN_AUTO_PURGE_RETENTION_SECONDS
+                || nowEpochSeconds <= retentionSeconds) return null;
+        int worldId = 0;
+        if (!policy.world().equals("*")) {
+            worldId = WorldUtils.findWorldId(connection, policy.world());
+            if (worldId <= 0) {
+                LOGGER.warning("Unknown auto-purge-world '" + policy.world() + "'; skipping auto-purge");
+                return null;
+            }
         }
-        long cutoff = nowEpochSeconds - retentionSeconds;
-        if (cutoff <= 0L) {
-            return null;
+        PurgeFilter filter = new PurgeFilter(0, nowEpochSeconds - retentionSeconds, worldId, null,
+                List.of(), List.of(), List.of(), false);
+        if (databaseType.isPostgreSQL() && policy.allTables()) {
+            return PostgresPurgeExecutor.executeOnlinePurge(connection, databaseType, prefix, filter, cancellationCheck);
         }
-        PurgeFilter filter = new PurgeFilter(
-                0L, cutoff, 0, null,
-                Collections.emptyList(), Collections.emptyList(), Collections.emptyList(), false);
-        return PostgresPurgeExecutor.executeOnlinePurge(connection, databaseType, prefix, filter, cancellationCheck);
+        long rows = databaseType.isMySQL()
+                ? MysqlPurgeExecutor.purge(connection, prefix, filter, policy, cancellationCheck)
+                : PostgresPurgeExecutor.executeScopedPurge(connection, databaseType, prefix, filter, policy.tables(), cancellationCheck);
+        return new PostgresPurgeExecutor.PurgeSummary(0, rows, 0, 0);
     }
 
     private static void createPostgreSQLTables(String prefix, Connection forceConnection, DatabaseType databaseType, boolean purge, boolean createIndexes) {

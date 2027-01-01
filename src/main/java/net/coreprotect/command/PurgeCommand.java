@@ -48,12 +48,12 @@ import net.coreprotect.utility.VersionUtils;
 import net.coreprotect.utility.WorldUtils;
 
 import top.minesunshineone.hyperprotect.database.PurgeLease;
+import top.minesunshineone.hyperprotect.database.mysql.MysqlPurgeExecutor;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresPurgeExecutor;
 
 public class PurgeCommand {
 
     private static final long CONNECTION_DRAIN_TIMEOUT_MILLIS = 60000L;
-    private static final int MYSQL_ONLINE_DELETE_BATCH_SIZE = 10_000;
     private static volatile Thread activePurgeThread;
     private static volatile Statement activePurgeStatement;
     private static volatile boolean shutdownCancellationRequested;
@@ -774,7 +774,7 @@ public class PurgeCommand {
     static void runPurge(CommandSender player, PurgeFilter filter, boolean optimize, Runnable announce) {
         PurgeRunState state = new PurgeRunState();
         try {
-            if (!preparePurgeExecution(player, filter, announce, state)) {
+            if (!preparePurgeExecution(player, filter, optimize, announce, state)) {
                 return;
             }
             if (!executeLockedPurgeWork(player, filter, optimize, state)) {
@@ -793,7 +793,7 @@ public class PurgeCommand {
         }
     }
 
-    private static boolean preparePurgeExecution(CommandSender player, PurgeFilter filter, Runnable announce, PurgeRunState state)
+    private static boolean preparePurgeExecution(CommandSender player, PurgeFilter filter, boolean optimize, Runnable announce, PurgeRunState state)
             throws InterruptedException, SQLException {
         requirePurgeNotCancelled();
         if (Consumer.isPersistenceHalted()) {
@@ -803,7 +803,8 @@ public class PurgeCommand {
         var selectedPool = ConfigHandler.databaseSnapshot().write();
         var selectedType = ConfigHandler.databaseType;
         state.retainedPrefix = ConfigHandler.prefix;
-        state.lease = PurgeLease.acquire(selectedType, filter);
+        state.lease = optimize && selectedType != null && selectedType.isMySQL()
+                ? PurgeLease.exclusive() : PurgeLease.acquire(selectedType, filter);
         Consumer.OperationStartResult startResult = state.lease.result();
         if (startResult != Consumer.OperationStartResult.STARTED) {
             Chat.sendGlobalMessage(player, Phrase.build(purgeLeaseFailurePhrase(startResult)));
@@ -842,7 +843,8 @@ public class PurgeCommand {
         requirePurgeNotCancelled();
         for (int i = 0; i <= 5; i++) {
             requirePurgeNotCancelled();
-            Connection connection = Database.openMaintenanceConnection(exclusive);
+            Connection connection = exclusive ? Database.openMaintenanceConnection(true)
+                    : Database.openOnlinePurgeConnection(CoreProtectRuntime.active().databaseResources());
             if (connection != null) {
                 return connection;
             }
@@ -895,8 +897,8 @@ public class PurgeCommand {
     }
 
     private static long executePrimaryPurgeDeletes(Connection connection, CommandSender player, PurgeFilter filter,
-            String retainedPrefix, boolean onlinePostgresPurge) throws Exception {
-        if (onlinePostgresPurge) {
+            String retainedPrefix, boolean online) throws Exception {
+        if (online && ConfigHandler.databaseType.isPostgreSQL()) {
             PostgresPurgeExecutor.PurgeSummary summary = PostgresPurgeExecutor.executeOnlinePurge(
                     connection,
                     ConfigHandler.databaseType,
@@ -1105,18 +1107,8 @@ public class PurgeCommand {
      * Online batched MySQL deletion ({@code DELETE ... LIMIT 10000}) to avoid long InnoDB gap/undo locks.
      */
     static long executeBatchedMySqlDelete(Connection connection, String fullTable, String condition) throws SQLException, InterruptedException {
-        String batchedQuery = "DELETE FROM " + fullTable + " WHERE " + condition + " LIMIT " + MYSQL_ONLINE_DELETE_BATCH_SIZE;
-        long totalRemoved = 0L;
-        for (;;) {
-            requirePurgeNotCancelled();
-            long batchRemoved = executePurgeUpdate(connection, batchedQuery);
-            totalRemoved += batchRemoved;
-            Database.renewRelationalLockOnConnection(connection);
-            if (batchRemoved < MYSQL_ONLINE_DELETE_BATCH_SIZE) {
-                break;
-            }
-        }
-        return totalRemoved;
+        return MysqlPurgeExecutor.batches(connection, "DELETE FROM " + fullTable + " WHERE " + condition,
+                sql -> executePurgeUpdate(connection, sql));
     }
 
     private static long deleteMySqlKillRows(Connection connection, String entityQuery, String blockQuery) throws SQLException, InterruptedException {
@@ -1179,8 +1171,6 @@ public class PurgeCommand {
     }
 
     public static long deleteOrphanedEntityRows(Connection connection, String retainedPrefix, PurgeFilter filter) throws Exception {
-        long cutoff = filter.endTime();
-        long startTime = filter.startTime();
         boolean isPostgres = ConfigHandler.databaseType != null && ConfigHandler.databaseType.isPostgreSQL();
         int batchSize = PostgresPurgeExecutor.DEFAULT_DELETE_BATCH_SIZE;
 
@@ -1191,23 +1181,7 @@ public class PurgeCommand {
             return executeKeysetBatchedPurgeCte(connection, buildPostgresUnreferencedSpawnDeleteSql(retainedPrefix, filter, batchSize), batchSize);
         }
 
-        String query;
-        requirePurgeNotCancelled();
-        query = "UPDATE " + retainedPrefix + "entity_spawn SET kill_rowid=NULL WHERE time < " + cutoff
-                + " AND kill_rowid IS NOT NULL AND NOT EXISTS (SELECT 1 FROM " + retainedPrefix + "entity WHERE "
-                + retainedPrefix + "entity.rowid=" + retainedPrefix + "entity_spawn.kill_rowid)";
-        executePurgeUpdate(connection, query);
-
-        requirePurgeNotCancelled();
-        String blockTimeBound = "time < " + cutoff + (startTime > 0L ? " AND time >= " + startTime : "");
-        query = "UPDATE " + retainedPrefix + "entity_spawn SET block_rowid=NULL WHERE " + blockTimeBound
-                + " AND block_rowid IS NOT NULL AND NOT EXISTS (SELECT 1 FROM " + retainedPrefix + "block WHERE "
-                + retainedPrefix + "block.rowid=" + retainedPrefix + "entity_spawn.block_rowid)";
-        executePurgeUpdate(connection, query);
-
-        requirePurgeNotCancelled();
-        query = "DELETE FROM " + retainedPrefix + "entity_spawn WHERE " + filter.unreferencedSpawnCondition(retainedPrefix);
-        return executePurgeUpdate(connection, query);
+        return MysqlPurgeExecutor.purgeSpawns(connection, retainedPrefix, filter, sql -> executePurgeUpdate(connection, sql));
     }
 
     static String buildPostgresKillNullSql(String retainedPrefix, PurgeFilter filter, int batchSize) {

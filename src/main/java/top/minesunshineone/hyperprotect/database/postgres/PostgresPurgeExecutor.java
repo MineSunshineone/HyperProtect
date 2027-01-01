@@ -88,7 +88,7 @@ public final class PostgresPurgeExecutor {
      * (global time-based cutoff with no world/radius/material/entity-kill restriction).
      */
     public static boolean canRunOnline(PurgeFilter filter) {
-        return filter != null && filter.purgesEntitiesByTime() && filter.startTime() <= 0L && filter.endTime() > 0L;
+        return filter != null && filter.isCutoffOnly();
     }
 
     private static final class OnlinePurgeCounters {
@@ -125,7 +125,7 @@ public final class PostgresPurgeExecutor {
         for (String table : PostgresSchema.ALL_EVENT_TABLES) {
             checkCancelled(cancellationCheck);
             String fullTable = p + table;
-            String condition = buildEventTableDeleteCondition(filter, table, p, databaseType);
+            String condition = filter.deleteCondition(table, p, databaseType);
             if (databaseType.isTimescaleDB()) {
                 List<TimescaleChunk> targeted = dropOrQueueTimescaleChunks(
                         connection, p, table, fullTable, cutoff, tsProfile, cancellationCheck, counters);
@@ -307,7 +307,7 @@ public final class PostgresPurgeExecutor {
 
         for (String table : tables) {
             checkCancelled(cancellationCheck);
-            String condition = buildEventTableDeleteCondition(filter, table, p, resolvedType);
+            String condition = filter.deleteCondition(table, p, resolvedType);
             if (condition == null) {
                 continue;
             }
@@ -321,7 +321,9 @@ public final class PostgresPurgeExecutor {
             else {
                 // The parent DELETE doesn't identify which chunks changed. Let the compression
                 // policy handle them rather than locking every cold chunk in the time window.
-                totalRemoved += deleteBatched(connection, p + table, condition, filter.startTime(), filter.endTime(), DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
+                String tracking = requiresActiveEntitySpawnCheck(table) ? p + "entity_spawn" : null;
+                totalRemoved += deleteBatched(connection, p + table, condition, filter.startTime(), filter.endTime(),
+                        DEFAULT_DELETE_BATCH_SIZE, cancellationCheck, tracking);
             }
             if (PostgresRollbackState.isRollbackTrackedTable(table)) {
                 checkCancelled(cancellationCheck);
@@ -600,18 +602,6 @@ public final class PostgresPurgeExecutor {
                 if (renewLock != null) renewLock.run();
             }
         }
-    }
-
-    private static String buildEventTableDeleteCondition(PurgeFilter filter, String table, String p, DatabaseType databaseType) {
-        String condition = filter.deleteCondition(table, p, databaseType);
-        if (condition == null) {
-            return null;
-        }
-        if ("entity_container".equals(table) || "entity_interaction".equals(table)) {
-            condition += " AND NOT EXISTS (SELECT 1 FROM " + p + "entity_spawn es WHERE es.removed = 0"
-                    + " AND es.rowid = " + p + table + ".entity_spawn_rowid)";
-        }
-        return condition;
     }
 
     static String boundConditionToTimeRange(String condition, long fromInclusive, long toExclusive) {

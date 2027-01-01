@@ -47,7 +47,6 @@ public class Config {
             "unknown-logging",
             "maximum-pool-size",
             "use-mysql",
-            "auto-purge-time",
             "container-transactions",
             "player-usernames");
     private static final Map<String, Config> EXACT_CONFIG_BY_WORLD_NAME = new ConcurrentHashMap<>();
@@ -85,6 +84,7 @@ public class Config {
     public String AUTO_PURGE;
     public String AUTO_PURGE_TIME;
     public long AUTO_PURGE_RETENTION_SECONDS;
+    public AutoPurgePolicy AUTO_PURGE_POLICY = AutoPurgePolicy.DEFAULT;
     public boolean ENABLE_SSL;
     public boolean MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL;
     public boolean HOVER_EVENTS;
@@ -176,6 +176,9 @@ public class Config {
         DEFAULT_VALUES.put("postgres-async-commit", "true");
         DEFAULT_VALUES.put("language", "en");
         DEFAULT_VALUES.put("auto-purge", "false");
+        DEFAULT_VALUES.put("auto-purge-time", "interval");
+        DEFAULT_VALUES.put("auto-purge-tables", "all");
+        DEFAULT_VALUES.put("auto-purge-world", "\"*\"");
         DEFAULT_VALUES.put("inspector-action-bar", "true");
         DEFAULT_VALUES.put("check-updates", "true");
         DEFAULT_VALUES.put("error-reporting", "true");
@@ -240,6 +243,9 @@ public class Config {
         HEADERS.put("postgres-async-commit", new String[] { "# Enable asynchronous commit on PostgreSQL write connections; a DB/OS crash may lose recently acknowledged writes (up to ~3 x wal_writer_delay). Set false to use the database default." });
         HEADERS.put("language", new String[] { "# Language: en | zh-cn | zh-tw" });
         HEADERS.put("auto-purge", new String[] { "# Automatically purge expired data (e.g. 30d, 90d, 12w, 6mo; false to disable)" });
+        HEADERS.put("auto-purge-time", new String[] { "# Every ~6 hours (interval), or daily at server-local HH:mm, e.g. \"03:30\"" });
+        HEADERS.put("auto-purge-tables", new String[] { "# all, or a comma-separated list: chat, command, session, sign, item, container, entity_container, entity_interaction" });
+        HEADERS.put("auto-purge-world", new String[] { "# \"*\" for every world, or an exact world name with an explicit table list" });
         HEADERS.put("inspector-action-bar", new String[] { "# Remind players while inspection mode is active" });
         HEADERS.put("check-updates", new String[] { "# Check for updates on startup" });
         HEADERS.put("error-reporting", new String[] { "# Log detailed exception stack traces locally" });
@@ -341,9 +347,7 @@ public class Config {
         this.POSTGRES_SSL_MODE = this.getString("postgresql-sslmode", "prefer");
         this.POSTGRES_ASYNC_COMMIT = this.getBooleanAny(true, "postgres-async-commit", "postgresql-async-commit");
         this.LANGUAGE = this.getString("language");
-        this.AUTO_PURGE = this.getString("auto-purge");
-        this.AUTO_PURGE_TIME = this.getString("auto-purge-time");
-        this.AUTO_PURGE_RETENTION_SECONDS = parseAutoPurgeRetentionSeconds(this.AUTO_PURGE, this.AUTO_PURGE_TIME);
+        readAutoPurge();
         this.INSPECTOR_ACTION_BAR = this.getBoolean("inspector-action-bar");
         this.CHECK_UPDATES = this.getBoolean("check-updates");
         this.ERROR_REPORTING = this.getBoolean("error-reporting");
@@ -436,6 +440,29 @@ public class Config {
                 || normalized.equals("1")
                 || normalized.equals("yes")
                 || normalized.equals("y");
+    }
+
+    private void readAutoPurge() {
+        this.AUTO_PURGE = this.getString("auto-purge");
+        this.AUTO_PURGE_TIME = this.getString("auto-purge-time");
+        this.AUTO_PURGE_RETENTION_SECONDS = parseAutoPurgeRetentionSeconds(this.AUTO_PURGE, this.AUTO_PURGE_TIME);
+        this.AUTO_PURGE_POLICY = AutoPurgePolicy.DEFAULT;
+        if (AUTO_PURGE_RETENTION_SECONDS <= 0) return;
+
+        boolean legacy = AUTO_PURGE_LEGACY_ENABLE_VALUES.contains(AUTO_PURGE.toLowerCase(Locale.ROOT));
+        try {
+            for (String key : config.keySet()) {
+                if (key.startsWith("auto-purge-") && !DEFAULT_VALUES.containsKey(key)) {
+                    throw new IllegalArgumentException("Unknown option " + key);
+                }
+            }
+            AUTO_PURGE_POLICY = AutoPurgePolicy.parse(legacy ? null : getRawOption("auto-purge-time"),
+                    getRawOption("auto-purge-tables"), getRawOption("auto-purge-world"));
+        }
+        catch (IllegalArgumentException invalid) {
+            AUTO_PURGE_RETENTION_SECONDS = 0;
+            java.util.logging.Logger.getLogger("HyperProtect").warning(invalid.getMessage() + "; auto-purge disabled");
+        }
     }
 
     public static final long MIN_AUTO_PURGE_RETENTION_SECONDS = 86_400L; // 24 hours safety floor

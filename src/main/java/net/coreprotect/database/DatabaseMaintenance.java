@@ -2,6 +2,8 @@ package net.coreprotect.database;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -30,6 +32,7 @@ public final class DatabaseMaintenance {
     private static final Logger LOGGER = Logger.getLogger("HyperProtect");
     private final DatabaseResources owner;
     private final AtomicBoolean autoPurgeRunning = new AtomicBoolean();
+    private final AtomicLong lastAutoPurgeDay = new AtomicLong(Long.MIN_VALUE);
 
     DatabaseMaintenance(DatabaseResources owner) {
         this.owner = owner;
@@ -135,12 +138,32 @@ public final class DatabaseMaintenance {
                 && !Consumer.isBackgroundPurgeRunning() && !maintenanceUnderPressure(owner.snapshot().write());
     }
 
+    /** Match only the configured local minute. Never catch up missed destructive jobs on startup. */
+    public void dispatchDailyAutoPurge(LocalDateTime now, java.util.function.Consumer<Runnable> executor) {
+        Config global = Config.getGlobal();
+        if (!isCurrent() || global.autoPurgeRetentionSeconds() < Config.MIN_AUTO_PURGE_RETENTION_SECONDS
+                || !now.toLocalTime().truncatedTo(ChronoUnit.MINUTES).equals(global.AUTO_PURGE_POLICY.dailyAt())) return;
+        long day = now.toLocalDate().toEpochDay();
+        long previous = lastAutoPurgeDay.get();
+        if (day <= previous || !lastAutoPurgeDay.compareAndSet(previous, day)) return;
+        try {
+            executor.accept(() -> {
+                if (global == Config.getGlobal()) runAutoPurgeIfEnabled();
+            });
+        }
+        catch (RuntimeException rejected) {
+            lastAutoPurgeDay.compareAndSet(day, previous);
+            throw rejected;
+        }
+    }
+
     public void runAutoPurgeIfEnabled() {
         Config global = Config.getGlobal();
         long retentionSeconds = global != null ? global.autoPurgeRetentionSeconds() : 0L;
         DatabaseType dbType = ConfigHandler.databaseType;
-        if (!isCurrent() || manualMaintenance || coldMergeRunning.get() || retentionSeconds < Config.MIN_AUTO_PURGE_RETENTION_SECONDS
-                || dbType == null || !dbType.isPostgreSQL()
+        if (!isCurrent() || manualMaintenance || indexWorkerRunning || coldMergeRunning.get()
+                || retentionSeconds < Config.MIN_AUTO_PURGE_RETENTION_SECONDS || dbType == null
+                || Database.isMigrationLeaseActive()
                 || !ConfigHandler.serverRunning
                 || ConfigHandler.purgeRunning
                 || ConfigHandler.converterRunning
@@ -149,16 +172,19 @@ public final class DatabaseMaintenance {
                 || Consumer.isDatabaseReloadBlocked()) {
             return;
         }
-        if (!autoPurgeRunning.compareAndSet(false, true)) {
+        long now = System.currentTimeMillis() / 1000L;
+        if (retentionSeconds >= now || !autoPurgeRunning.compareAndSet(false, true)) {
             return;
         }
-        long now = System.currentTimeMillis() / 1000L;
+        var pool = owner.snapshot().write();
         PurgeFilter filter = new PurgeFilter(0, now - retentionSeconds, 0, null, List.of(), List.of(), List.of(), false);
         try (PurgeLease lease = PurgeLease.acquire(dbType, filter)) {
             if (!lease.acquired() || !lease.online() || !isCurrent() || manualMaintenance || coldMergeRunning.get()
-                    || dbType != ConfigHandler.databaseType
+                    || dbType != ConfigHandler.databaseType || pool != owner.snapshot().write() || indexWorkerRunning
                     || global != Config.getGlobal() || !ConfigHandler.serverRunning) return;
-            try (Connection connection = Database.openMaintenanceConnection(owner, false)) {
+            try (Connection connection = Database.openOnlinePurgeConnection(owner);
+                    Database.LockBinding binding = Database.bindLockConnection(connection);
+                    RelationalDatabaseLock.LeaseScope scope = connection == null ? null : Database.beginInProcessLeaseWork()) {
                 if (connection == null) {
                     return;
                 }
@@ -169,18 +195,20 @@ public final class DatabaseMaintenance {
                         ConfigHandler.prefix,
                         retentionSeconds,
                         now,
+                        global.AUTO_PURGE_POLICY,
                         () -> {
-                            if (!isCurrent() || !ConfigHandler.serverRunning || Thread.currentThread().isInterrupted()) {
+                            if (!isCurrent() || !ConfigHandler.serverRunning || Consumer.isPersistenceHalted()
+                                    || Thread.currentThread().isInterrupted()) {
                                 throw new InterruptedException("Scheduled auto-purge interrupted");
                             }
                         });
+                if (scope != null) scope.close(connection);
                 if (summary != null) {
-                    long purged = summary.rowsDeleted() + summary.rollbackStateRowsDeleted() + summary.chunksOrPartitionsDropped();
-                    if (purged > 0L) {
-                        ConfigHandler.autoPurgeRowsPurged.addAndGet(purged);
-                        LOGGER.info("[HyperProtect] Auto-purge completed: dropped " + summary.chunksOrPartitionsDropped()
-                                + " expired slices, deleted " + summary.rowsDeleted()
-                                + " event/meta rows and " + summary.rollbackStateRowsDeleted() + " rollback_state rows.");
+                    long rows = summary.rowsDeleted() + summary.rollbackStateRowsDeleted();
+                    long slices = summary.chunksOrPartitionsDropped();
+                    if (rows > 0 || slices > 0) {
+                        ConfigHandler.autoPurgeRowsPurged.addAndGet(rows);
+                        LOGGER.info("[HyperProtect] Auto-purge completed: dropped " + slices + " expired slices, deleted " + rows + " rows.");
                     }
                     OperationTiming.reportConsole("auto-purge", autoPurgeStart);
                 }

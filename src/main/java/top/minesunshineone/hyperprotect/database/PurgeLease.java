@@ -6,8 +6,6 @@ import net.coreprotect.consumer.ConsumerState;
 import net.coreprotect.database.DatabaseType;
 import net.coreprotect.database.PurgeFilter;
 
-import top.minesunshineone.hyperprotect.database.postgres.PostgresPurgeExecutor;
-
 /** One admission and matching release for manual and scheduled retention. Exclusive
  * maintenance pauses the writer; an online claim still excludes reload, purge and rollback. */
 public final class PurgeLease implements AutoCloseable {
@@ -22,7 +20,11 @@ public final class PurgeLease implements AutoCloseable {
     }
 
     public static PurgeLease acquire(DatabaseType dialect, PurgeFilter filter) {
-        return new PurgeLease(dialect != null && dialect.isPostgreSQL() && PostgresPurgeExecutor.canRunOnline(filter));
+        return new PurgeLease(dialect != null && filter != null && filter.isCutoffOnly());
+    }
+
+    public static PurgeLease exclusive() {
+        return new PurgeLease(false);
     }
 
     public boolean online() { return online; }

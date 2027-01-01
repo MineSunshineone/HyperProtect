@@ -72,9 +72,23 @@ Both default to `0` (off). Invalid values fail closed. Do not enable both as a b
 - **Heap reserve**: All modes reserve `1/32` of `-Xmx` (8–256 MiB) for the server, checked at admission, roughly every 4 MiB, on window renewal, and before dispatching world edits. Transient dips do not permanently shrink later allowances. Running out of headroom or hitting a ceiling aborts before world changes rather than truncating results. Covers read and grouping costs only, not the entire JVM.
 - **Status & reloads**: `/hp status` includes buffered rows in the main watermark (retries/deferred are subsets; reserve is separate) and shows the effective rollback allowance when lower than target. `/hp reload` updates spill, caches, and future rollback budgets immediately; changing queue slot count requires a **server restart** (same rounded slot count needs no restart).
 
-## Writes During Retention
+## Automatic Data Retention
 
-On PostgreSQL and TimescaleDB, cutoff-only purges (`/hp purge t:30d`, `auto-purge`) let audit writes continue, though database locks can briefly delay individual writes. World, radius, event-filtered, or two-sided time purges require exclusive maintenance, as does `#optimize` deduplication cleanup. Do not overlap purges with rollback, restore, or reload.
+**Free on all backends, off by default.** Back up first: purged history can no longer be looked up or rolled back. On MySQL/MariaDB, check for an existing `auto-purge` duration before upgrading—it now takes effect.
+
+This example deletes only chat and command records older than 90 days in `world_nether`, every day at 03:30. Put these top-level keys in `config.yml`, then run `/hp reload`.
+
+```yaml
+auto-purge: 90d
+auto-purge-time: "03:30"
+auto-purge-tables: chat,command
+auto-purge-world: world_nether
+```
+
+- **Retention:** `false` disables cleanup. Use `30d`, `12w`, `6mo`, or a whole number of days. Minimum 24 hours. The legacy `auto-purge: true` with `auto-purge-time: 30d` still means 30 days, not a clock time.
+- **Schedule:** `interval` (default) runs about every six hours of uptime. `"HH:mm"` uses the server JVM's local clock instead. A missed minute is not replayed. A repeated minute runs at most once per local date within the same runtime.
+- **Scope:** Use `all` and `"*"` (defaults) for all eligible history. To narrow the scope, list `chat`, `command`, `session`, `sign`, `item`, `container`, `entity_container` or `entity_interaction`, separated by commas. An exact world name requires an explicit list. Invalid schedules and lists disable cleanup; an unknown world skips the run. No filtered run drops a partition or chunk.
+- **Online writes:** Scheduled jobs and `/hp purge t:30d` leave the audit writer running. PostgreSQL can drop expired partitions, TimescaleDB can drop eligible chunks, and MySQL/MariaDB deletes up to 10,000 rows per batch. Allow one extra database connection. Locks can briefly delay writes. Manual world, radius, event and time-range filters pause writes. Keep `#optimize`, rollback, restore and reload in separate maintenance windows.
 
 ## Optional: Merge Old Compressed Block Chunks
 

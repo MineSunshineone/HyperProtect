@@ -57,6 +57,10 @@ public final class PurgeFilter {
         this.killsOnly = killsOnly;
     }
 
+    public boolean isCutoffOnly() {
+        return timeStart == 0 && timeEnd > 0 && worldId == 0 && !isEventTargeted();
+    }
+
     public long startTime() {
         return timeStart;
     }
@@ -124,13 +128,13 @@ public final class PurgeFilter {
         if (!PurgePolicy.isPurgeable(table) || isEventTargeted()) {
             return null;
         }
-        if (worldId <= 0) {
-            return timeCondition("");
+        if (worldId > 0 && !PurgePolicy.isWorldScoped(table)) return null;
+        String condition = timeCondition("") + (worldId > 0 ? " AND wid = " + worldId : "");
+        if (table.equals("entity_container") || table.equals("entity_interaction")) {
+            condition += " AND NOT EXISTS (SELECT 1 FROM " + safePrefix + "entity_spawn es WHERE es.removed = 0"
+                    + " AND es.rowid = " + safePrefix + table + ".entity_spawn_rowid)";
         }
-        if (!PurgePolicy.isWorldScoped(table)) {
-            return null;
-        }
-        return timeCondition("") + " AND wid = " + worldId;
+        return condition;
     }
 
     public String unreferencedSpawnCondition(String prefix) {
