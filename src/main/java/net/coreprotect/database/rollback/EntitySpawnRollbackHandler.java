@@ -1,6 +1,7 @@
 package net.coreprotect.database.rollback;
 
-import static top.minesunshineone.hyperprotect.rollback.EntityReplayRows.*;
+import static net.coreprotect.database.rollback.EntityRollbackState.CHUNK_STEP_BUDGET_NANOS;
+import static net.coreprotect.database.rollback.EntityRollbackState.MAX_CHUNK_MUTATIONS_PER_STEP;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -44,7 +45,9 @@ import net.coreprotect.model.entity.EntitySpawnRecord;
 import net.coreprotect.model.rollback.RollbackRowSnapshot;
 import net.coreprotect.model.rollback.RollbackUpdateTargets;
 import net.coreprotect.paper.PaperAdapter;
+import net.coreprotect.services.CoreProtectRuntime;
 import net.coreprotect.thread.Scheduler;
+import net.coreprotect.utility.EntitySpawnSession;
 import net.coreprotect.utility.EntitySpawnTracking;
 import net.coreprotect.utility.ErrorReporter;
 import net.coreprotect.utility.HorseContainerUtils;
@@ -55,19 +58,10 @@ import net.coreprotect.utility.entity.EntityUtil;
 
 public final class EntitySpawnRollbackHandler {
 
-    private static final long CHUNK_STEP_BUDGET_NANOS = 2_000_000L;
-    private static final long TRANSACTION_BUDGET_WINDOW_NANOS = 50_000_000L;
-    private static final int MAX_CHUNK_MUTATIONS_PER_STEP = 16;
     private static final int MAX_CHUNK_WORK_PER_STEP = 256;
     private static final int MAX_ENTITY_LOAD_RETRIES = 5;
     private static final int MAX_LOCATION_RETRIES = 3;
     private static final int DEFAULT_INVENTORY_MAX_STACK_SIZE = 64;
-    private static final Set<Integer> activeTrackingRows = ConcurrentHashMap.newKeySet();
-    private static final Object transactionBudgetLock = new Object();
-    private static long transactionBudgetWindowStart = System.nanoTime();
-    private static long transactionBudgetNanos;
-    private static int transactionBudgetMutations;
-    private static boolean transactionStepActive;
 
     private EntitySpawnRollbackHandler() {
         throw new IllegalStateException("Database class");
@@ -78,206 +72,30 @@ public final class EntitySpawnRollbackHandler {
     }
 
     static Context prepare(List<Object[]> rows, Map<Integer, EntitySpawnRecord> records, List<Object[]> killRows, Map<Integer, EntitySpawnRecord> killRecords, Map<Integer, List<Object>> killData, List<Object[]> containerRows, int rollbackType, boolean inventoryRollback, int preview, String userString, Location radiusOrigin, Integer[] radius, RollbackDiagnostics diagnostics, RollbackRowSnapshot.Builder snapshotBuilder) {
-        List<Work> scheduledWork = new ArrayList<>();
-        List<NoWorldTransition> directTransitions = new ArrayList<>();
-        Set<Integer> requiredRows = new HashSet<>();
-        Set<Integer> pairedKillRows = new HashSet<>();
-        Set<Integer> compositeSpawnRows = new HashSet<>();
-        Map<Integer, Object[]> killRowsById = new HashMap<>();
-        Map<Integer, List<Object[]>> containerRowsByTrackingId = groupContainerRows(containerRows, rollbackType, inventoryRollback);
-        Set<Integer> skippedCompositeRows = new HashSet<>();
+        EntityRollbackPlan plan = EntityRollbackPlan.build(rows, records, killRows, killRecords, killData, containerRows, rollbackType, inventoryRollback, preview);
+        return buildPreparedContext(plan, userString, preview, rollbackType, inventoryRollback, radiusOrigin, radius, diagnostics, snapshotBuilder);
+    }
 
-        for (Object[] row : killRows) {
-            int killRowId = (Integer) row[7];
-            if (isEligible(row, rollbackType)) {
-                killRowsById.put(killRowId, row);
-            }
-        }
-
-        for (Object[] row : rows) {
-            EntitySpawnRecord record = records.get((Integer) row[7]);
-            if (record == null || !isEligible(row, rollbackType) || record.getKillRowId() <= 0) {
-                continue;
-            }
-
-            Object[] killRow = killRowsById.get(record.getKillRowId());
-            EntitySpawnRecord killRecord = killRecords.get(record.getKillRowId());
-            if (killRow == null || killRecord == null || killRecord.getRowId() != record.getRowId()) {
-                continue;
-            }
-
-            List<Object[]> transactions = containerRowsByTrackingId.getOrDefault(record.getRowId(), Collections.emptyList());
-            if (rollbackType == 0 && record.isRemoved()) {
-                pairedKillRows.add(record.getKillRowId());
-                List<Object> data = killData.get(record.getKillRowId());
-                EntityType type = EntitySpawnTracking.resolveKillType((Integer) killRow[6], data);
-                Location location = getRowLocation(killRow);
-                if (location != null && EntitySpawnTracking.isPlacedEntityType(type)) {
-                    Location exactLocation = EntitySpawnTracking.getKillRestoreLocation(location.getWorld(), data);
-                    if (exactLocation != null) {
-                        location = exactLocation;
-                    }
-                }
-                if (data == null || location == null || type == null || type == EntityType.UNKNOWN) {
-                    skippedCompositeRows.add(record.getRowId());
-                    continue;
-                }
-
-                long spawnBlockRowId = (Long) row[0];
-                long killBlockRowId = (Long) killRow[0];
-                long spawnBlockRowTime = rowTime(row);
-                long killBlockRowTime = rowTime(killRow);
-                compositeSpawnRows.add(record.getRowId());
-                if (transactions.isEmpty() && EntitySpawnTracking.isPlacedEntityType(type)) {
-                    byte[] state = serializeKillState(data);
-                    if (state == null) {
-                        skippedCompositeRows.add(record.getRowId());
-                        continue;
-                    }
-                    directTransitions.add(NoWorldTransition.compositeRollback(record, spawnBlockRowId, killBlockRowId, spawnBlockRowTime, killBlockRowTime, location, state));
-                }
-                else {
-                    scheduledWork.add(Work.compositeRollback(spawnBlockRowId, killBlockRowId, spawnBlockRowTime, killBlockRowTime, record.getKillRowId(), record, type, location, data, transactions));
-                }
-                containerRowsByTrackingId.remove(record.getRowId());
-                if (preview == 0) {
-                    requiredRows.add(record.getRowId());
-                }
-            }
-            else if (rollbackType == 1 && record.isRemoved()) {
-                long spawnBlockRowId = (Long) row[0];
-                long killBlockRowId = (Long) killRow[0];
-                long spawnBlockRowTime = rowTime(row);
-                long killBlockRowTime = rowTime(killRow);
-                pairedKillRows.add(record.getKillRowId());
-                compositeSpawnRows.add(record.getRowId());
-                directTransitions.add(NoWorldTransition.compositeRestore(record, spawnBlockRowId, killBlockRowId, spawnBlockRowTime, killBlockRowTime, transactions));
-                containerRowsByTrackingId.remove(record.getRowId());
-                if (preview == 0) {
-                    requiredRows.add(record.getRowId());
-                }
-            }
-        }
-
-        for (Object[] row : rows) {
-            EntitySpawnRecord record = records.get((Integer) row[7]);
-            if (record == null || compositeSpawnRows.contains(record.getRowId()) || !isEligible(row, rollbackType)) {
-                continue;
-            }
-
-            long blockRowId = (Long) row[0];
-            long blockRowTime = rowTime(row);
-            List<Object[]> transactions = containerRowsByTrackingId.getOrDefault(record.getRowId(), Collections.emptyList());
-            Work work;
-            if (rollbackType == 0) {
-                work = Work.spawnRemoval(blockRowId, blockRowTime, record, getRemovalLocation(record), transactions);
-                if (record.isRemoved()) {
-                    continue;
-                }
-                else if (work.getLocation() != null) {
-                    scheduledWork.add(work);
-                    containerRowsByTrackingId.remove(record.getRowId());
-                }
-                else {
-                    continue;
-                }
-            }
-            else {
-                Location location = record.getLocation();
-                EntityType type = EntitySpawnTracking.resolveSpawnType((Integer) row[6], record.getState());
-                if (record.getState() == null || location == null || type == null || type == EntityType.UNKNOWN) {
-                    continue;
-                }
-                work = Work.spawnRestore(blockRowId, blockRowTime, record, type, location, transactions);
-                scheduledWork.add(work);
-                containerRowsByTrackingId.remove(record.getRowId());
-            }
-
-            if (preview == 0) {
-                requiredRows.add(record.getRowId());
-            }
-        }
-
-        for (Object[] row : killRows) {
-            int killRowId = (Integer) row[7];
-            EntitySpawnRecord record = killRecords.get(killRowId);
-            if (record == null || pairedKillRows.contains(killRowId) || !isEligible(row, rollbackType)) {
-                continue;
-            }
-
-            long blockRowId = (Long) row[0];
-            long blockRowTime = rowTime(row);
-            List<Object[]> transactions = containerRowsByTrackingId.getOrDefault(record.getRowId(), Collections.emptyList());
-            if (rollbackType == 0) {
-                List<Object> data = killData.get(killRowId);
-                EntityType type = EntitySpawnTracking.resolveKillType((Integer) row[6], data);
-                Location location = getRowLocation(row);
-                if (location != null && EntitySpawnTracking.isPlacedEntityType(type)) {
-                    Location exactLocation = EntitySpawnTracking.getKillRestoreLocation(location.getWorld(), data);
-                    if (exactLocation != null) {
-                        location = exactLocation;
-                    }
-                }
-                if (!record.isRemoved() || data == null || location == null || type == null || type == EntityType.UNKNOWN) {
-                    continue;
-                }
-                scheduledWork.add(Work.killRollback(blockRowId, blockRowTime, killRowId, record, type, location, data, transactions));
-                containerRowsByTrackingId.remove(record.getRowId());
-            }
-            else if (record.isRemoved()) {
-                continue;
-            }
-            else {
-                Location location = getRemovalLocation(record);
-                if (location == null) {
-                    continue;
-                }
-                scheduledWork.add(Work.killRestore(blockRowId, blockRowTime, killRowId, record, location, transactions));
-                containerRowsByTrackingId.remove(record.getRowId());
-            }
-
-            if (preview == 0) {
-                requiredRows.add(record.getRowId());
-            }
-        }
-
-        for (Map.Entry<Integer, List<Object[]>> entry : containerRowsByTrackingId.entrySet()) {
-            EntitySpawnRecord record = records.get(entry.getKey());
-            if (record == null || record.isRemoved()) {
-                continue;
-            }
-            Location location = getRemovalLocation(record);
-            if (location == null) {
-                continue;
-            }
-            scheduledWork.add(Work.container(record, location, entry.getValue(), rollbackType));
-            if (preview == 0) {
-                requiredRows.add(record.getRowId());
-            }
-        }
-
-        if (!skippedCompositeRows.isEmpty()) {
-            Rollback.warnSkippedEntityRows("Skipping tracked entity spawn rows with missing kill data", skippedCompositeRows);
-        }
-
+    private static Context buildPreparedContext(EntityRollbackPlan plan, String userString, int preview, int rollbackType,
+            boolean inventoryRollback, Location radiusOrigin, Integer[] radius,
+            RollbackDiagnostics diagnostics, RollbackRowSnapshot.Builder snapshotBuilder) {
         Context context = new Context(userString, preview, rollbackType, inventoryRollback, null, radiusOrigin, radius, diagnostics, snapshotBuilder);
-        Set<Integer> claimedRows = preview == 0 ? claimTrackingRows(requiredRows, context) : Collections.emptySet();
-        if (claimedRows == null) {
+        if (preview == 0 && !context.claimRows(plan.requiredRows)) {
             context.cancel();
             return context;
         }
 
-        for (Work work : scheduledWork) {
+        for (Work work : plan.scheduledWork) {
             context.add(work);
         }
-        for (NoWorldTransition transition : directTransitions) {
+        for (NoWorldTransition transition : plan.directTransitions) {
             context.add(transition);
         }
         return context;
     }
 
     public static void releaseTrackingRow(int trackingRowId) {
-        activeTrackingRows.remove(trackingRowId);
+        EntitySpawnSession.rollback().release(trackingRowId);
     }
 
     static CompletableFuture<Boolean> processChunk(Context context, World world, int chunkX, int chunkZ, List<Work> work) {
@@ -296,176 +114,41 @@ public final class EntitySpawnRollbackHandler {
         return false;
     }
 
+    private enum StepOutcome {
+        ADVANCE,
+        PHASE_CHANGED,
+        YIELD_OR_DONE
+    }
+
+    private static final class ChunkStepProgress {
+
+        private final long stepStart = System.nanoTime();
+        private int processed;
+        private int mutations;
+    }
+
     private static void processChunkStep(ChunkProcessingState state) {
         if (state.completion.isDone()) {
             return;
         }
-        if (state.context.isCancelled()) {
-            state.pending.add(CompletableFuture.completedFuture(false));
-            finishChunk(state);
+        if (state.context.isCancelled() || !CoreProtectRuntime.active().caches().isWorldActive(state.world)) {
+            cancelChunkStep(state);
             return;
         }
 
-        long stepStart = System.nanoTime();
-        int processed = 0;
-        int mutations = 0;
+        ChunkStepProgress progress = new ChunkStepProgress();
         try {
             while (true) {
                 if (state.context.isCancelled()) {
-                    state.pending.add(CompletableFuture.completedFuture(false));
-                    finishChunk(state);
+                    cancelChunkStep(state);
                     return;
                 }
 
-                if (state.phase == ChunkPhase.RESOLVE) {
-                    if (state.index >= state.work.size()) {
-                        state.phase = ChunkPhase.LOCALIZE;
-                        state.index = 0;
-                        continue;
-                    }
-
-                    Work current = state.work.get(state.index++);
-                    processed++;
-                    if (!current.isComplete()) {
-                        if (!sameChunk(state.chunkLocation, current.getLocation())) {
-                            mutations++;
-                            if (addMutation(state, scheduleAtLatestLocation(state.context, current, 0))) {
-                                return;
-                            }
-                        }
-                        else if (current.operation.createsEntity()) {
-                            mutations++;
-                            if (addMutation(state, restoreEntity(state.context, current))) {
-                                return;
-                            }
-                        }
-                        else if (ConfigHandler.isFolia) {
-                            // Avoid global CraftServer#getEntity(UUID) cross-region reads on Folia;
-                            // LOCALIZE -> LOAD -> SCAN -> APPLY inspects the owned chunk or dispatches to latest DB location.
-                            state.unresolved.add(current);
-                        }
-                        else {
-                            Entity entity = Bukkit.getEntity(current.record.getUuid());
-                            if (entity == null) {
-                                state.unresolved.add(current);
-                            }
-                            else if (!PaperAdapter.ADAPTER.isOwnedByCurrentRegion(entity)) {
-                                mutations++;
-                                if (addMutation(state, scheduleForEntity(state.context, current, entity))) {
-                                    return;
-                                }
-                            }
-                            else {
-                                mutations++;
-                                if (addMutation(state, mutateEntity(state.context, current, entity))) {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                }
-                else if (state.phase == ChunkPhase.LOCALIZE) {
-                    if (state.index >= state.unresolved.size()) {
-                        if (state.local.isEmpty()) {
-                            finishChunk(state);
-                            return;
-                        }
-                        state.phase = ChunkPhase.LOAD;
-                        state.index = 0;
-                        continue;
-                    }
-
-                    Work current = state.unresolved.get(state.index++);
-                    processed++;
-                    if (!current.isComplete()) {
-                        Location latest = getRemovalLocation(current);
-                        if (!sameChunk(state.chunkLocation, latest)) {
-                            mutations++;
-                            if (addMutation(state, scheduleAtLatestLocation(state.context, current, 0))) {
-                                return;
-                            }
-                        }
-                        else {
-                            state.local.add(current);
-                            state.localUuids.add(current.record.getUuid());
-                        }
-                    }
-                }
-                else if (state.phase == ChunkPhase.LOAD) {
-                    Chunk chunk = state.world.getChunkAt(state.chunkX, state.chunkZ);
-                    if (!BukkitAdapter.ADAPTER.isChunkEntitiesLoaded(chunk) && state.entityLoadRetries < MAX_ENTITY_LOAD_RETRIES) {
-                        state.entityLoadRetries++;
-                        scheduleChunkContinuation(state);
-                        return;
-                    }
-
-                    state.chunkEntities = chunk.getEntities();
-                    state.phase = ChunkPhase.SCAN;
-                    state.index = 0;
-                    continue;
-                }
-                else if (state.phase == ChunkPhase.SCAN) {
-                    if (state.localUuids.isEmpty() || state.index >= state.chunkEntities.length) {
-                        state.chunkEntities = null;
-                        state.phase = ChunkPhase.APPLY;
-                        state.index = 0;
-                        continue;
-                    }
-
-                    Entity entity = state.chunkEntities[state.index++];
-                    processed++;
-                    UUID uuid = entity.getUniqueId();
-                    if (state.localUuids.remove(uuid)) {
-                        state.entities.put(uuid, entity);
-                    }
-                }
-                else if (state.phase == ChunkPhase.APPLY) {
-                    if (state.index >= state.local.size()) {
-                        finishChunk(state);
-                        return;
-                    }
-
-                    Work current = state.local.get(state.index++);
-                    processed++;
-                    if (!current.isComplete()) {
-                        Entity entity = state.entities.remove(current.record.getUuid());
-                        if (entity != null) {
-                            if (!PaperAdapter.ADAPTER.isOwnedByCurrentRegion(entity)) {
-                                mutations++;
-                                if (addMutation(state, scheduleForEntity(state.context, current, entity))) {
-                                    return;
-                                }
-                            }
-                            else if (entity.isValid()) {
-                                mutations++;
-                                if (addMutation(state, mutateEntity(state.context, current, entity))) {
-                                    return;
-                                }
-                            }
-                            else {
-                                entity = null;
-                            }
-                        }
-                        if (entity == null) {
-                            Location latest = getRemovalLocation(current);
-                            if (!sameChunk(state.chunkLocation, latest)) {
-                                mutations++;
-                                if (addMutation(state, scheduleAtLatestLocation(state.context, current, 0))) {
-                                    return;
-                                }
-                            }
-                            else if (!completeMissingRollback(state.context, current)) {
-                                state.pending.add(CompletableFuture.completedFuture(false));
-                            }
-                        }
-                    }
-                }
-                else {
-                    finishChunk(state);
+                StepOutcome outcome = executeChunkPhaseStep(state, progress);
+                if (outcome == StepOutcome.YIELD_OR_DONE) {
                     return;
                 }
-
-                if (shouldYieldChunk(stepStart, processed, mutations)) {
+                if (outcome == StepOutcome.ADVANCE && shouldYieldChunk(progress.stepStart, progress.processed, progress.mutations)) {
                     scheduleChunkContinuation(state);
                     return;
                 }
@@ -474,9 +157,161 @@ public final class EntitySpawnRollbackHandler {
         catch (Exception e) {
             state.context.cancel();
             state.context.reportFailure("Entity chunk processing failed", null, e);
-            state.pending.add(CompletableFuture.completedFuture(false));
-            finishChunk(state);
+            cancelChunkStep(state);
         }
+    }
+
+    private static void cancelChunkStep(ChunkProcessingState state) {
+        state.pending.add(CompletableFuture.completedFuture(false));
+        finishChunk(state);
+    }
+
+    private static StepOutcome executeChunkPhaseStep(ChunkProcessingState state, ChunkStepProgress progress) {
+        return switch (state.phase) {
+            case RESOLVE -> stepResolvePhase(state, progress);
+            case LOCALIZE -> stepLocalizePhase(state, progress);
+            case LOAD -> stepLoadPhase(state);
+            case SCAN -> stepScanPhase(state, progress);
+            case APPLY -> stepApplyPhase(state, progress);
+            case COMPLETE -> {
+                finishChunk(state);
+                yield StepOutcome.YIELD_OR_DONE;
+            }
+        };
+    }
+
+    private static StepOutcome recordMutation(ChunkProcessingState state, ChunkStepProgress progress, CompletableFuture<Boolean> mutation) {
+        progress.mutations++;
+        return addMutation(state, mutation) ? StepOutcome.YIELD_OR_DONE : StepOutcome.ADVANCE;
+    }
+
+    private static StepOutcome stepResolvePhase(ChunkProcessingState state, ChunkStepProgress progress) {
+        if (state.index >= state.work.size()) {
+            state.phase = ChunkPhase.LOCALIZE;
+            state.index = 0;
+            return StepOutcome.PHASE_CHANGED;
+        }
+
+        Work current = state.work.get(state.index++);
+        progress.processed++;
+        if (current.isComplete()) {
+            return StepOutcome.ADVANCE;
+        }
+        if (!sameChunk(state.chunkLocation, current.getLocation())) {
+            return recordMutation(state, progress, scheduleAtLatestLocation(state.context, current, 0));
+        }
+        if (current.operation.createsEntity()) {
+            return recordMutation(state, progress, restoreEntity(state.context, current));
+        }
+        return resolveExistingEntity(state, progress, current);
+    }
+
+    private static StepOutcome resolveExistingEntity(ChunkProcessingState state, ChunkStepProgress progress, Work current) {
+        if (ConfigHandler.isFolia) {
+            // Avoid global CraftServer#getEntity(UUID) cross-region reads on Folia;
+            // LOCALIZE -> LOAD -> SCAN -> APPLY inspects the owned chunk or dispatches to latest DB location.
+            state.unresolved.add(current);
+            return StepOutcome.ADVANCE;
+        }
+
+        Entity entity = Bukkit.getEntity(current.record.getUuid());
+        if (entity == null) {
+            state.unresolved.add(current);
+            return StepOutcome.ADVANCE;
+        }
+        if (!PaperAdapter.ADAPTER.isOwnedByCurrentRegion(entity)) {
+            return recordMutation(state, progress, scheduleForEntity(state.context, current, entity));
+        }
+        return recordMutation(state, progress, mutateEntity(state.context, current, entity));
+    }
+
+    private static StepOutcome stepLocalizePhase(ChunkProcessingState state, ChunkStepProgress progress) {
+        if (state.index >= state.unresolved.size()) {
+            if (state.local.isEmpty()) {
+                finishChunk(state);
+                return StepOutcome.YIELD_OR_DONE;
+            }
+            state.phase = ChunkPhase.LOAD;
+            state.index = 0;
+            return StepOutcome.PHASE_CHANGED;
+        }
+
+        Work current = state.unresolved.get(state.index++);
+        progress.processed++;
+        if (current.isComplete()) {
+            return StepOutcome.ADVANCE;
+        }
+        Location latest = getRemovalLocation(current);
+        if (!sameChunk(state.chunkLocation, latest)) {
+            return recordMutation(state, progress, scheduleAtLatestLocation(state.context, current, 0));
+        }
+        state.local.add(current);
+        state.localUuids.add(current.record.getUuid());
+        return StepOutcome.ADVANCE;
+    }
+
+    private static StepOutcome stepLoadPhase(ChunkProcessingState state) {
+        Chunk chunk = state.world.getChunkAt(state.chunkX, state.chunkZ);
+        if (!BukkitAdapter.ADAPTER.isChunkEntitiesLoaded(chunk) && state.entityLoadRetries < MAX_ENTITY_LOAD_RETRIES) {
+            state.entityLoadRetries++;
+            scheduleChunkContinuation(state);
+            return StepOutcome.YIELD_OR_DONE;
+        }
+
+        state.chunkEntities = chunk.getEntities();
+        state.phase = ChunkPhase.SCAN;
+        state.index = 0;
+        return StepOutcome.PHASE_CHANGED;
+    }
+
+    private static StepOutcome stepScanPhase(ChunkProcessingState state, ChunkStepProgress progress) {
+        if (state.localUuids.isEmpty() || state.index >= state.chunkEntities.length) {
+            state.chunkEntities = null;
+            state.phase = ChunkPhase.APPLY;
+            state.index = 0;
+            return StepOutcome.PHASE_CHANGED;
+        }
+
+        Entity entity = state.chunkEntities[state.index++];
+        progress.processed++;
+        UUID uuid = entity.getUniqueId();
+        if (state.localUuids.remove(uuid)) {
+            state.entities.put(uuid, entity);
+        }
+        return StepOutcome.ADVANCE;
+    }
+
+    private static StepOutcome stepApplyPhase(ChunkProcessingState state, ChunkStepProgress progress) {
+        if (state.index >= state.local.size()) {
+            finishChunk(state);
+            return StepOutcome.YIELD_OR_DONE;
+        }
+
+        Work current = state.local.get(state.index++);
+        progress.processed++;
+        if (current.isComplete()) {
+            return StepOutcome.ADVANCE;
+        }
+
+        Entity entity = state.entities.remove(current.record.getUuid());
+        if (entity != null && !PaperAdapter.ADAPTER.isOwnedByCurrentRegion(entity)) {
+            return recordMutation(state, progress, scheduleForEntity(state.context, current, entity));
+        }
+        if (entity != null && entity.isValid()) {
+            return recordMutation(state, progress, mutateEntity(state.context, current, entity));
+        }
+        return applyMissingLocalEntity(state, progress, current);
+    }
+
+    private static StepOutcome applyMissingLocalEntity(ChunkProcessingState state, ChunkStepProgress progress, Work current) {
+        Location latest = getRemovalLocation(current);
+        if (!sameChunk(state.chunkLocation, latest)) {
+            return recordMutation(state, progress, scheduleAtLatestLocation(state.context, current, 0));
+        }
+        if (!completeMissingRollback(state.context, current)) {
+            state.pending.add(CompletableFuture.completedFuture(false));
+        }
+        return StepOutcome.ADVANCE;
     }
 
     private static boolean shouldYieldChunk(long stepStart, int processed, int mutations) {
@@ -592,12 +427,15 @@ public final class EntitySpawnRollbackHandler {
         return removeEntity(context, work, entity);
     }
 
+    private static boolean requiresRadiusCheck(Work work) {
+        return work.operation.enforcesCurrentRadius() || !work.transactions.isEmpty();
+    }
+
     private static CompletableFuture<Boolean> removeEntity(Context context, Work work, Entity entity) {
         if (work.isComplete()) {
             return CompletableFuture.completedFuture(true);
         }
-        Location currentLocation = entity.getLocation();
-        if ((work.operation.enforcesCurrentRadius() || !work.transactions.isEmpty()) && !context.isWithinRadius(currentLocation)) {
+        if (requiresRadiusCheck(work) && !context.isWithinRadius(entity.getLocation())) {
             return CompletableFuture.completedFuture(context.complete(work, 0));
         }
         if (context.preview > 0) {
@@ -609,59 +447,73 @@ public final class EntitySpawnRollbackHandler {
 
         CompletableFuture<Boolean> completion = new CompletableFuture<>();
         InventoryChangeListener.flushEntityContainer(entity);
-        applyTransactions(context, work, entity).whenComplete((applied, throwable) -> {
-            try {
-                if (throwable != null || !Boolean.TRUE.equals(applied) || (context.isCancelled() && !work.transactionContentsApplied)) {
-                    if (throwable != null) {
-                        context.reportFailure("Entity inventory replay failed", work, throwable);
-                    }
-                    context.cancel();
-                    completion.complete(false);
-                    return;
-                }
-
-                Location finalLocation = entity.getLocation();
-                EntitySpawnData transition;
-                if (work.operation == WorkOperation.SPAWN_ROLLBACK) {
-                    byte[] serializedState = EntityStatement.serializeData(EntitySpawnTracking.serializeState(entity));
-                    if (serializedState == null) {
-                        context.reportFailure("Entity state could not be serialized", work);
-                        context.cancel();
-                        completion.complete(false);
-                        return;
-                    }
-                    transition = EntitySpawnData.rollback(work.blockRowId, work.blockRowTime, work.record.getRowId(), finalLocation, serializedState);
-                }
-                else {
-                    transition = EntitySpawnData.killRestore(work.blockRowId, work.blockRowTime, work.record.getRowId(), work.killRowId, finalLocation);
-                }
-
-                EntityInteractionListener.flushPendingInteractions(entity);
-                EntitySpawnTracking.removeWithoutRemovalLog(entity);
-                EntitySpawnTracking.clearTracking(entity.getUniqueId());
-                completion.complete(context.transition(work, transition, 1));
-            }
-            catch (Exception e) {
-                context.cancel();
-                ErrorReporter.report(e);
-                completion.complete(false);
-            }
-            finally {
-                context.endMutation();
-            }
-        });
+        applyTransactions(context, work, entity).whenComplete(
+                (applied, throwable) -> completeEntityRemoval(context, work, entity, applied, throwable, completion));
         return completion;
+    }
+
+    private static void completeEntityRemoval(Context context, Work work, Entity entity,
+            Boolean applied, Throwable throwable, CompletableFuture<Boolean> completion) {
+        try {
+            if (!isTransactionReplaySuccessful(context, work, applied, throwable)) {
+                context.cancel();
+                completion.complete(false);
+                return;
+            }
+
+            EntitySpawnData transition = buildRemovalTransition(context, work, entity);
+            if (transition == null) {
+                context.cancel();
+                completion.complete(false);
+                return;
+            }
+
+            EntityInteractionListener.flushPendingInteractions(entity);
+            EntitySpawnTracking.removeWithoutRemovalLog(entity);
+            EntitySpawnTracking.clearTracking(entity.getUniqueId());
+            completion.complete(context.transition(work, transition, 1));
+        }
+        catch (Exception e) {
+            context.cancel();
+            ErrorReporter.report(e);
+            completion.complete(false);
+        }
+        finally {
+            context.endMutation();
+        }
+    }
+
+    private static boolean isTransactionReplaySuccessful(Context context, Work work, Boolean applied, Throwable throwable) {
+        if (throwable != null) {
+            context.reportFailure("Entity inventory replay failed", work, throwable);
+            return false;
+        }
+        return Boolean.TRUE.equals(applied) && (!context.isCancelled() || work.transactionContentsApplied);
+    }
+
+    private static EntitySpawnData buildRemovalTransition(Context context, Work work, Entity entity) {
+        Location finalLocation = entity.getLocation();
+        if (work.operation != WorkOperation.SPAWN_ROLLBACK) {
+            return EntitySpawnData.killRestore(work.blockRowId, work.blockRowTime, work.record.getRowId(), work.killRowId, finalLocation);
+        }
+        byte[] serializedState = EntityStatement.serializeData(EntitySpawnTracking.serializeState(entity));
+        if (serializedState == null) {
+            context.reportFailure("Entity state could not be serialized", work);
+            return null;
+        }
+        return EntitySpawnData.rollback(work.blockRowId, work.blockRowTime, work.record.getRowId(), finalLocation, serializedState);
     }
 
     private static CompletableFuture<Boolean> restoreEntity(Context context, Work work) {
         if (work.isComplete()) {
             return CompletableFuture.completedFuture(true);
         }
-        if ((work.operation.enforcesCurrentRadius() || !work.transactions.isEmpty()) && !context.isWithinRadius(work.getLocation())) {
+        if (requiresRadiusCheck(work) && !context.isWithinRadius(work.getLocation())) {
             return CompletableFuture.completedFuture(context.complete(work, 0));
         }
         if (context.preview > 0) {
-            return CompletableFuture.completedFuture(context.completePreview(work, work.operation == WorkOperation.COMPOSITE_ROLLBACK ? 2 : 1));
+            int previewCount = work.operation == WorkOperation.COMPOSITE_ROLLBACK ? 2 : 1;
+            return CompletableFuture.completedFuture(context.completePreview(work, previewCount));
         }
         if (!context.beginMutation()) {
             return CompletableFuture.completedFuture(false);
@@ -669,45 +521,8 @@ public final class EntitySpawnRollbackHandler {
 
         CompletableFuture<Boolean> completion = new CompletableFuture<>();
         try {
-            prepareCreatedTransactions(context, work).whenComplete((prepared, throwable) -> {
-                if (throwable != null || !Boolean.TRUE.equals(prepared) || context.isCancelled()) {
-                    if (throwable != null) {
-                        ErrorReporter.report(throwable);
-                    }
-                    context.cancel();
-                    context.endMutation();
-                    completion.complete(false);
-                    return;
-                }
-
-                if (work.operation == WorkOperation.KILL_ROLLBACK || work.operation == WorkOperation.COMPOSITE_ROLLBACK) {
-                    completeFrom(completion, restoreKilledEntity(context, work));
-                    return;
-                }
-
-                Entity entity = null;
-                try {
-                    entity = work.location.getWorld().spawnEntity(work.location, work.type);
-                    if (entity != null && entity.isValid()) {
-                        EntitySpawnTracking.restoreState(entity, work.record.getState());
-                    }
-                    completeFrom(completion, completeRestoredEntity(context, work, entity));
-                }
-                catch (Exception e) {
-                    context.cancel();
-                    ErrorReporter.report(e);
-                    try {
-                        discardRestoredEntity(entity);
-                    }
-                    catch (Exception cleanupException) {
-                        ErrorReporter.report(cleanupException);
-                    }
-                    finally {
-                        context.endMutation();
-                        completion.complete(false);
-                    }
-                }
-            });
+            prepareCreatedTransactions(context, work).whenComplete(
+                    (prepared, throwable) -> onTransactionsPreparedForRestore(context, work, prepared, throwable, completion));
         }
         catch (Exception e) {
             context.cancel();
@@ -716,6 +531,50 @@ public final class EntitySpawnRollbackHandler {
             completion.complete(false);
         }
         return completion;
+    }
+
+    private static void onTransactionsPreparedForRestore(Context context, Work work,
+            Boolean prepared, Throwable throwable, CompletableFuture<Boolean> completion) {
+        if (throwable != null || !Boolean.TRUE.equals(prepared) || context.isCancelled()) {
+            if (throwable != null) {
+                ErrorReporter.report(throwable);
+            }
+            context.cancel();
+            context.endMutation();
+            completion.complete(false);
+            return;
+        }
+
+        if (work.operation == WorkOperation.KILL_ROLLBACK || work.operation == WorkOperation.COMPOSITE_ROLLBACK) {
+            completeFrom(completion, restoreKilledEntity(context, work));
+            return;
+        }
+        spawnRestoredEntity(context, work, completion);
+    }
+
+    private static void spawnRestoredEntity(Context context, Work work, CompletableFuture<Boolean> completion) {
+        Entity entity = null;
+        try {
+            entity = work.location.getWorld().spawnEntity(work.location, work.type);
+            if (entity != null && entity.isValid()) {
+                EntitySpawnTracking.restoreState(entity, work.record.getState());
+            }
+            completeFrom(completion, completeRestoredEntity(context, work, entity));
+        }
+        catch (Exception e) {
+            context.cancel();
+            ErrorReporter.report(e);
+            try {
+                discardRestoredEntity(entity);
+            }
+            catch (Exception cleanupException) {
+                ErrorReporter.report(cleanupException);
+            }
+            finally {
+                context.endMutation();
+                completion.complete(false);
+            }
+        }
     }
 
     private static CompletableFuture<Boolean> restoreKilledEntity(Context context, Work work) {
@@ -1043,7 +902,7 @@ public final class EntitySpawnRollbackHandler {
         if (work.transactionIndex >= work.transactions.size()) {
             return TransactionStep.COMPLETE;
         }
-        TransactionBudget budget = beginTransactionStep();
+        EntityRollbackState.Budget budget = context.owner.beginStep(System.nanoTime());
         if (budget == null) {
             return TransactionStep.PENDING;
         }
@@ -1070,45 +929,14 @@ public final class EntitySpawnRollbackHandler {
                 }
                 work.transactionIndex++;
                 processed++;
-                if (work.transactionIndex < work.transactions.size() && (processed >= budget.mutations || System.nanoTime() - stepStart >= budget.nanos)) {
+                if (work.transactionIndex < work.transactions.size() && (processed >= budget.mutations() || System.nanoTime() - stepStart >= budget.nanos())) {
                     return TransactionStep.PENDING;
                 }
             }
             return TransactionStep.COMPLETE;
         }
         finally {
-            endTransactionStep(processed, System.nanoTime() - stepStart);
-        }
-    }
-
-    private static TransactionBudget beginTransactionStep() {
-        synchronized (transactionBudgetLock) {
-            if (transactionStepActive) {
-                return null;
-            }
-
-            long now = System.nanoTime();
-            if (now - transactionBudgetWindowStart >= TRANSACTION_BUDGET_WINDOW_NANOS) {
-                transactionBudgetWindowStart = now;
-                transactionBudgetNanos = 0;
-                transactionBudgetMutations = 0;
-            }
-            int mutations = MAX_CHUNK_MUTATIONS_PER_STEP - transactionBudgetMutations;
-            long nanos = CHUNK_STEP_BUDGET_NANOS - transactionBudgetNanos;
-            if (mutations <= 0 || nanos <= 0) {
-                return null;
-            }
-
-            transactionStepActive = true;
-            return new TransactionBudget(mutations, nanos);
-        }
-    }
-
-    private static void endTransactionStep(int mutations, long nanos) {
-        synchronized (transactionBudgetLock) {
-            transactionBudgetMutations += mutations;
-            transactionBudgetNanos += Math.max(0L, nanos);
-            transactionStepActive = false;
+            context.owner.endStep(processed, System.nanoTime() - stepStart);
         }
     }
 
@@ -1258,27 +1086,6 @@ public final class EntitySpawnRollbackHandler {
         });
     }
 
-    private static Set<Integer> claimTrackingRows(Set<Integer> requiredRows, Context context) {
-        Set<Integer> claimedRows = context.claimedRows;
-        for (Integer trackingRowId : requiredRows) {
-            if (!activeTrackingRows.add(trackingRowId)) {
-                for (Integer claimedRowId : claimedRows) {
-                    releaseTrackingRow(claimedRowId);
-                }
-                claimedRows.clear();
-                context.reportFailure("Entity tracking row " + trackingRowId + " is already claimed by another rollback or restore", null);
-                return null;
-            }
-            claimedRows.add(trackingRowId);
-        }
-        return claimedRows;
-    }
-
-    private static Location getRemovalLocation(EntitySpawnRecord record) {
-        Location cached = EntitySpawnTracking.getCachedLocation(record.getUuid());
-        return cached == null ? record.getLocation() : cached;
-    }
-
     private static Location getRemovalLocation(Work work) {
         Location cached = EntitySpawnTracking.getCachedLocation(work.record.getUuid());
         if (cached != null) {
@@ -1341,6 +1148,7 @@ public final class EntitySpawnRollbackHandler {
         private final int preview;
         private final int rollbackType;
         private final boolean inventoryRollback;
+        private final EntityRollbackState owner = EntitySpawnSession.rollback();
         private final Set<Integer> claimedRows;
         private final UUID radiusWorldId;
         private final Integer[] radius;
@@ -1491,6 +1299,7 @@ public final class EntitySpawnRollbackHandler {
         }
 
         boolean isCancelled() {
+            if (owner != EntitySpawnSession.rollback()) return true;
             if (!cancelled.get() && preview == 0 && Consumer.isPersistenceHalted()) {
                 reportFailure("Database persistence is halted", null);
                 return true;
@@ -1716,9 +1525,22 @@ public final class EntitySpawnRollbackHandler {
             Queue.queueEntityContainerRollbackUpdate(userString, transition, rows, rollbackType, inventoryRollback);
         }
 
+        private boolean claimRows(Set<Integer> requiredRows) {
+            for (int id : requiredRows) {
+                if (!owner.claim(id)) {
+                    claimedRows.forEach(owner::release);
+                    claimedRows.clear();
+                    reportFailure("Entity tracking row " + id + " is already claimed by another rollback or restore", null);
+                    return false;
+                }
+                claimedRows.add(id);
+            }
+            return true;
+        }
+
         private void releaseClaim(int trackingRowId) {
             if (claimedRows.remove(trackingRowId)) {
-                releaseTrackingRow(trackingRowId);
+                owner.release(trackingRowId);
             }
         }
 
@@ -1767,17 +1589,6 @@ public final class EntitySpawnRollbackHandler {
         FAILED
     }
 
-    private static final class TransactionBudget {
-
-        private final int mutations;
-        private final long nanos;
-
-        private TransactionBudget(int mutations, long nanos) {
-            this.mutations = mutations;
-            this.nanos = nanos;
-        }
-    }
-
     private static final class TransactionWork {
 
         private final Runnable starter;
@@ -1789,7 +1600,7 @@ public final class EntitySpawnRollbackHandler {
         }
     }
 
-    private static final class NoWorldTransition {
+    static final class NoWorldTransition {
 
         private final int trackingRowId;
         private final EntitySpawnData data;
@@ -1807,11 +1618,11 @@ public final class EntitySpawnRollbackHandler {
             this.transactions = new ArrayList<>(transactions);
         }
 
-        private static NoWorldTransition compositeRestore(EntitySpawnRecord record, long spawnBlockRowId, long killBlockRowId, long spawnBlockRowTime, long killBlockRowTime, List<Object[]> transactions) {
+        static NoWorldTransition compositeRestore(EntitySpawnRecord record, long spawnBlockRowId, long killBlockRowId, long spawnBlockRowTime, long killBlockRowTime, List<Object[]> transactions) {
             return new NoWorldTransition(record.getRowId(), EntitySpawnData.compositeRestore(spawnBlockRowId, spawnBlockRowTime, killBlockRowId, killBlockRowTime, record.getRowId(), record.getKillRowId()), spawnBlockRowTime, killBlockRowTime, 2, transactions);
         }
 
-        private static NoWorldTransition compositeRollback(EntitySpawnRecord record, long spawnBlockRowId, long killBlockRowId, long spawnBlockRowTime, long killBlockRowTime, Location location, byte[] state) {
+        static NoWorldTransition compositeRollback(EntitySpawnRecord record, long spawnBlockRowId, long killBlockRowId, long spawnBlockRowTime, long killBlockRowTime, Location location, byte[] state) {
             return new NoWorldTransition(record.getRowId(), EntitySpawnData.compositeRollback(spawnBlockRowId, spawnBlockRowTime, killBlockRowId, killBlockRowTime, record.getRowId(), record.getKillRowId(), location, state), spawnBlockRowTime, killBlockRowTime, 2, Collections.emptyList());
         }
     }
@@ -1854,27 +1665,27 @@ public final class EntitySpawnRollbackHandler {
             this.transactions = new ArrayList<>(transactions);
         }
 
-        private static Work spawnRemoval(long blockRowId, long blockRowTime, EntitySpawnRecord record, Location location, List<Object[]> transactions) {
+        static Work spawnRemoval(long blockRowId, long blockRowTime, EntitySpawnRecord record, Location location, List<Object[]> transactions) {
             return new Work(blockRowId, 0, blockRowTime, -1L, 0, record, WorkOperation.SPAWN_ROLLBACK, null, location, null, transactions);
         }
 
-        private static Work spawnRestore(long blockRowId, long blockRowTime, EntitySpawnRecord record, EntityType type, Location location, List<Object[]> transactions) {
+        static Work spawnRestore(long blockRowId, long blockRowTime, EntitySpawnRecord record, EntityType type, Location location, List<Object[]> transactions) {
             return new Work(blockRowId, 0, blockRowTime, -1L, 0, record, WorkOperation.SPAWN_RESTORE, type, location, null, transactions);
         }
 
-        private static Work killRollback(long blockRowId, long blockRowTime, int killRowId, EntitySpawnRecord record, EntityType type, Location location, List<Object> killData, List<Object[]> transactions) {
+        static Work killRollback(long blockRowId, long blockRowTime, int killRowId, EntitySpawnRecord record, EntityType type, Location location, List<Object> killData, List<Object[]> transactions) {
             return new Work(blockRowId, 0, blockRowTime, -1L, killRowId, record, WorkOperation.KILL_ROLLBACK, type, location, killData, transactions);
         }
 
-        private static Work killRestore(long blockRowId, long blockRowTime, int killRowId, EntitySpawnRecord record, Location location, List<Object[]> transactions) {
+        static Work killRestore(long blockRowId, long blockRowTime, int killRowId, EntitySpawnRecord record, Location location, List<Object[]> transactions) {
             return new Work(blockRowId, 0, blockRowTime, -1L, killRowId, record, WorkOperation.KILL_RESTORE, null, location, null, transactions);
         }
 
-        private static Work compositeRollback(long spawnBlockRowId, long killBlockRowId, long spawnBlockRowTime, long killBlockRowTime, int killRowId, EntitySpawnRecord record, EntityType type, Location location, List<Object> killData, List<Object[]> transactions) {
+        static Work compositeRollback(long spawnBlockRowId, long killBlockRowId, long spawnBlockRowTime, long killBlockRowTime, int killRowId, EntitySpawnRecord record, EntityType type, Location location, List<Object> killData, List<Object[]> transactions) {
             return new Work(spawnBlockRowId, killBlockRowId, spawnBlockRowTime, killBlockRowTime, killRowId, record, WorkOperation.COMPOSITE_ROLLBACK, type, location, killData, transactions);
         }
 
-        private static Work container(EntitySpawnRecord record, Location location, List<Object[]> transactions, int rollbackType) {
+        static Work container(EntitySpawnRecord record, Location location, List<Object[]> transactions, int rollbackType) {
             WorkOperation operation = rollbackType == 0 ? WorkOperation.CONTAINER_ROLLBACK : WorkOperation.CONTAINER_RESTORE;
             return new Work(0, 0, -1L, -1L, 0, record, operation, null, location, null, transactions);
         }

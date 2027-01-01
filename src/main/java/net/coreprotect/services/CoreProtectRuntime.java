@@ -34,6 +34,7 @@ import net.coreprotect.language.Phrase;
 import net.coreprotect.thread.RuntimeCaches;
 import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.Color;
+import net.coreprotect.utility.EntitySpawnSession;
 import net.coreprotect.utility.ErrorReporter;
 
 import top.minesunshineone.hyperprotect.runtime.LeasedConnection;
@@ -59,6 +60,7 @@ public final class CoreProtectRuntime {
     private final boolean fallbackRuntime;
     private final DatabaseResources databaseResources;
     private final ConsumerState consumerState;
+    private final EntitySpawnSession entitySession = new EntitySpawnSession();
     private volatile RuntimeCaches caches;
 
     private final Object operationMonitor = new Object();
@@ -302,6 +304,10 @@ public final class CoreProtectRuntime {
         return databaseResources;
     }
 
+    public EntitySpawnSession entitySession() {
+        return entitySession;
+    }
+
     public RuntimeCaches initializedCaches() {
         return caches;
     }
@@ -447,6 +453,7 @@ public final class CoreProtectRuntime {
     }
 
     public void resetForTests() {
+        entitySession.reset();
         caches = null;
         synchronized (operationMonitor) {
             commandState = new RuntimeCommandState();

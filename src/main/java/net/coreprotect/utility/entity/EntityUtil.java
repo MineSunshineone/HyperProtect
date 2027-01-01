@@ -1,7 +1,6 @@
 package net.coreprotect.utility.entity;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -144,13 +143,20 @@ public class EntityUtil {
         return scheduleEntitySpawn(blockLocation, type, list, cacheTypeKey, null);
     }
 
+    private record EntitySpawnRequest(
+            CompletableFuture<Entity> completion,
+            Location blockLocation,
+            Location entityLocation,
+            EntityType type,
+            List<Object> list,
+            String cacheTypeKey,
+            boolean legacyTransition,
+            BooleanSupplier allowed) {
+    }
+
     private static CompletableFuture<Entity> scheduleEntitySpawn(final Location blockLocation, final EntityType type, final List<Object> list, final String cacheTypeKey, BooleanSupplier allowed) {
         CompletableFuture<Entity> completion = new CompletableFuture<>();
-        if (type == null) {
-            completion.complete(null);
-            return completion;
-        }
-        if (blockLocation == null || blockLocation.getWorld() == null) {
+        if (type == null || blockLocation == null || blockLocation.getWorld() == null) {
             completion.complete(null);
             return completion;
         }
@@ -159,392 +165,29 @@ public class EntityUtil {
             completion.orTimeout(ENTITY_RESTORE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
         }
 
-        Location restoreLocation = EntitySpawnTracking.isPlacedEntityType(type) ? EntitySpawnTracking.getKillRestoreLocation(blockLocation.getWorld(), list) : null;
+        final Location entityLocation = resolveEntityRestoreLocation(blockLocation, type, list);
+        EntitySpawnRequest request = new EntitySpawnRequest(
+                completion, blockLocation, entityLocation, type, list, cacheTypeKey, legacyTransition, allowed);
+        Runnable task = () -> executeEntitySpawnTask(request);
+        dispatchEntitySpawnTask(completion, entityLocation, legacyTransition, task);
+        return completion;
+    }
+
+    private static Location resolveEntityRestoreLocation(Location blockLocation, EntityType type, List<Object> list) {
+        Location restoreLocation = EntitySpawnTracking.isPlacedEntityType(type)
+                ? EntitySpawnTracking.getKillRestoreLocation(blockLocation.getWorld(), list)
+                : null;
         if (restoreLocation == null) {
             restoreLocation = blockLocation.clone();
             restoreLocation.setX(restoreLocation.getX() + 0.50);
             restoreLocation.setZ(restoreLocation.getZ() + 0.50);
         }
-        final Location entityLocation = restoreLocation;
-        Runnable task = () -> {
-            if (completion.isDone()) {
-                return;
-            }
-            Entity entity = null;
-            try {
-                if (allowed != null && !allowed.getAsBoolean()) {
-                    completion.complete(null);
-                    return;
-                }
-                entity = entityLocation.getWorld().spawnEntity(entityLocation, type);
-                if (entity == null || !entity.isValid()) {
-                    completion.complete(null);
-                    return;
-                }
+        return restoreLocation;
+    }
 
-                if (list.isEmpty() || completion.isDone()) {
-                    completeEntityRestore(completion, entity, legacyTransition);
-                    return;
-                }
-                @SuppressWarnings("unchecked")
-                List<Object> age = (List<Object>) list.get(0);
-                @SuppressWarnings("unchecked")
-                List<Object> tame = (List<Object>) list.get(1);
-                @SuppressWarnings("unchecked")
-                List<Object> data = (List<Object>) list.get(2);
-
-                if (list.size() >= 5) {
-                    entity.setCustomNameVisible((Boolean) list.get(3));
-                    entity.setCustomName((String) list.get(4));
-                }
-
-                if (entity instanceof Ageable) {
-                    restoreAge((Ageable) entity, age);
-                }
-                if (entity instanceof Tameable) {
-                    restoreTameable((Tameable) entity, tame);
-                }
-                if (entity instanceof Attributable && list.size() >= 6) {
-                    Attributable attributable = (Attributable) entity;
-                    @SuppressWarnings("unchecked")
-                    List<Object> attributes = (List<Object>) list.get(5);
-                    Long baselineBits = baselineBits(list);
-                    if (baselineBits != null) {
-                        AttributeUtils.restoreBaseline(attributable, baselineBits);
-                    }
-                    restoreAttributes(attributable, attributes);
-                }
-
-                if (entity instanceof LivingEntity && list.size() >= 7) {
-                    LivingEntity livingEntity = (LivingEntity) entity;
-                    @SuppressWarnings("unchecked")
-                    List<Object> details = (List<Object>) list.get(6);
-                    LivingEntityDetails.restore(livingEntity, details);
-                }
-
-                boolean placedEntity = EntitySpawnTracking.isPlacedEntity(entity);
-                if (placedEntity) {
-                    EntitySpawnTracking.restoreKillState(entity, list);
-                }
-                int count = 0;
-                for (Object value : placedEntity ? Collections.emptyList() : data) {
-                    if (entity instanceof Creeper) {
-                        Creeper creeper = (Creeper) entity;
-                        if (count == 0) {
-                            boolean set = (Boolean) value;
-                            creeper.setPowered(set);
-                        }
-                    }
-                    else if (entity instanceof Enderman) {
-                        Enderman enderman = (Enderman) entity;
-                        if (count == 1 && value instanceof String) {
-                            restoreCarriedBlock(enderman, (String) value);
-                        }
-                    }
-                    else if (entity instanceof IronGolem) {
-                        IronGolem irongolem = (IronGolem) entity;
-                        if (count == 0) {
-                            boolean set = (Boolean) value;
-                            irongolem.setPlayerCreated(set);
-                        }
-                    }
-                    else if (entity instanceof Cat) {
-                        Cat cat = (Cat) entity;
-                        if (count == 0) {
-                            if (value instanceof String) {
-                                Object registryValue = registryValue((String) value, Cat.Type.class);
-                                value = registryValue == null ? enumValue(Cat.Type.class, value) : registryValue;
-                            }
-                            if (value instanceof Cat.Type) {
-                                cat.setCatType((Cat.Type) value);
-                            }
-                        }
-                        else if (count == 1) {
-                            DyeColor set = enumValue(DyeColor.class, value);
-                            if (set != null) {
-                                cat.setCollarColor(set);
-                            }
-                        }
-                        else if (count == 2) {
-                            boolean set = (Boolean) value;
-                            cat.setSitting(set);
-                        }
-                    }
-                    else if (entity instanceof Fox) {
-                        Fox fox = (Fox) entity;
-                        if (count == 0) {
-                            Fox.Type set = enumValue(Fox.Type.class, value);
-                            if (set != null) {
-                                fox.setFoxType(set);
-                            }
-                        }
-                        else if (count == 1) {
-                            boolean set = (Boolean) value;
-                            fox.setSitting(set);
-                        }
-                    }
-                    else if (entity instanceof Panda) {
-                        Panda panda = (Panda) entity;
-                        if (count == 0) {
-                            Gene set = enumValue(Gene.class, value);
-                            if (set != null) {
-                                panda.setMainGene(set);
-                            }
-                        }
-                        else if (count == 1) {
-                            Gene set = enumValue(Gene.class, value);
-                            if (set != null) {
-                                panda.setHiddenGene(set);
-                            }
-                        }
-                    }
-                    else if (entity instanceof Pig) {
-                        Pig pig = (Pig) entity;
-                        if (count == 0) {
-                            boolean set = (Boolean) value;
-                            pig.setSaddle(set);
-                        }
-                        else {
-                            BukkitAdapter.ADAPTER.setEntityMeta(entity, value, count);
-                            PaperAdapter.ADAPTER.setEntityMeta(entity, value, count);
-                        }
-                    }
-                    else if (entity instanceof Sheep) {
-                        Sheep sheep = (Sheep) entity;
-                        if (count == 0) {
-                            boolean set = (Boolean) value;
-                            sheep.setSheared(set);
-                        }
-                        else if (count == 1) {
-                            DyeColor set = enumValue(DyeColor.class, value);
-                            if (set != null) {
-                                sheep.setColor(set);
-                            }
-                        }
-                    }
-                    else if (entity instanceof MushroomCow) {
-                        MushroomCow mushroomCow = (MushroomCow) entity;
-                        if (count == 0) {
-                            MushroomCow.Variant set = enumValue(MushroomCow.Variant.class, value);
-                            if (set != null) {
-                                mushroomCow.setVariant(set);
-                            }
-                        }
-                    }
-                    else if (entity instanceof Slime) {
-                        Slime slime = (Slime) entity;
-                        if (count == 0) {
-                            int set = (Integer) value;
-                            slime.setSize(set);
-                        }
-                    }
-                    else if (entity instanceof Parrot) {
-                        Parrot parrot = (Parrot) entity;
-                        if (count == 0) {
-                            Variant set = enumValue(Variant.class, value);
-                            if (set != null) {
-                                parrot.setVariant(set);
-                            }
-                        }
-                    }
-                    else if (entity instanceof TropicalFish) {
-                        TropicalFish tropicalFish = (TropicalFish) entity;
-                        if (count == 0) {
-                            DyeColor set = enumValue(DyeColor.class, value);
-                            if (set != null) {
-                                tropicalFish.setBodyColor(set);
-                            }
-                        }
-                        else if (count == 1) {
-                            TropicalFish.Pattern set = enumValue(TropicalFish.Pattern.class, value);
-                            if (set != null) {
-                                tropicalFish.setPattern(set);
-                            }
-                        }
-                        else if (count == 2) {
-                            DyeColor set = enumValue(DyeColor.class, value);
-                            if (set != null) {
-                                tropicalFish.setPatternColor(set);
-                            }
-                        }
-                    }
-                    else if (entity instanceof Phantom) {
-                        Phantom phantom = (Phantom) entity;
-                        if (count == 0) {
-                            int set = (Integer) value;
-                            phantom.setSize(set);
-                        }
-                    }
-                    else if (entity instanceof AbstractVillager) {
-                        AbstractVillager abstractVillager = (AbstractVillager) entity;
-                        if (count == 0 && abstractVillager instanceof Villager) {
-                            Profession profession = villagerVariant(value, Profession.class, key -> Registry.VILLAGER_PROFESSION.get(key));
-                            if (profession != null) {
-                                ((Villager) abstractVillager).setProfession(profession);
-                            }
-                        }
-                        else if (count == 1 && abstractVillager instanceof Villager) {
-                            Villager.Type variant = villagerVariant(value, Villager.Type.class, key -> Registry.VILLAGER_TYPE.get(key));
-                            if (variant != null) {
-                                ((Villager) abstractVillager).setVillagerType(variant);
-                            }
-                        }
-                        else if (count == 2 && value instanceof List<?>) {
-                            restoreRecipes(abstractVillager, (List<?>) value);
-                        }
-                        else if (abstractVillager instanceof Villager) {
-                            Villager villager = (Villager) abstractVillager;
-
-                            if (count == 3) {
-                                int set = (int) value;
-                                villager.setVillagerLevel(Math.max(1, Math.min(set, 5)));
-                            }
-                            else if (count == 4) {
-                                int set = (int) value;
-                                villager.setVillagerExperience(set);
-                            }
-                            else if (count == 5 && value instanceof List<?>) {
-                                restoreVillagerMemories(villager, (List<?>) value);
-                            }
-                            else if (count == 6 && value instanceof List<?>) {
-                                PaperAdapter.ADAPTER.setVillagerReputations(villager, (List<?>) value);
-                            }
-                            else if (count == 7) {
-                                PaperAdapter.ADAPTER.setVillagerRestocksToday(villager, value);
-                            }
-                            else if (count == 8) {
-                                PaperAdapter.ADAPTER.setVillagerGossipDecayTime(villager, value);
-                            }
-                        }
-                    }
-                    else if (entity instanceof Raider) {
-                        Raider raider = (Raider) entity;
-                        if (count == 0) {
-                            boolean set = (Boolean) value;
-                            raider.setPatrolLeader(set);
-                        }
-
-                        if (entity instanceof Spellcaster && count == 1) {
-                            Spellcaster spellcaster = (Spellcaster) entity;
-                            Spell set = enumValue(Spell.class, value);
-                            if (set != null) {
-                                spellcaster.setSpell(set);
-                            }
-                        }
-                    }
-                    else if (entity instanceof Wolf) {
-                        Wolf wolf = (Wolf) entity;
-                        if (count == 0) {
-                            boolean set = (Boolean) value;
-                            wolf.setSitting(set);
-                        }
-                        else if (count == 1) {
-                            DyeColor set = enumValue(DyeColor.class, value);
-                            if (set != null) {
-                                wolf.setCollarColor(set);
-                            }
-                        }
-                        else if (count == 2) {
-                            BukkitAdapter.ADAPTER.setWolfVariant(wolf, value);
-                        }
-                    }
-                    else if (entity instanceof ZombieVillager) {
-                        ZombieVillager zombieVillager = (ZombieVillager) entity;
-                        if (count == 0) {
-                            boolean set = (Boolean) value;
-                            zombieVillager.setBaby(set);
-                        }
-                        else if (count == 1) {
-                            Profession profession = villagerVariant(value, Profession.class, key -> Registry.VILLAGER_PROFESSION.get(key));
-                            if (profession != null) {
-                                zombieVillager.setVillagerProfession(profession);
-                            }
-                        }
-                    }
-                    else if (entity instanceof Zombie) {
-                        Zombie zombie = (Zombie) entity;
-                        if (count == 0) {
-                            boolean set = (Boolean) value;
-                            zombie.setBaby(set);
-                        }
-                    }
-                    else if (entity instanceof AbstractHorse) {
-                        if (count == 0) {
-                            restoreHorse((AbstractHorse) entity, data);
-                        }
-                    }
-                    else if (entity instanceof Bee) {
-                        Bee bee = (Bee) entity;
-                        if (count == 0) {
-                            int set = (int) value;
-                            bee.setAnger(set);
-                        }
-                        else if (count == 1) {
-                            boolean set = (Boolean) value;
-                            bee.setHasNectar(set);
-                        }
-                        else if (count == 2) {
-                            boolean set = (Boolean) value;
-                            bee.setHasStung(set);
-                        }
-                    }
-                    else if (entity instanceof Piglin) {
-                        Piglin piglin = (Piglin) entity;
-                        if (count == 0) {
-                            boolean set = (Boolean) value;
-                            piglin.setBaby(set);
-                        }
-                    }
-                    else if (entity instanceof Zoglin) {
-                        Zoglin zoglin = (Zoglin) entity;
-                        if (count == 0) {
-                            boolean set = (Boolean) value;
-                            zoglin.setBaby(set);
-                        }
-                    }
-                    else {
-                        BukkitAdapter.ADAPTER.setEntityMeta(entity, value, count);
-                        PaperAdapter.ADAPTER.setEntityMeta(entity, value, count);
-                    }
-                    count++;
-                }
-                if (entity instanceof Villager) {
-                    BukkitAdapter.ADAPTER.refreshVillagerBrain((Villager) entity);
-                }
-                if (legacyTransition && entity.isValid()) {
-                    if (list.size() > 7 && list.get(7) instanceof String) {
-                        EntitySpawnTracking.trackRevivedEntity(entity, UUID.fromString((String) list.get(7)));
-                    }
-                    int unixtimestamp = (int) (System.currentTimeMillis() / 1000L);
-                    int wid = WorldUtils.getWorldId(blockLocation.getWorld().getName());
-                    String token = blockLocation.getBlockX() + "." + blockLocation.getBlockY() + "." + blockLocation.getBlockZ() + "." + wid + "." + cacheTypeKey;
-                    CacheHandler.entityCache.put(token, new Object[] { unixtimestamp, entity.getEntityId(), entity.getUniqueId(), type });
-                }
-                completeEntityRestore(completion, entity, legacyTransition);
-            }
-            catch (Exception e) {
-                if (entity != null && (!legacyTransition || allowed != null)) {
-                    try {
-                        EntitySpawnTracking.removeWithoutRemovalLog(entity);
-                        EntitySpawnTracking.forget(entity.getUniqueId());
-                    }
-                    catch (Exception cleanupError) {
-                        e.addSuppressed(cleanupError);
-                    }
-                }
-                if (allowed != null) {
-                    completion.completeExceptionally(e);
-                }
-                else {
-                    ErrorReporter.report(e);
-                    completion.complete(null);
-                }
-            }
-        };
+    private static void dispatchEntitySpawnTask(CompletableFuture<Entity> completion, Location entityLocation, boolean legacyTransition, Runnable task) {
         try {
-            boolean currentThreadOwnsLocation = !legacyTransition && (ConfigHandler.isFolia ?
-                PaperAdapter.ADAPTER.isOwnedByCurrentRegion(entityLocation.getWorld(), entityLocation.getBlockX() >> 4, entityLocation.getBlockZ() >> 4) : Bukkit.isPrimaryThread());
-            if (currentThreadOwnsLocation) {
+            if (!legacyTransition && ownsEntityLocationOnCurrentThread(entityLocation)) {
                 task.run();
             }
             else {
@@ -555,7 +198,474 @@ public class EntityUtil {
             ErrorReporter.report(e);
             completion.complete(null);
         }
-        return completion;
+    }
+
+    private static boolean ownsEntityLocationOnCurrentThread(Location entityLocation) {
+        if (ConfigHandler.isFolia) {
+            return PaperAdapter.ADAPTER.isOwnedByCurrentRegion(
+                    entityLocation.getWorld(), entityLocation.getBlockX() >> 4, entityLocation.getBlockZ() >> 4);
+        }
+        return Bukkit.isPrimaryThread();
+    }
+
+    private static void executeEntitySpawnTask(EntitySpawnRequest req) {
+        CompletableFuture<Entity> completion = req.completion();
+        if (completion.isDone()) {
+            return;
+        }
+        Entity entity = null;
+        try {
+            if (req.allowed() != null && !req.allowed().getAsBoolean()) {
+                completion.complete(null);
+                return;
+            }
+            entity = req.entityLocation().getWorld().spawnEntity(req.entityLocation(), req.type());
+            if (entity == null || !entity.isValid()) {
+                completion.complete(null);
+                return;
+            }
+            if (!req.list().isEmpty() && !completion.isDone()) {
+                populateRestoredEntity(entity, req);
+            }
+            completeEntityRestore(completion, entity, req.legacyTransition());
+        }
+        catch (Exception e) {
+            handleEntitySpawnFailure(req, entity, e);
+        }
+    }
+
+    private static void handleEntitySpawnFailure(EntitySpawnRequest req, Entity entity, Exception e) {
+        if (entity != null && (!req.legacyTransition() || req.allowed() != null)) {
+            try {
+                EntitySpawnTracking.removeWithoutRemovalLog(entity);
+                EntitySpawnTracking.forget(entity.getUniqueId());
+            }
+            catch (Exception cleanupError) {
+                e.addSuppressed(cleanupError);
+            }
+        }
+        if (req.allowed() != null) {
+            req.completion().completeExceptionally(e);
+        }
+        else {
+            ErrorReporter.report(e);
+            req.completion().complete(null);
+        }
+    }
+
+    private static void populateRestoredEntity(Entity entity, EntitySpawnRequest req) {
+        List<Object> list = req.list();
+        @SuppressWarnings("unchecked")
+        List<Object> age = (List<Object>) list.get(0);
+        @SuppressWarnings("unchecked")
+        List<Object> tame = (List<Object>) list.get(1);
+        @SuppressWarnings("unchecked")
+        List<Object> data = (List<Object>) list.get(2);
+
+        if (list.size() >= 5) {
+            entity.setCustomNameVisible((Boolean) list.get(3));
+            entity.setCustomName((String) list.get(4));
+        }
+        if (entity instanceof Ageable) {
+            restoreAge((Ageable) entity, age);
+        }
+        if (entity instanceof Tameable) {
+            restoreTameable((Tameable) entity, tame);
+        }
+        restoreEntityAttributesAndDetails(entity, list);
+        restoreEntitySpecificState(entity, list, data);
+        if (entity instanceof Villager) {
+            BukkitAdapter.ADAPTER.refreshVillagerBrain((Villager) entity);
+        }
+        if (req.legacyTransition() && entity.isValid()) {
+            recordLegacyEntityRestore(entity, req);
+        }
+    }
+
+    private static void restoreEntityAttributesAndDetails(Entity entity, List<Object> list) {
+        if (entity instanceof Attributable && list.size() >= 6) {
+            Attributable attributable = (Attributable) entity;
+            @SuppressWarnings("unchecked")
+            List<Object> attributes = (List<Object>) list.get(5);
+            Long baselineBits = baselineBits(list);
+            if (baselineBits != null) {
+                AttributeUtils.restoreBaseline(attributable, baselineBits);
+            }
+            restoreAttributes(attributable, attributes);
+        }
+        if (entity instanceof LivingEntity && list.size() >= 7) {
+            @SuppressWarnings("unchecked")
+            List<Object> details = (List<Object>) list.get(6);
+            LivingEntityDetails.restore((LivingEntity) entity, details);
+        }
+    }
+
+    private static void recordLegacyEntityRestore(Entity entity, EntitySpawnRequest req) {
+        List<Object> list = req.list();
+        if (list.size() > 7 && list.get(7) instanceof String) {
+            EntitySpawnTracking.trackRevivedEntity(entity, UUID.fromString((String) list.get(7)));
+        }
+        Location blockLocation = req.blockLocation();
+        int unixtimestamp = (int) (System.currentTimeMillis() / 1000L);
+        int wid = WorldUtils.getWorldId(blockLocation.getWorld().getName());
+        String token = blockLocation.getBlockX() + "." + blockLocation.getBlockY() + "." + blockLocation.getBlockZ() + "." + wid + "." + req.cacheTypeKey();
+        CacheHandler.entityCache.put(token, new Object[] { unixtimestamp, entity.getEntityId(), entity.getUniqueId(), req.type() });
+    }
+
+    private static void restoreEntitySpecificState(Entity entity, List<Object> list, List<Object> data) {
+        if (EntitySpawnTracking.isPlacedEntity(entity)) {
+            EntitySpawnTracking.restoreKillState(entity, list);
+            return;
+        }
+        int count = 0;
+        for (Object value : data) {
+            applyEntityDataEntry(entity, data, value, count);
+            count++;
+        }
+    }
+
+    private static void applyEntityDataEntry(Entity entity, List<Object> data, Object value, int count) {
+        if (!applyBasicEntityEntry(entity, value, count)
+                && !applyAnimalAndVillagerEntry(entity, value, count)
+                && !applyUndeadAndMountEntry(entity, data, value, count)) {
+            BukkitAdapter.ADAPTER.setEntityMeta(entity, value, count);
+            PaperAdapter.ADAPTER.setEntityMeta(entity, value, count);
+        }
+    }
+
+    private static boolean applyBasicEntityEntry(Entity entity, Object value, int count) {
+        if (entity instanceof Creeper) {
+            if (count == 0) {
+                ((Creeper) entity).setPowered((Boolean) value);
+            }
+            return true;
+        }
+        if (entity instanceof Enderman) {
+            applyEndermanEntry((Enderman) entity, value, count);
+            return true;
+        }
+        if (entity instanceof IronGolem) {
+            if (count == 0) {
+                ((IronGolem) entity).setPlayerCreated((Boolean) value);
+            }
+            return true;
+        }
+        if (entity instanceof Cat) {
+            applyCatEntry((Cat) entity, value, count);
+            return true;
+        }
+        if (entity instanceof Fox) {
+            applyFoxEntry((Fox) entity, value, count);
+            return true;
+        }
+        if (entity instanceof Panda) {
+            applyPandaEntry((Panda) entity, value, count);
+            return true;
+        }
+        if (entity instanceof Pig) {
+            applyPigEntry((Pig) entity, value, count);
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean applyAnimalAndVillagerEntry(Entity entity, Object value, int count) {
+        if (entity instanceof Sheep) {
+            applySheepEntry((Sheep) entity, value, count);
+            return true;
+        }
+        if (entity instanceof MushroomCow) {
+            applyMushroomCowEntry((MushroomCow) entity, value, count);
+            return true;
+        }
+        if (entity instanceof Slime) {
+            if (count == 0) {
+                ((Slime) entity).setSize((Integer) value);
+            }
+            return true;
+        }
+        if (entity instanceof Parrot) {
+            applyParrotEntry((Parrot) entity, value, count);
+            return true;
+        }
+        if (entity instanceof TropicalFish) {
+            applyTropicalFishEntry((TropicalFish) entity, value, count);
+            return true;
+        }
+        if (entity instanceof Phantom) {
+            if (count == 0) {
+                ((Phantom) entity).setSize((Integer) value);
+            }
+            return true;
+        }
+        if (entity instanceof AbstractVillager) {
+            applyVillagerEntry((AbstractVillager) entity, value, count);
+            return true;
+        }
+        if (entity instanceof Raider) {
+            applyRaiderEntry((Raider) entity, value, count);
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean applyUndeadAndMountEntry(Entity entity, List<Object> data, Object value, int count) {
+        if (entity instanceof Wolf) {
+            applyWolfEntry((Wolf) entity, value, count);
+            return true;
+        }
+        if (entity instanceof ZombieVillager) {
+            applyZombieVillagerEntry((ZombieVillager) entity, value, count);
+            return true;
+        }
+        if (entity instanceof Zombie) {
+            if (count == 0) {
+                ((Zombie) entity).setBaby((Boolean) value);
+            }
+            return true;
+        }
+        if (entity instanceof AbstractHorse) {
+            if (count == 0) {
+                restoreHorse((AbstractHorse) entity, data);
+            }
+            return true;
+        }
+        if (entity instanceof Bee) {
+            applyBeeEntry((Bee) entity, value, count);
+            return true;
+        }
+        if (entity instanceof Piglin) {
+            if (count == 0) {
+                ((Piglin) entity).setBaby((Boolean) value);
+            }
+            return true;
+        }
+        if (entity instanceof Zoglin) {
+            if (count == 0) {
+                ((Zoglin) entity).setBaby((Boolean) value);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static void applyEndermanEntry(Enderman enderman, Object value, int count) {
+        if (count == 1 && value instanceof String) {
+            restoreCarriedBlock(enderman, (String) value);
+        }
+    }
+
+    private static void applyCatEntry(Cat cat, Object value, int count) {
+        if (count == 0) {
+            Object resolved = value;
+            if (resolved instanceof String) {
+                Object registryValue = registryValue((String) resolved, Cat.Type.class);
+                resolved = registryValue == null ? enumValue(Cat.Type.class, resolved) : registryValue;
+            }
+            if (resolved instanceof Cat.Type) {
+                cat.setCatType((Cat.Type) resolved);
+            }
+        }
+        else if (count == 1) {
+            DyeColor set = enumValue(DyeColor.class, value);
+            if (set != null) {
+                cat.setCollarColor(set);
+            }
+        }
+        else if (count == 2) {
+            cat.setSitting((Boolean) value);
+        }
+    }
+
+    private static void applyFoxEntry(Fox fox, Object value, int count) {
+        if (count == 0) {
+            Fox.Type set = enumValue(Fox.Type.class, value);
+            if (set != null) {
+                fox.setFoxType(set);
+            }
+        }
+        else if (count == 1) {
+            fox.setSitting((Boolean) value);
+        }
+    }
+
+    private static void applyPandaEntry(Panda panda, Object value, int count) {
+        if (count == 0) {
+            Gene set = enumValue(Gene.class, value);
+            if (set != null) {
+                panda.setMainGene(set);
+            }
+        }
+        else if (count == 1) {
+            Gene set = enumValue(Gene.class, value);
+            if (set != null) {
+                panda.setHiddenGene(set);
+            }
+        }
+    }
+
+    private static void applyPigEntry(Pig pig, Object value, int count) {
+        if (count == 0) {
+            pig.setSaddle((Boolean) value);
+        }
+        else {
+            BukkitAdapter.ADAPTER.setEntityMeta(pig, value, count);
+            PaperAdapter.ADAPTER.setEntityMeta(pig, value, count);
+        }
+    }
+
+    private static void applySheepEntry(Sheep sheep, Object value, int count) {
+        if (count == 0) {
+            sheep.setSheared((Boolean) value);
+        }
+        else if (count == 1) {
+            DyeColor set = enumValue(DyeColor.class, value);
+            if (set != null) {
+                sheep.setColor(set);
+            }
+        }
+    }
+
+    private static void applyMushroomCowEntry(MushroomCow mushroomCow, Object value, int count) {
+        if (count == 0) {
+            MushroomCow.Variant set = enumValue(MushroomCow.Variant.class, value);
+            if (set != null) {
+                mushroomCow.setVariant(set);
+            }
+        }
+    }
+
+    private static void applyParrotEntry(Parrot parrot, Object value, int count) {
+        if (count == 0) {
+            Variant set = enumValue(Variant.class, value);
+            if (set != null) {
+                parrot.setVariant(set);
+            }
+        }
+    }
+
+    private static void applyTropicalFishEntry(TropicalFish tropicalFish, Object value, int count) {
+        if (count == 0) {
+            DyeColor set = enumValue(DyeColor.class, value);
+            if (set != null) {
+                tropicalFish.setBodyColor(set);
+            }
+        }
+        else if (count == 1) {
+            TropicalFish.Pattern set = enumValue(TropicalFish.Pattern.class, value);
+            if (set != null) {
+                tropicalFish.setPattern(set);
+            }
+        }
+        else if (count == 2) {
+            DyeColor set = enumValue(DyeColor.class, value);
+            if (set != null) {
+                tropicalFish.setPatternColor(set);
+            }
+        }
+    }
+
+    private static void applyVillagerEntry(AbstractVillager abstractVillager, Object value, int count) {
+        if (count == 2) {
+            if (value instanceof List<?>) {
+                restoreRecipes(abstractVillager, (List<?>) value);
+            }
+            return;
+        }
+        if (abstractVillager instanceof Villager) {
+            applyRegularVillagerEntry((Villager) abstractVillager, value, count);
+        }
+    }
+
+    private static void applyRegularVillagerEntry(Villager villager, Object value, int count) {
+        if (count == 0) {
+            Profession profession = villagerVariant(value, Profession.class, key -> Registry.VILLAGER_PROFESSION.get(key));
+            if (profession != null) {
+                villager.setProfession(profession);
+            }
+        }
+        else if (count == 1) {
+            Villager.Type variant = villagerVariant(value, Villager.Type.class, key -> Registry.VILLAGER_TYPE.get(key));
+            if (variant != null) {
+                villager.setVillagerType(variant);
+            }
+        }
+        else {
+            applyVillagerProgressEntry(villager, value, count);
+        }
+    }
+
+    private static void applyVillagerProgressEntry(Villager villager, Object value, int count) {
+        if (count == 3) {
+            int set = (int) value;
+            villager.setVillagerLevel(Math.max(1, Math.min(set, 5)));
+        }
+        else if (count == 4) {
+            villager.setVillagerExperience((int) value);
+        }
+        else if (count == 5 && value instanceof List<?>) {
+            restoreVillagerMemories(villager, (List<?>) value);
+        }
+        else if (count == 6 && value instanceof List<?>) {
+            PaperAdapter.ADAPTER.setVillagerReputations(villager, (List<?>) value);
+        }
+        else if (count == 7) {
+            PaperAdapter.ADAPTER.setVillagerRestocksToday(villager, value);
+        }
+        else if (count == 8) {
+            PaperAdapter.ADAPTER.setVillagerGossipDecayTime(villager, value);
+        }
+    }
+
+    private static void applyRaiderEntry(Raider raider, Object value, int count) {
+        if (count == 0) {
+            raider.setPatrolLeader((Boolean) value);
+        }
+        if (raider instanceof Spellcaster && count == 1) {
+            Spell set = enumValue(Spell.class, value);
+            if (set != null) {
+                ((Spellcaster) raider).setSpell(set);
+            }
+        }
+    }
+
+    private static void applyWolfEntry(Wolf wolf, Object value, int count) {
+        if (count == 0) {
+            wolf.setSitting((Boolean) value);
+        }
+        else if (count == 1) {
+            DyeColor set = enumValue(DyeColor.class, value);
+            if (set != null) {
+                wolf.setCollarColor(set);
+            }
+        }
+        else if (count == 2) {
+            BukkitAdapter.ADAPTER.setWolfVariant(wolf, value);
+        }
+    }
+
+    private static void applyZombieVillagerEntry(ZombieVillager zombieVillager, Object value, int count) {
+        if (count == 0) {
+            zombieVillager.setBaby((Boolean) value);
+        }
+        else if (count == 1) {
+            Profession profession = villagerVariant(value, Profession.class, key -> Registry.VILLAGER_PROFESSION.get(key));
+            if (profession != null) {
+                zombieVillager.setVillagerProfession(profession);
+            }
+        }
+    }
+
+    private static void applyBeeEntry(Bee bee, Object value, int count) {
+        if (count == 0) {
+            bee.setAnger((int) value);
+        }
+        else if (count == 1) {
+            bee.setHasNectar((Boolean) value);
+        }
+        else if (count == 2) {
+            bee.setHasStung((Boolean) value);
+        }
     }
 
     private static Object valueAt(List<?> values, int index) {
@@ -632,6 +742,7 @@ public class EntityUtil {
             entity.setCarriedBlock(Bukkit.createBlockData(data));
         }
         catch (IllegalArgumentException ignored) {
+            // Ignore unrecognized legacy block data strings
         }
     }
 
@@ -653,45 +764,56 @@ public class EntityUtil {
             entity.getInventory().setSaddle(saddle);
         }
         if (entity instanceof Horse) {
-            Horse horse = (Horse) entity;
-            Horse.Color color = enumValue(Horse.Color.class, preferredValue(values, 9, 1));
-            if (color != null) {
-                horse.setColor(color);
-            }
-            Style style = enumValue(Style.class, preferredValue(values, 10, 5));
-            if (style != null) {
-                horse.setStyle(style);
-            }
-            ItemStack armor = restoreEquipment(valueAt(values, 11));
-            Object colorData = valueAt(values, 12);
-            if (armor != null && colorData instanceof Map<?, ?>) {
-                @SuppressWarnings("unchecked")
-                Map<String, Object> legacyColor = (Map<String, Object>) colorData;
-                ItemMeta meta = armor.getItemMeta();
-                if (meta instanceof LeatherArmorMeta) {
-                    ((LeatherArmorMeta) meta).setColor(org.bukkit.Color.deserialize(legacyColor));
-                    armor.setItemMeta(meta);
-                }
-            }
-            if (armor != null) {
-                horse.getInventory().setArmor(armor);
-            }
+            restoreRegularHorse((Horse) entity, values);
         }
         else if (entity instanceof ChestedHorse) {
-            Object chest = preferredValue(values, 7, 0);
-            if (chest instanceof Boolean) {
-                ((ChestedHorse) entity).setCarryingChest((Boolean) chest);
+            restoreChestedHorse((ChestedHorse) entity, values);
+        }
+    }
+
+    private static void restoreRegularHorse(Horse horse, List<?> values) {
+        Horse.Color color = enumValue(Horse.Color.class, preferredValue(values, 9, 1));
+        if (color != null) {
+            horse.setColor(color);
+        }
+        Style style = enumValue(Style.class, preferredValue(values, 10, 5));
+        if (style != null) {
+            horse.setStyle(style);
+        }
+        ItemStack armor = restoreEquipment(valueAt(values, 11));
+        if (armor != null) {
+            applyLegacyHorseArmorColor(armor, valueAt(values, 12));
+            horse.getInventory().setArmor(armor);
+        }
+    }
+
+    private static void applyLegacyHorseArmorColor(ItemStack armor, Object colorData) {
+        if (!(colorData instanceof Map<?, ?>)) {
+            return;
+        }
+        @SuppressWarnings("unchecked")
+        Map<String, Object> legacyColor = (Map<String, Object>) colorData;
+        ItemMeta meta = armor.getItemMeta();
+        if (meta instanceof LeatherArmorMeta) {
+            ((LeatherArmorMeta) meta).setColor(org.bukkit.Color.deserialize(legacyColor));
+            armor.setItemMeta(meta);
+        }
+    }
+
+    private static void restoreChestedHorse(ChestedHorse chestedHorse, List<?> values) {
+        Object chest = preferredValue(values, 7, 0);
+        if (chest instanceof Boolean) {
+            chestedHorse.setCarryingChest((Boolean) chest);
+        }
+        if (chestedHorse instanceof Llama) {
+            Llama llama = (Llama) chestedHorse;
+            ItemStack decor = restoreEquipment(valueAt(values, 8));
+            if (decor != null) {
+                llama.getInventory().setDecor(decor);
             }
-            if (entity instanceof Llama) {
-                Llama llama = (Llama) entity;
-                ItemStack decor = restoreEquipment(valueAt(values, 8));
-                if (decor != null) {
-                    llama.getInventory().setDecor(decor);
-                }
-                Llama.Color color = enumValue(Llama.Color.class, valueAt(values, 9));
-                if (color != null) {
-                    llama.setColor(color);
-                }
+            Llama.Color color = enumValue(Llama.Color.class, valueAt(values, 9));
+            if (color != null) {
+                llama.setColor(color);
             }
         }
     }
@@ -834,48 +956,70 @@ public class EntityUtil {
     static void restoreRecipes(AbstractVillager villager, List<?> storedRecipes) {
         List<MerchantRecipe> recipes = new ArrayList<>();
         for (Object stored : storedRecipes) {
-            if (!(stored instanceof List<?>)) {
-                continue;
+            MerchantRecipe restored = restoreSingleRecipe(stored);
+            if (restored != null) {
+                recipes.add(restored);
             }
-            List<?> recipe = (List<?>) stored;
-            if (recipe.size() < 5 || !(recipe.get(1) instanceof Number) || !(recipe.get(2) instanceof Number)
-                    || !(recipe.get(3) instanceof Boolean) || !(recipe.get(4) instanceof List<?>)) {
-                continue;
-            }
-            ItemStack result = readRecipeItem(recipe.get(0));
-            if (result == null) {
-                continue;
-            }
-            List<?> storedIngredients = (List<?>) recipe.get(4);
-            List<ItemStack> ingredients = new ArrayList<>(storedIngredients.size());
-            for (Object ingredient : storedIngredients) {
-                ItemStack stack = readRecipeItem(ingredient);
-                if (stack != null) {
-                    ingredients.add(stack);
-                }
-            }
-            if (ingredients.isEmpty() || ingredients.size() != storedIngredients.size()) {
-                continue;
-            }
-            int uses = ((Number) recipe.get(1)).intValue();
-            int maxUses = ((Number) recipe.get(2)).intValue();
-            boolean experienceReward = (Boolean) recipe.get(3);
-            MerchantRecipe restored;
-            if (recipe.size() > 6 && recipe.get(5) instanceof Number && recipe.get(6) instanceof Number) {
-                restored = new MerchantRecipe(result, uses, maxUses, experienceReward,
-                        ((Number) recipe.get(5)).intValue(), ((Number) recipe.get(6)).floatValue());
-            }
-            else {
-                restored = new MerchantRecipe(result, uses, maxUses, experienceReward);
-            }
-            restored.setIngredients(ingredients);
-            BukkitAdapter.ADAPTER.setMerchantRecipeMeta(restored, recipe);
-            PaperAdapter.ADAPTER.setMerchantRecipeMeta(restored, recipe);
-            recipes.add(restored);
         }
         if (!recipes.isEmpty()) {
             villager.setRecipes(recipes);
         }
+    }
+
+    private static MerchantRecipe restoreSingleRecipe(Object stored) {
+        if (!(stored instanceof List<?>)) {
+            return null;
+        }
+        List<?> recipe = (List<?>) stored;
+        if (!hasValidRecipeHeader(recipe)) {
+            return null;
+        }
+        ItemStack result = readRecipeItem(recipe.get(0));
+        if (result == null) {
+            return null;
+        }
+        List<ItemStack> ingredients = readRecipeIngredients((List<?>) recipe.get(4));
+        if (ingredients == null) {
+            return null;
+        }
+        MerchantRecipe restored = createMerchantRecipe(result, recipe);
+        restored.setIngredients(ingredients);
+        BukkitAdapter.ADAPTER.setMerchantRecipeMeta(restored, recipe);
+        PaperAdapter.ADAPTER.setMerchantRecipeMeta(restored, recipe);
+        return restored;
+    }
+
+    private static boolean hasValidRecipeHeader(List<?> recipe) {
+        return recipe.size() >= 5
+                && recipe.get(1) instanceof Number
+                && recipe.get(2) instanceof Number
+                && recipe.get(3) instanceof Boolean
+                && recipe.get(4) instanceof List<?>;
+    }
+
+    private static List<ItemStack> readRecipeIngredients(List<?> storedIngredients) {
+        List<ItemStack> ingredients = new ArrayList<>(storedIngredients.size());
+        for (Object ingredient : storedIngredients) {
+            ItemStack stack = readRecipeItem(ingredient);
+            if (stack != null) {
+                ingredients.add(stack);
+            }
+        }
+        if (ingredients.isEmpty() || ingredients.size() != storedIngredients.size()) {
+            return null;
+        }
+        return ingredients;
+    }
+
+    private static MerchantRecipe createMerchantRecipe(ItemStack result, List<?> recipe) {
+        int uses = ((Number) recipe.get(1)).intValue();
+        int maxUses = ((Number) recipe.get(2)).intValue();
+        boolean experienceReward = (Boolean) recipe.get(3);
+        if (recipe.size() > 6 && recipe.get(5) instanceof Number && recipe.get(6) instanceof Number) {
+            return new MerchantRecipe(result, uses, maxUses, experienceReward,
+                    ((Number) recipe.get(5)).intValue(), ((Number) recipe.get(6)).floatValue());
+        }
+        return new MerchantRecipe(result, uses, maxUses, experienceReward);
     }
 
     private static ItemStack readRecipeItem(Object stored) {

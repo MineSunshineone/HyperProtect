@@ -85,55 +85,67 @@ public class HangingUtil {
             if (!painting && !BukkitAdapter.ADAPTER.isItemFrame(type)) {
                 return CompletableFuture.completedFuture(false);
             }
-            List<BlockFace> faces = painting ? WALL_FACES : FRAME_FACES;
             Block block = state.getBlock();
-            BlockFace stored = parseFacing(hangingData);
-            BlockFace face = stored != null && faces.contains(stored) ? stored : findFacing(block, faces);
+            BlockFace face = resolveHangingFace(block, hangingData, painting ? WALL_FACES : FRAME_FACES);
             if (face == null) {
                 return CompletableFuture.completedFuture(false);
             }
-            Art art = painting ? BukkitAdapter.ADAPTER.getPaintingArt(MaterialUtils.getArtName(rowData)) : null;
-            if (painting && art == null) {
-                return CompletableFuture.completedFuture(false);
-            }
-
-            Hanging existing = findAt(state, face, decoration -> getMaterial(decoration) == type, false);
-            Location location = block.getLocation();
-            CompletableFuture<Boolean> completion = new CompletableFuture<>();
             if (painting) {
-                Location anchor = paintingAnchor(location, face, (int) AdapterMethods.find(Art.class, "getBlockWidth").invoke(art),
-                        (int) AdapterMethods.find(Art.class, "getBlockHeight").invoke(art));
-                Runnable task = () -> completeSpawn(completion, beforeSpawn, existing, () -> BukkitAdapter.ADAPTER.spawn(
-                        anchor.getWorld(), anchor, Painting.class, restored -> {
-                            restored.setFacingDirection(face, true);
-                            restored.setArt(art, true);
-                        }));
-                if (owns(anchor.getWorld(), anchor.getBlockX(), anchor.getBlockZ())) {
-                    task.run();
-                }
-                else if (existing == null) {
-                    Scheduler.scheduleSyncDelayedTask(CoreProtect.getInstance(), task, anchor, 0);
-                }
-                else {
-                    completion.complete(false);
-                }
+                return restorePainting(state, block, face, rowData, beforeSpawn);
             }
-            else {
-                Material itemType = MaterialUtils.getType(rowData);
-                completeSpawn(completion, beforeSpawn, existing, () -> BukkitAdapter.ADAPTER.spawn(
-                        block.getWorld(), location, BukkitAdapter.ADAPTER.getFrameClass(type), frame -> {
-                            frame.setFacingDirection(face, true);
-                            if (itemType != null && !BlockUtils.isAir(itemType)) {
-                                frame.setItem(new ItemStack(itemType, 1));
-                            }
-                        }));
-            }
-            return completion;
+            return restoreItemFrame(state, block, face, type, rowData, beforeSpawn);
         }
         catch (Exception e) {
             ErrorReporter.report(e);
             return CompletableFuture.completedFuture(false);
         }
+    }
+
+    private static BlockFace resolveHangingFace(Block block, String hangingData, List<BlockFace> allowedFaces) {
+        BlockFace stored = parseFacing(hangingData);
+        return (stored != null && allowedFaces.contains(stored)) ? stored : findFacing(block, allowedFaces);
+    }
+
+    private static CompletableFuture<Boolean> restorePainting(BlockState state, Block block, BlockFace face, int rowData, BooleanSupplier beforeSpawn) throws Exception {
+        Art art = BukkitAdapter.ADAPTER.getPaintingArt(MaterialUtils.getArtName(rowData));
+        if (art == null) {
+            return CompletableFuture.completedFuture(false);
+        }
+        Hanging existing = findAt(state, face, decoration -> getMaterial(decoration) == Material.PAINTING, false);
+        int width = (int) AdapterMethods.find(Art.class, "getBlockWidth").invoke(art);
+        int height = (int) AdapterMethods.find(Art.class, "getBlockHeight").invoke(art);
+        Location anchor = paintingAnchor(block.getLocation(), face, width, height);
+        CompletableFuture<Boolean> completion = new CompletableFuture<>();
+        Runnable task = () -> completeSpawn(completion, beforeSpawn, existing, () -> BukkitAdapter.ADAPTER.spawn(
+                anchor.getWorld(), anchor, Painting.class, restored -> {
+                    restored.setFacingDirection(face, true);
+                    restored.setArt(art, true);
+                }));
+        if (owns(anchor.getWorld(), anchor.getBlockX(), anchor.getBlockZ())) {
+            task.run();
+        }
+        else if (existing == null) {
+            Scheduler.scheduleSyncDelayedTask(CoreProtect.getInstance(), task, anchor, 0);
+        }
+        else {
+            completion.complete(false);
+        }
+        return completion;
+    }
+
+    private static CompletableFuture<Boolean> restoreItemFrame(BlockState state, Block block, BlockFace face, Material type, int rowData, BooleanSupplier beforeSpawn) {
+        Hanging existing = findAt(state, face, decoration -> getMaterial(decoration) == type, false);
+        Location location = block.getLocation();
+        Material itemType = MaterialUtils.getType(rowData);
+        CompletableFuture<Boolean> completion = new CompletableFuture<>();
+        completeSpawn(completion, beforeSpawn, existing, () -> BukkitAdapter.ADAPTER.spawn(
+                block.getWorld(), location, BukkitAdapter.ADAPTER.getFrameClass(type), frame -> {
+                    frame.setFacingDirection(face, true);
+                    if (itemType != null && !BlockUtils.isAir(itemType)) {
+                        frame.setItem(new ItemStack(itemType, 1));
+                    }
+                }));
+        return completion;
     }
 
     private static void completeSpawn(CompletableFuture<Boolean> completion, BooleanSupplier beforeSpawn, Hanging existing, Supplier<? extends Hanging> spawn) {

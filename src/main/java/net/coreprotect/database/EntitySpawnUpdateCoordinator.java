@@ -13,7 +13,7 @@ import org.bukkit.Location;
 
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.consumer.Queue;
-import net.coreprotect.database.rollback.EntitySpawnRollbackHandler;
+import net.coreprotect.database.rollback.EntityRollbackState;
 import net.coreprotect.model.entity.EntityContainerRollbackUpdate;
 import net.coreprotect.model.entity.EntitySpawnData;
 import net.coreprotect.utility.EntitySpawnSession;
@@ -34,7 +34,8 @@ public final class EntitySpawnUpdateCoordinator {
     private final Map<Integer, EntityContainerRollbackUpdate> combinedTransitionData = new LinkedHashMap<>();
     private final Set<Integer> combinedTransitionRows = new HashSet<>();
     private final Set<Integer> permanentCombinedTransitionRows = new HashSet<>();
-    private final long trackingSession = EntitySpawnSession.current();
+    private final EntityRollbackState rowOwner = EntitySpawnSession.rollback();
+    private final long trackingSession = rowOwner.session();
 
     public boolean begin(EntitySpawnData data) {
         Objects.requireNonNull(data, "data");
@@ -149,30 +150,9 @@ public final class EntitySpawnUpdateCoordinator {
     }
 
     public void afterCommit(boolean committed) {
-        List<EntitySpawnData> lifecycleRetries = new ArrayList<>();
-        List<EntityContainerRollbackUpdate> combinedRetries = new ArrayList<>();
         Set<UUID> deferredUuids = new HashSet<>();
-        for (EntitySpawnData data : lifecycleData) {
-            if (!committed || !appliedLifecycleData.contains(data)) {
-                lifecycleRetries.add(data);
-                deferLifecycle(data);
-                addDeferredUuid(data, deferredUuids);
-            }
-        }
-        for (Map.Entry<Integer, EntitySpawnData> transition : transitionData.entrySet()) {
-            EntitySpawnData data = transition.getValue();
-            if (!permanentTransitionRows.contains(transition.getKey()) && introducesTrackedUuid(data) && (!committed || !transitionRows.contains(transition.getKey()))) {
-                deferLifecycle(data);
-                deferredUuids.add(data.getUuid());
-            }
-        }
-        for (Map.Entry<Integer, EntityContainerRollbackUpdate> transition : combinedTransitionData.entrySet()) {
-            EntitySpawnData data = transition.getValue().getTransition();
-            if (!permanentCombinedTransitionRows.contains(transition.getKey()) && introducesTrackedUuid(data) && (!committed || !combinedTransitionRows.contains(transition.getKey()))) {
-                deferLifecycle(data);
-                deferredUuids.add(data.getUuid());
-            }
-        }
+        List<EntitySpawnData> lifecycleRetries = collectLifecycleRetries(committed, deferredUuids);
+        deferUnappliedTransitions(committed, deferredUuids);
 
         try {
             if (committed) {
@@ -180,42 +160,72 @@ public final class EntitySpawnUpdateCoordinator {
             }
         }
         finally {
-            List<EntitySpawnData> retries = new ArrayList<>();
-            List<EntitySpawnData> transitionRetries = new ArrayList<>();
-            for (Map.Entry<Integer, EntitySpawnData> transition : transitionData.entrySet()) {
-                int trackingRowId = transition.getKey();
-                EntitySpawnData data = transition.getValue();
-                if (permanentTransitionRows.contains(trackingRowId)) {
-                    clearTracking(data);
-                    EntitySpawnRollbackHandler.releaseTrackingRow(trackingRowId);
-                }
-                else if (committed && transitionRows.contains(trackingRowId)) {
-                    EntitySpawnRollbackHandler.releaseTrackingRow(trackingRowId);
-                }
-                else {
-                    retries.add(data);
-                    transitionRetries.add(data);
-                }
-            }
-            for (Map.Entry<Integer, EntityContainerRollbackUpdate> transition : combinedTransitionData.entrySet()) {
-                int trackingRowId = transition.getKey();
-                EntityContainerRollbackUpdate update = transition.getValue();
-                EntitySpawnData data = update.getTransition();
-                if (permanentCombinedTransitionRows.contains(trackingRowId)) {
-                    clearTracking(data);
-                    EntitySpawnRollbackHandler.releaseTrackingRow(trackingRowId);
-                }
-                else if (committed && combinedTransitionRows.contains(trackingRowId)) {
-                    EntitySpawnRollbackHandler.releaseTrackingRow(trackingRowId);
-                }
-                else {
-                    combinedRetries.add(update);
-                }
-            }
-            retries.addAll(lifecycleRetries);
-            EntitySpawnSession.applyCommit(trackingSession, () -> queueRetries(combinedRetries, retries, transitionRetries, trackingSession));
-            clearPending();
+            finalizeTransitionsAfterCommit(committed, lifecycleRetries);
         }
+    }
+
+    private List<EntitySpawnData> collectLifecycleRetries(boolean committed, Set<UUID> deferredUuids) {
+        List<EntitySpawnData> lifecycleRetries = new ArrayList<>();
+        for (EntitySpawnData data : lifecycleData) {
+            if (!committed || !appliedLifecycleData.contains(data)) {
+                lifecycleRetries.add(data);
+                deferLifecycle(data);
+                addDeferredUuid(data, deferredUuids);
+            }
+        }
+        return lifecycleRetries;
+    }
+
+    private void deferUnappliedTransitions(boolean committed, Set<UUID> deferredUuids) {
+        for (Map.Entry<Integer, EntitySpawnData> transition : transitionData.entrySet()) {
+            deferTransitionIfUnapplied(transition.getKey(), transition.getValue(), committed, permanentTransitionRows, transitionRows, deferredUuids);
+        }
+        for (Map.Entry<Integer, EntityContainerRollbackUpdate> transition : combinedTransitionData.entrySet()) {
+            deferTransitionIfUnapplied(transition.getKey(), transition.getValue().getTransition(), committed, permanentCombinedTransitionRows, combinedTransitionRows, deferredUuids);
+        }
+    }
+
+    private void deferTransitionIfUnapplied(Integer trackingRowId, EntitySpawnData data, boolean committed,
+            Set<Integer> permanentRows, Set<Integer> appliedRows, Set<UUID> deferredUuids) {
+        if (!permanentRows.contains(trackingRowId) && introducesTrackedUuid(data) && (!committed || !appliedRows.contains(trackingRowId))) {
+            deferLifecycle(data);
+            deferredUuids.add(data.getUuid());
+        }
+    }
+
+    private void finalizeTransitionsAfterCommit(boolean committed, List<EntitySpawnData> lifecycleRetries) {
+        List<EntitySpawnData> retries = new ArrayList<>();
+        List<EntitySpawnData> transitionRetries = new ArrayList<>();
+        for (Map.Entry<Integer, EntitySpawnData> transition : transitionData.entrySet()) {
+            if (!releaseCompletedOrPermanentTransition(transition.getKey(), transition.getValue(), committed, permanentTransitionRows, transitionRows)) {
+                retries.add(transition.getValue());
+                transitionRetries.add(transition.getValue());
+            }
+        }
+        List<EntityContainerRollbackUpdate> combinedRetries = new ArrayList<>();
+        for (Map.Entry<Integer, EntityContainerRollbackUpdate> transition : combinedTransitionData.entrySet()) {
+            EntityContainerRollbackUpdate update = transition.getValue();
+            if (!releaseCompletedOrPermanentTransition(transition.getKey(), update.getTransition(), committed, permanentCombinedTransitionRows, combinedTransitionRows)) {
+                combinedRetries.add(update);
+            }
+        }
+        retries.addAll(lifecycleRetries);
+        EntitySpawnSession.applyCommit(trackingSession, () -> queueRetries(combinedRetries, retries, transitionRetries));
+        clearPending();
+    }
+
+    private boolean releaseCompletedOrPermanentTransition(int trackingRowId, EntitySpawnData data, boolean committed,
+            Set<Integer> permanentRows, Set<Integer> appliedRows) {
+        if (permanentRows.contains(trackingRowId)) {
+            clearTracking(data);
+            rowOwner.release(trackingRowId);
+            return true;
+        }
+        if (committed && appliedRows.contains(trackingRowId)) {
+            rowOwner.release(trackingRowId);
+            return true;
+        }
+        return false;
     }
 
     public void afterDiscard() {
@@ -229,7 +239,7 @@ public final class EntitySpawnUpdateCoordinator {
         }
         try {
             for (Integer trackingRowId : trackingRows) {
-                EntitySpawnRollbackHandler.releaseTrackingRow(trackingRowId);
+                rowOwner.release(trackingRowId);
             }
         }
         finally {
@@ -329,24 +339,24 @@ public final class EntitySpawnUpdateCoordinator {
         }
     }
 
-    private static void queueRetries(List<EntityContainerRollbackUpdate> combinedRetries, List<EntitySpawnData> retries, List<EntitySpawnData> transitionRetries, long trackingSession) {
+    private void queueRetries(List<EntityContainerRollbackUpdate> combinedRetries, List<EntitySpawnData> retries, List<EntitySpawnData> transitionRetries) {
         try {
             Queue.queueEntityRetriesFirst(combinedRetries, retries);
         }
         catch (Exception exception) {
             for (EntitySpawnData data : transitionRetries) {
-                cleanupFailedRetry(data, exception, trackingSession);
+                cleanupFailedRetry(data, exception);
             }
             for (EntityContainerRollbackUpdate update : combinedRetries) {
-                cleanupFailedRetry(update.getTransition(), exception, trackingSession);
+                cleanupFailedRetry(update.getTransition(), exception);
             }
             ErrorReporter.report(exception);
         }
     }
 
-    private static void cleanupFailedRetry(EntitySpawnData data, Exception failure, long trackingSession) {
+    private void cleanupFailedRetry(EntitySpawnData data, Exception failure) {
         try {
-            EntitySpawnRollbackHandler.releaseTrackingRow(data.getTrackingRowId());
+            rowOwner.release(data.getTrackingRowId());
             if (data.getUuid() != null) {
                 EntitySpawnSession.applyCommit(trackingSession, () -> EntitySpawnTracking.clearTracking(data.getUuid()));
             }

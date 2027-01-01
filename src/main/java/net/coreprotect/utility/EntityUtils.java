@@ -119,42 +119,10 @@ public class EntityUtils {
         Entity current = entity;
         Entity firstTnt = null;
         for (int depth = 0; depth < 4 && current != null; depth++) {
-            Entity next = null;
-            if (current instanceof Projectile) {
-                ProjectileSource shooter = ((Projectile) current).getShooter();
-                if (shooter instanceof Entity) {
-                    next = (Entity) shooter;
-                }
+            if (indirect && current instanceof TNTPrimed && firstTnt == null) {
+                firstTnt = current;
             }
-            else if (indirect && current instanceof AreaEffectCloud) {
-                ProjectileSource source = ((AreaEffectCloud) current).getSource();
-                if (source instanceof Entity) {
-                    next = (Entity) source;
-                }
-            }
-            else if (indirect && current instanceof TNTPrimed) {
-                if (firstTnt == null) firstTnt = current;
-                next = ((TNTPrimed) current).getSource();
-            }
-            else if (indirect && current instanceof EnderCrystal) {
-                Entity damager = getDamager(current.getLastDamageCause());
-                if (damager != null && damager != current) {
-                    next = damager;
-                }
-            }
-            else if (indirect && current instanceof Tameable) {
-                Tameable tameable = (Tameable) current;
-                if (tameable.isTamed() && tameable.getOwner() instanceof Entity) {
-                    next = (Entity) tameable.getOwner();
-                }
-            }
-            else if (indirect && current instanceof EvokerFangs) {
-                next = ((EvokerFangs) current).getOwner();
-            }
-            else if (indirect && current instanceof LightningStrike) {
-                next = ((LightningStrike) current).getCausingPlayer();
-            }
-
+            Entity next = resolveNextEntitySource(current, indirect);
             if (next == null || next == current) {
                 break;
             }
@@ -162,6 +130,44 @@ public class EntityUtils {
         }
         // Preserve TNT as the cause unless the bounded chain actually reaches a player.
         return firstTnt != null && !(current instanceof Player) ? firstTnt : current;
+    }
+
+    private static Entity resolveNextEntitySource(Entity current, boolean indirect) {
+        if (current instanceof Projectile) {
+            ProjectileSource shooter = ((Projectile) current).getShooter();
+            return shooter instanceof Entity ? (Entity) shooter : null;
+        }
+        return indirect ? resolveIndirectEntitySource(current) : null;
+    }
+
+    private static Entity resolveIndirectEntitySource(Entity current) {
+        if (current instanceof AreaEffectCloud) {
+            ProjectileSource source = ((AreaEffectCloud) current).getSource();
+            return source instanceof Entity ? (Entity) source : null;
+        }
+        if (current instanceof TNTPrimed) {
+            return ((TNTPrimed) current).getSource();
+        }
+        if (current instanceof EnderCrystal) {
+            return getDamager(current.getLastDamageCause());
+        }
+        if (current instanceof Tameable) {
+            return resolveTameableOwner((Tameable) current);
+        }
+        if (current instanceof EvokerFangs) {
+            return ((EvokerFangs) current).getOwner();
+        }
+        if (current instanceof LightningStrike) {
+            return ((LightningStrike) current).getCausingPlayer();
+        }
+        return null;
+    }
+
+    private static Entity resolveTameableOwner(Tameable tameable) {
+        if (tameable.isTamed() && tameable.getOwner() instanceof Entity) {
+            return (Entity) tameable.getOwner();
+        }
+        return null;
     }
 
     public static String getBreakUser(Entity entity, String fallback) {
