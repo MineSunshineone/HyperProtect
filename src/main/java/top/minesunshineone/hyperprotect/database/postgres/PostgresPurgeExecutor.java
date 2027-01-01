@@ -91,6 +91,12 @@ public final class PostgresPurgeExecutor {
         return filter != null && filter.purgesEntitiesByTime() && filter.startTime() <= 0L && filter.endTime() > 0L;
     }
 
+    private static final class OnlinePurgeCounters {
+        long droppedSlices;
+        long deletedRows;
+        long protectedSlices;
+    }
+
     /**
      * Executes an online purge without pausing the Consumer. Tracking writers can wait during a protected slice or batch.
      */
@@ -111,111 +117,166 @@ public final class PostgresPurgeExecutor {
             throw new IllegalArgumentException("Partition drops require an unrestricted cutoff purge");
         }
         long cutoff = filter.endTime();
-
-        long droppedSlices = 0L;
-        long deletedRows = 0L;
-        long protectedSlices = 0L;
         TimescaleVersionProfile tsProfile = databaseType.isTimescaleDB()
                 ? DatabaseCatalogProbe.requireTimescaleProfile(connection)
                 : null;
+        OnlinePurgeCounters counters = new OnlinePurgeCounters();
 
         for (String table : PostgresSchema.ALL_EVENT_TABLES) {
             checkCancelled(cancellationCheck);
             String fullTable = p + table;
             String condition = buildEventTableDeleteCondition(filter, table, p, databaseType);
             if (databaseType.isTimescaleDB()) {
-                List<TimescaleChunk> chunks = findTimescaleChunksBefore(connection, fullTable, cutoff);
-                List<TimescaleChunk> targetedDeleteChunks = new ArrayList<>();
-                for (TimescaleChunk chunk : chunks) {
-                    checkCancelled(cancellationCheck);
-                    if (chunk.toExclusive() <= cutoff) {
-                        long dropped = dropIfUnreferenced(connection, p, table,
-                                quoteIdentifier(chunk.chunkSchema()) + "." + quoteIdentifier(chunk.chunkName()),
-                                chunk.fromInclusive(), chunk.toExclusive(),
-                                () -> dropTimescaleChunk(connection, fullTable, chunk, tsProfile));
-                        if (dropped < 0) {
-                            protectedSlices++;
-                            targetedDeleteChunks.add(chunk);
-                        }
-                        else {
-                            droppedSlices += dropped;
-                        }
-                    }
-                    else if (chunk.fromInclusive() < cutoff) {
-                        targetedDeleteChunks.add(chunk);
-                    }
-                }
-                for (TimescaleChunk chunk : targetedDeleteChunks) {
-                    checkCancelled(cancellationCheck);
-                    long sliceFrom = Math.max(filter.startTime(), chunk.fromInclusive());
-                    long sliceTo = Math.min(cutoff, chunk.toExclusive());
-                    if (sliceFrom >= sliceTo || condition == null) {
-                        continue;
-                    }
-                    String sliceCondition = boundConditionToTimeRange(condition, sliceFrom, sliceTo);
-                    if (chunk.compressed() && !hasMatchingRows(connection, fullTable, sliceCondition)) {
-                        continue;
-                    }
-                    long chunkDeleted = deleteBatched(connection, fullTable, sliceCondition, sliceFrom, sliceTo, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck,
-                            requiresActiveEntitySpawnCheck(table) ? p + "entity_spawn" : null);
-                    deletedRows += chunkDeleted;
-                    if (chunk.compressed() && chunkDeleted > 0L) {
-                        recompressTimescaleChunkQuietly(connection, chunk, tsProfile);
-                    }
-                }
+                List<TimescaleChunk> targeted = dropOrQueueTimescaleChunks(
+                        connection, p, table, fullTable, cutoff, tsProfile, cancellationCheck, counters);
+                deleteTargetedTimescaleChunks(
+                        connection, p, table, fullTable, filter, condition, targeted, tsProfile, cancellationCheck, counters);
             }
             else {
-                List<PartitionRange> expired = findExpiredNativePartitions(connection, fullTable, cutoff);
-                for (PartitionRange part : expired) {
-                    checkCancelled(cancellationCheck);
-                    String quotedPart;
-                    try {
-                        quotedPart = PostgresSchema.quotePartitionIdentifier(part.partitionName());
-                    }
-                    catch (IllegalArgumentException invalidPart) {
-                        LOGGER.warning("Skipping expired native partition with unsupported SQL identifier: " + part.partitionName());
-                        continue;
-                    }
-                    long dropped = dropIfUnreferenced(connection, p, table, quotedPart,
-                            part.fromInclusive(), part.toExclusive(), () -> {
-                                detachAndDropPartition(connection, fullTable, part.partitionName());
-                                return 1L;
-                            });
-                    if (dropped < 0) {
-                        protectedSlices++;
-                    }
-                    else {
-                        droppedSlices += dropped;
-                    }
-                }
-                // Drop only whole slices; finish the cutoff slice, default partition and retained
-                // partitions through the parent. Correlated retention predicates name the parent.
-                if (condition != null) {
-                    deletedRows += deleteBatched(connection, fullTable, condition, filter.startTime(), cutoff, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck,
-                            requiresActiveEntitySpawnCheck(table) ? p + "entity_spawn" : null);
-                }
+                purgeNativeEventTable(connection, p, table, fullTable, filter, condition, cancellationCheck, counters);
             }
         }
 
         // Clean co_entity rows safely (excluding any row referenced by active co_entity_spawn)
-        checkCancelled(cancellationCheck);
-        String entityCondition = filter.deleteCondition("entity", p, databaseType);
-        if (entityCondition != null) {
-            deletedRows += deleteBatchedByRowId(connection, p + "entity", entityCondition, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
-        }
+        counters.deletedRows += deleteOptionalHeapRows(connection, p, "entity", filter, databaseType, cancellationCheck);
 
         // Clean co_skull rows older than cutoff
-        checkCancelled(cancellationCheck);
-        String skullCondition = filter.deleteCondition("skull", p, databaseType);
-        if (skullCondition != null) {
-            deletedRows += deleteBatchedByRowId(connection, p + "skull", skullCondition, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
-        }
+        counters.deletedRows += deleteOptionalHeapRows(connection, p, "skull", filter, databaseType, cancellationCheck);
 
         // Coordinate co_rollback_state cleanup with expired time cutoff
         checkCancelled(cancellationCheck);
         long rollbackStateDeleted = PostgresRollbackState.deleteAllBefore(connection, p, cutoff);
 
-        return new PurgeSummary(droppedSlices, deletedRows, rollbackStateDeleted, protectedSlices);
+        return new PurgeSummary(counters.droppedSlices, counters.deletedRows, rollbackStateDeleted, counters.protectedSlices);
+    }
+
+    private static List<TimescaleChunk> dropOrQueueTimescaleChunks(
+            Connection connection,
+            String p,
+            String table,
+            String fullTable,
+            long cutoff,
+            TimescaleVersionProfile tsProfile,
+            CancellationCheck cancellationCheck,
+            OnlinePurgeCounters counters) throws SQLException, InterruptedException {
+        List<TimescaleChunk> chunks = findTimescaleChunksBefore(connection, fullTable, cutoff);
+        List<TimescaleChunk> targetedDeleteChunks = new ArrayList<>();
+        for (TimescaleChunk chunk : chunks) {
+            checkCancelled(cancellationCheck);
+            if (chunk.toExclusive() <= cutoff) {
+                String quotedChunk = quoteIdentifier(chunk.chunkSchema()) + "." + quoteIdentifier(chunk.chunkName());
+                long dropped = dropIfUnreferenced(connection, p, table, quotedChunk,
+                        chunk.fromInclusive(), chunk.toExclusive(),
+                        () -> dropTimescaleChunk(connection, fullTable, chunk, tsProfile));
+                if (dropped < 0) {
+                    counters.protectedSlices++;
+                    targetedDeleteChunks.add(chunk);
+                }
+                else {
+                    counters.droppedSlices += dropped;
+                }
+            }
+            else if (chunk.fromInclusive() < cutoff) {
+                targetedDeleteChunks.add(chunk);
+            }
+        }
+        return targetedDeleteChunks;
+    }
+
+    private static void deleteTargetedTimescaleChunks(
+            Connection connection,
+            String p,
+            String table,
+            String fullTable,
+            PurgeFilter filter,
+            String condition,
+            List<TimescaleChunk> targetedDeleteChunks,
+            TimescaleVersionProfile tsProfile,
+            CancellationCheck cancellationCheck,
+            OnlinePurgeCounters counters) throws SQLException, InterruptedException {
+        long cutoff = filter.endTime();
+        String trackingTable = requiresActiveEntitySpawnCheck(table) ? p + "entity_spawn" : null;
+        for (TimescaleChunk chunk : targetedDeleteChunks) {
+            checkCancelled(cancellationCheck);
+            long sliceFrom = Math.max(filter.startTime(), chunk.fromInclusive());
+            long sliceTo = Math.min(cutoff, chunk.toExclusive());
+            if (sliceFrom >= sliceTo || condition == null) {
+                continue;
+            }
+            String sliceCondition = boundConditionToTimeRange(condition, sliceFrom, sliceTo);
+            if (chunk.compressed() && !hasMatchingRows(connection, fullTable, sliceCondition)) {
+                continue;
+            }
+            long chunkDeleted = deleteBatched(connection, fullTable, sliceCondition, sliceFrom, sliceTo,
+                    DEFAULT_DELETE_BATCH_SIZE, cancellationCheck, trackingTable);
+            counters.deletedRows += chunkDeleted;
+            if (chunk.compressed() && chunkDeleted > 0L) {
+                recompressTimescaleChunkQuietly(connection, chunk, tsProfile);
+            }
+        }
+    }
+
+    private static void purgeNativeEventTable(
+            Connection connection,
+            String p,
+            String table,
+            String fullTable,
+            PurgeFilter filter,
+            String condition,
+            CancellationCheck cancellationCheck,
+            OnlinePurgeCounters counters) throws SQLException, InterruptedException {
+        long cutoff = filter.endTime();
+        List<PartitionRange> expired = findExpiredNativePartitions(connection, fullTable, cutoff);
+        for (PartitionRange part : expired) {
+            checkCancelled(cancellationCheck);
+            String quotedPart = tryQuoteNativePartition(part.partitionName());
+            if (quotedPart == null) {
+                continue;
+            }
+            long dropped = dropIfUnreferenced(connection, p, table, quotedPart,
+                    part.fromInclusive(), part.toExclusive(), () -> {
+                        detachAndDropPartition(connection, fullTable, part.partitionName());
+                        return 1L;
+                    });
+            if (dropped < 0) {
+                counters.protectedSlices++;
+            }
+            else {
+                counters.droppedSlices += dropped;
+            }
+        }
+        // Drop only whole slices; finish the cutoff slice, default partition and retained
+        // partitions through the parent. Correlated retention predicates name the parent.
+        if (condition != null) {
+            String trackingTable = requiresActiveEntitySpawnCheck(table) ? p + "entity_spawn" : null;
+            counters.deletedRows += deleteBatched(connection, fullTable, condition, filter.startTime(), cutoff,
+                    DEFAULT_DELETE_BATCH_SIZE, cancellationCheck, trackingTable);
+        }
+    }
+
+    private static String tryQuoteNativePartition(String partitionName) {
+        try {
+            return PostgresSchema.quotePartitionIdentifier(partitionName);
+        }
+        catch (IllegalArgumentException invalidPart) {
+            LOGGER.warning("Skipping expired native partition with unsupported SQL identifier: " + partitionName);
+            return null;
+        }
+    }
+
+    private static long deleteOptionalHeapRows(
+            Connection connection,
+            String p,
+            String table,
+            PurgeFilter filter,
+            DatabaseType databaseType,
+            CancellationCheck cancellationCheck) throws SQLException, InterruptedException {
+        checkCancelled(cancellationCheck);
+        String condition = filter.deleteCondition(table, p, databaseType);
+        if (condition == null) {
+            return 0L;
+        }
+        return deleteBatchedByRowId(connection, p + table, condition, DEFAULT_DELETE_BATCH_SIZE, cancellationCheck);
     }
 
     /**

@@ -70,13 +70,25 @@ public final class PostgresColdChunkMerge {
             try (PreparedStatement geometry = c.prepareStatement("SELECT 1 FROM timescaledb_information.dimensions "
                     + "WHERE hypertable_schema=? AND hypertable_name=? GROUP BY hypertable_schema,hypertable_name "
                     + "HAVING count(*)=1 AND bool_and(column_name='time' AND column_type='bigint'::regtype)")) {
-                geometry.setString(1,activeSchema); geometry.setString(2,table);
-                try (ResultSet rs = geometry.executeQuery()) { if (!rs.next()) return "not a single BIGINT time dimension"; }
+                geometry.setString(1, activeSchema);
+                geometry.setString(2, table);
+                try (ResultSet rs = geometry.executeQuery()) {
+                    if (!rs.next()) {
+                        return "not a single BIGINT time dimension";
+                    }
+                }
             }
             try (PreparedStatement find = c.prepareStatement(FIND.formatted(tsProfile.chunkStatsFunction()))) {
-                find.setLong(1,span); find.setString(2,relation); find.setString(3,activeSchema); find.setString(4,table);
-                find.setLong(5,floor); find.setLong(6,cutoff); find.setLong(7,span); find.setLong(8,span);
-                find.setLong(9,span); find.setLong(10,policy.maxMiB()*1048576L);
+                find.setLong(1, span);
+                find.setString(2, relation);
+                find.setString(3, activeSchema);
+                find.setString(4, table);
+                find.setLong(5, floor);
+                find.setLong(6, cutoff);
+                find.setLong(7, span);
+                find.setLong(8, span);
+                find.setLong(9, span);
+                find.setLong(10, policy.maxMiB() * 1048576L);
                 Group group = candidate(find);
                 if (group == null) return "no complete eligible group";
                 // ONLY: do not lock every chunk on a busy hypertable. Never queue behind a busy candidate.
@@ -85,14 +97,23 @@ public final class PostgresColdChunkMerge {
                 if (!group.equals(candidate(find))) return "candidates changed";
                 Array ids = c.createArrayOf("int8", group.ids().toArray(Long[]::new));
                 try (PreparedStatement merge = c.prepareStatement(tsProfile.mergeChunksPreparedSql())) {
-                    merge.setArray(1,ids);
+                    merge.setArray(1, ids);
                     merge.execute();
                 }
-                finally { ids.free(); }
+                finally {
+                    ids.free();
+                }
                 try (PreparedStatement check = c.prepareStatement("SELECT 1 FROM timescaledb_information.chunks "
                         + "WHERE hypertable_schema=? AND hypertable_name=? AND is_compressed AND range_start_integer=? AND range_end_integer=?")) {
-                    check.setString(1,activeSchema); check.setString(2,table); check.setLong(3,group.start()); check.setLong(4,group.end());
-                    try (ResultSet rs = check.executeQuery()) { if (!rs.next()) throw new SQLException("Merged compressed range not found; rolling back"); }
+                    check.setString(1, activeSchema);
+                    check.setString(2, table);
+                    check.setLong(3, group.start());
+                    check.setLong(4, group.end());
+                    try (ResultSet rs = check.executeQuery()) {
+                        if (!rs.next()) {
+                            throw new SQLException("Merged compressed range not found; rolling back");
+                        }
+                    }
                 }
                 c.commit();
                 return "merged " + group.ids().size() + " compressed chunks of " + relation + " [" + group.start() + "," + group.end() + ")";

@@ -268,6 +268,16 @@ public final class PostgresMaintenance {
         return checkStartupTuningDiagnostics(connection, effectiveMode, logger, chunkSkippingVerified, null);
     }
 
+    private record LiveTuningSettings(
+            String jit,
+            String rawSharedBuffers,
+            Long sharedBuffersBytes,
+            Integer maxLocks,
+            String chunkSkipping,
+            String ioMethod,
+            String passwordEncryption) {
+    }
+
     static StartupTuningDiagnostics checkStartupTuningDiagnostics(Connection connection, DatabaseType effectiveMode,
             Logger logger, boolean chunkSkippingVerified, DatabaseCapabilities capabilities) {
         Objects.requireNonNull(connection, "connection");
@@ -276,75 +286,129 @@ public final class PostgresMaintenance {
                 : DatabaseType.POSTGRESQL;
         Logger targetLogger = logger != null ? logger : LOGGER;
 
-        // Include PG 18+ AIO/vacuum/auth GUCs in the same pg_settings lookup:
-        // PG 17 cleanly omits unknown names with zero extra round-trips and zero errors.
-        String names = "'jit','shared_buffers','max_locks_per_transaction','io_method','password_encryption'";
-        if (resolvedMode.isTimescaleDB()) names += ",'timescaledb.enable_chunk_skipping'";
-        Map<String, String> settings = querySettingsBatch(connection, names);
-        String jit = settings != null ? settings.get("jit") : queryStringSetting(connection, "SHOW jit");
-        String rawSharedBuffers = settings != null ? settings.get("shared_buffers") : queryStringSetting(connection, "SHOW shared_buffers");
-        Long sharedBuffersBytes = PostgresTuningGenerator.parsePostgresSizeBytes(rawSharedBuffers);
-        Integer maxLocks = settings != null
-                ? parseOptionalInt(settings.get("max_locks_per_transaction"))
-                : queryIntSetting(connection, "SHOW max_locks_per_transaction");
-        String chunkSkipping = resolvedMode.isTimescaleDB()
-                ? (settings != null ? settings.get("timescaledb.enable_chunk_skipping") : queryStringSetting(connection, "SHOW timescaledb.enable_chunk_skipping"))
-                : null;
-        String ioMethod = settings != null ? settings.get("io_method") : null;
-        String passwordEncryption = settings != null ? settings.get("password_encryption") : null;
+        LiveTuningSettings live = readLiveTuningSettings(connection, resolvedMode);
+        PostgresTuningGenerator.TuningRecommendation rec = computeStartupRecommendation(
+                live.sharedBuffersBytes(), resolvedMode, capabilities);
+        logTimescaleCompatibilityWarning(capabilities, targetLogger);
 
-        long estimatedBudgetBytes = (sharedBuffersBytes != null && sharedBuffersBytes >= 512L * PostgresTuningGenerator.MIB)
-                ? Math.max(4L * PostgresTuningGenerator.GIB, sharedBuffersBytes * 3L)
-                : 4L * PostgresTuningGenerator.GIB;
-        int cores = Math.max(2, Runtime.getRuntime().availableProcessors());
-        PostgresTuningGenerator.TuningRecommendation rec = capabilities != null
-                ? PostgresTuningGenerator.compute(estimatedBudgetBytes, cores, capabilities)
-                : PostgresTuningGenerator.compute(estimatedBudgetBytes, cores, resolvedMode);
-
-        if (capabilities != null) {
-            String tsCompatWarning = capabilities.postgresProfile().timescaleCompatibilityWarning();
-            if (tsCompatWarning != null && !tsCompatWarning.isBlank()) {
-                targetLogger.warning(tsCompatWarning);
-            }
-        }
-
-        List<String> hints = new ArrayList<>(5);
-        if (jit != null && "on".equalsIgnoreCase(jit.trim())) {
-            hints.add("jit = on for this session (HyperProtect lookup connections already set jit = off)");
-        }
-        if (resolvedMode.isTimescaleDB() && chunkSkipping != null && "off".equalsIgnoreCase(chunkSkipping.trim())) {
-            hints.add("timescaledb.enable_chunk_skipping = off by default (plugin sessions use the startup verification result; check missing statistics before enabling it for other clients)");
-        }
-        if (sharedBuffersBytes != null && sharedBuffersBytes < MIN_RECOMMENDED_SHARED_BUFFERS_BYTES) {
-            hints.add("shared_buffers = " + rawSharedBuffers.trim()
-                    + " is low (recommended >= " + PostgresTuningGenerator.formatPostgresSize(rec.sharedBuffersBytes()) + ")");
-        }
-        if (maxLocks != null && maxLocks > 0 && maxLocks < MIN_SAFE_MAX_LOCKS_PER_TRANSACTION) {
-            hints.add("max_locks_per_transaction = " + maxLocks
-                    + " (recommended >= " + rec.recommendedMaxLocksPerTransaction() + ")");
-        }
-        if (capabilities != null && capabilities.supportsAsyncIo()
-                && ioMethod != null && "sync".equalsIgnoreCase(ioMethod.trim())) {
-            hints.add("io_method = sync disables PostgreSQL 18+ asynchronous I/O (recommended io_method = 'worker' or 'io_uring' on Linux in postgresql.conf)");
-        }
-        if (capabilities != null && capabilities.supportsAsyncIo()
-                && passwordEncryption != null && "md5".equalsIgnoreCase(passwordEncryption.trim())) {
-            hints.add("password_encryption = md5 is deprecated in PostgreSQL 18 (migrate to scram-sha-256)");
-        }
-
-        List<String> immutableHints = List.copyOf(hints);
+        List<String> immutableHints = collectStartupTuningHints(resolvedMode, live, rec, capabilities);
         if (!immutableHints.isEmpty()) {
             targetLogger.warning("PostgreSQL startup tuning hints: " + String.join("; ", immutableHints)
                     + ". " + rec.toConciseStartupHint(chunkSkippingVerified));
         }
         return new StartupTuningDiagnostics(
                 resolvedMode,
-                jit,
-                chunkSkipping,
-                maxLocks,
-                sharedBuffersBytes,
+                live.jit(),
+                live.chunkSkipping(),
+                live.maxLocks(),
+                live.sharedBuffersBytes(),
                 rec,
                 immutableHints);
+    }
+
+    private static LiveTuningSettings readLiveTuningSettings(Connection connection, DatabaseType resolvedMode) {
+        // Include PG 18+ AIO/vacuum/auth GUCs in the same pg_settings lookup:
+        // PG 17 cleanly omits unknown names with zero extra round-trips and zero errors.
+        String names = "'jit','shared_buffers','max_locks_per_transaction','io_method','password_encryption'";
+        if (resolvedMode.isTimescaleDB()) {
+            names += ",'timescaledb.enable_chunk_skipping'";
+        }
+        Map<String, String> settings = querySettingsBatch(connection, names);
+        String jit = resolveStringSetting(connection, settings, "jit", "SHOW jit");
+        String rawSharedBuffers = resolveStringSetting(connection, settings, "shared_buffers", "SHOW shared_buffers");
+        Long sharedBuffersBytes = PostgresTuningGenerator.parsePostgresSizeBytes(rawSharedBuffers);
+        Integer maxLocks = resolveIntSetting(
+                connection, settings, "max_locks_per_transaction", "SHOW max_locks_per_transaction");
+        String chunkSkipping = resolvedMode.isTimescaleDB()
+                ? resolveStringSetting(
+                        connection, settings, "timescaledb.enable_chunk_skipping", "SHOW timescaledb.enable_chunk_skipping")
+                : null;
+        String ioMethod = settings != null ? settings.get("io_method") : null;
+        String passwordEncryption = settings != null ? settings.get("password_encryption") : null;
+        return new LiveTuningSettings(
+                jit, rawSharedBuffers, sharedBuffersBytes, maxLocks, chunkSkipping, ioMethod, passwordEncryption);
+    }
+
+    private static String resolveStringSetting(
+            Connection connection,
+            Map<String, String> settings,
+            String key,
+            String fallbackShowSql) {
+        return settings != null ? settings.get(key) : queryStringSetting(connection, fallbackShowSql);
+    }
+
+    private static Integer resolveIntSetting(
+            Connection connection,
+            Map<String, String> settings,
+            String key,
+            String fallbackShowSql) {
+        return settings != null ? parseOptionalInt(settings.get(key)) : queryIntSetting(connection, fallbackShowSql);
+    }
+
+    private static PostgresTuningGenerator.TuningRecommendation computeStartupRecommendation(
+            Long sharedBuffersBytes,
+            DatabaseType resolvedMode,
+            DatabaseCapabilities capabilities) {
+        long estimatedBudgetBytes = (sharedBuffersBytes != null && sharedBuffersBytes >= 512L * PostgresTuningGenerator.MIB)
+                ? Math.max(4L * PostgresTuningGenerator.GIB, sharedBuffersBytes * 3L)
+                : 4L * PostgresTuningGenerator.GIB;
+        int cores = Math.max(2, Runtime.getRuntime().availableProcessors());
+        return capabilities != null
+                ? PostgresTuningGenerator.compute(estimatedBudgetBytes, cores, capabilities)
+                : PostgresTuningGenerator.compute(estimatedBudgetBytes, cores, resolvedMode);
+    }
+
+    private static void logTimescaleCompatibilityWarning(DatabaseCapabilities capabilities, Logger targetLogger) {
+        if (capabilities == null) {
+            return;
+        }
+        String tsCompatWarning = capabilities.postgresProfile().timescaleCompatibilityWarning();
+        if (tsCompatWarning != null && !tsCompatWarning.isBlank()) {
+            targetLogger.warning(tsCompatWarning);
+        }
+    }
+
+    private static List<String> collectStartupTuningHints(
+            DatabaseType resolvedMode,
+            LiveTuningSettings live,
+            PostgresTuningGenerator.TuningRecommendation rec,
+            DatabaseCapabilities capabilities) {
+        List<String> hints = new ArrayList<>(5);
+        if (matchesSettingValue(live.jit(), "on")) {
+            hints.add("jit = on for this session (HyperProtect lookup connections already set jit = off)");
+        }
+        if (resolvedMode.isTimescaleDB() && matchesSettingValue(live.chunkSkipping(), "off")) {
+            hints.add("timescaledb.enable_chunk_skipping = off by default (plugin sessions use the startup verification result; check missing statistics before enabling it for other clients)");
+        }
+        if (live.sharedBuffersBytes() != null && live.sharedBuffersBytes() < MIN_RECOMMENDED_SHARED_BUFFERS_BYTES) {
+            hints.add("shared_buffers = " + live.rawSharedBuffers().trim()
+                    + " is low (recommended >= " + PostgresTuningGenerator.formatPostgresSize(rec.sharedBuffersBytes()) + ")");
+        }
+        if (live.maxLocks() != null && live.maxLocks() > 0 && live.maxLocks() < MIN_SAFE_MAX_LOCKS_PER_TRANSACTION) {
+            hints.add("max_locks_per_transaction = " + live.maxLocks()
+                    + " (recommended >= " + rec.recommendedMaxLocksPerTransaction() + ")");
+        }
+        addPg18AsyncIoAndAuthHints(hints, live, capabilities);
+        return List.copyOf(hints);
+    }
+
+    private static void addPg18AsyncIoAndAuthHints(
+            List<String> hints,
+            LiveTuningSettings live,
+            DatabaseCapabilities capabilities) {
+        if (capabilities == null || !capabilities.supportsAsyncIo()) {
+            return;
+        }
+        if (matchesSettingValue(live.ioMethod(), "sync")) {
+            hints.add("io_method = sync disables PostgreSQL 18+ asynchronous I/O (recommended io_method = 'worker' or 'io_uring' on Linux in postgresql.conf)");
+        }
+        if (matchesSettingValue(live.passwordEncryption(), "md5")) {
+            hints.add("password_encryption = md5 is deprecated in PostgreSQL 18 (migrate to scram-sha-256)");
+        }
+    }
+
+    private static boolean matchesSettingValue(String rawValue, String expected) {
+        return rawValue != null && expected.equalsIgnoreCase(rawValue.trim());
     }
 
     /**

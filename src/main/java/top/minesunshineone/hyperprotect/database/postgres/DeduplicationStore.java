@@ -3,16 +3,20 @@ package top.minesunshineone.hyperprotect.database.postgres;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.sql.Array;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
@@ -418,136 +422,236 @@ public final class DeduplicationStore {
 
         Long[] itemIds(byte[][] values) throws SQLException {
             Long[] ids = new Long[values.length];
-            int first = 0;
-            while (first < values.length && values[first] == null) first++;
-            if (first == values.length) return ids; // ordinary block changes carry no metadata
+            int first = firstNonNullIndex(values);
+            if (first == values.length) {
+                return ids; // ordinary block changes carry no metadata
+            }
             Map<ByteArrayKey, byte[]> missing = new LinkedHashMap<>();
+            ByteArrayKey[] hashes = collectMissingItems(values, first, ids, missing);
+            if (missing.isEmpty()) {
+                return ids;
+            }
+            String table = prefix + "item_meta_map";
+            batchInsertMissingItems(table, missing);
+            resolveConflictedItems(table, missing);
+            fillResolvedItemIds(values, hashes, ids);
+            return ids;
+        }
+
+        private static int firstNonNullIndex(byte[][] values) {
+            int first = 0;
+            while (first < values.length && values[first] == null) {
+                first++;
+            }
+            return first;
+        }
+
+        private ByteArrayKey[] collectMissingItems(
+                byte[][] values,
+                int first,
+                Long[] ids,
+                Map<ByteArrayKey, byte[]> missing) throws SQLException {
             ByteArrayKey[] hashes = new ByteArrayKey[values.length];
             for (int i = first; i < values.length; i++) {
-                if (values[i] == null) continue;
-                ByteArrayKey hash = hashes[i] = new ByteArrayKey(sha256(values[i]));
-                var key = new ScopedKey<>(namespace(), hash);
-                ids[i] = items.get(key);
-                if (ids[i] == null) ids[i] = itemMetaIdByHash.getIfPresent(key);
-                if (ids[i] == null) missing.putIfAbsent(hash, values[i]);
+                if (values[i] == null) {
+                    continue;
+                }
+                ByteArrayKey hash = new ByteArrayKey(sha256(values[i]));
+                hashes[i] = hash;
+                ScopedKey<ByteArrayKey> key = new ScopedKey<>(namespace(), hash);
+                Long cached = items.get(key);
+                if (cached == null) {
+                    cached = itemMetaIdByHash.getIfPresent(key);
+                }
+                if (cached == null) {
+                    missing.putIfAbsent(hash, values[i]);
+                }
+                else {
+                    ids[i] = cached;
+                }
             }
-            if (missing.isEmpty()) return ids;
-            String table = prefix + "item_meta_map";
+            return hashes;
+        }
+
+        private void batchInsertMissingItems(String table, Map<ByteArrayKey, byte[]> missing) throws SQLException {
             byte[][] distinct = missing.keySet().stream().map(key -> key.bytes).toArray(byte[][]::new);
-            java.sql.Array hashArray = null;
-            java.sql.Array dataArray = null;
-            try (var insert = connection.prepareStatement("INSERT INTO " + table + "(meta_hash,data) SELECT * FROM unnest(?::bytea[],?::bytea[]) ORDER BY 1 ON CONFLICT(meta_hash) DO NOTHING RETURNING meta_hash,id")) {
+            Array hashArray = null;
+            Array dataArray = null;
+            String sql = "INSERT INTO " + table
+                    + "(meta_hash,data) SELECT * FROM unnest(?::bytea[],?::bytea[]) ORDER BY 1 "
+                    + "ON CONFLICT(meta_hash) DO NOTHING RETURNING meta_hash,id";
+            try (PreparedStatement insert = connection.prepareStatement(sql)) {
                 hashArray = connection.createArrayOf("bytea", distinct);
                 dataArray = connection.createArrayOf("bytea", missing.values().toArray(byte[][]::new));
                 insert.setArray(1, hashArray);
                 insert.setArray(2, dataArray);
-                try (ResultSet rs = insert.executeQuery()) {
-                    while (rs != null && rs.next()) {
-                        items.put(new ScopedKey<>(namespace, new ByteArrayKey(rs.getBytes(1))), rs.getLong(2));
-                    }
-                }
+                readLongIdsByHash(insert, namespace, items);
             }
             finally {
                 freeQuietly(hashArray);
                 freeQuietly(dataArray);
             }
-            java.util.List<byte[]> unresolved = null;
-            for (ByteArrayKey key : missing.keySet()) {
-                if (!items.containsKey(new ScopedKey<>(namespace, key))) {
-                    if (unresolved == null) unresolved = new java.util.ArrayList<>();
-                    unresolved.add(key.bytes);
-                }
+        }
+
+        private void resolveConflictedItems(String table, Map<ByteArrayKey, byte[]> missing) throws SQLException {
+            List<byte[]> unresolved = collectUnresolvedHashes(namespace, missing.keySet(), items);
+            if (unresolved == null) {
+                return;
             }
-            if (unresolved != null) {
-                // Separate statement: under READ COMMITTED, must see rows won by a concurrent inserter
-                // after ON CONFLICT waits. A single CTE snapshot cannot guarantee this.
-                java.sql.Array unresolvedArray = null;
-                try (var select = connection.prepareStatement("SELECT meta_hash,id FROM " + table + " WHERE meta_hash=ANY(?::bytea[])")) {
-                    unresolvedArray = connection.createArrayOf("bytea", unresolved.toArray(byte[][]::new));
-                    select.setArray(1, unresolvedArray);
-                    try (ResultSet rs = select.executeQuery()) {
-                        while (rs != null && rs.next()) {
-                            items.put(new ScopedKey<>(namespace, new ByteArrayKey(rs.getBytes(1))), rs.getLong(2));
-                        }
-                    }
-                }
-                finally {
-                    freeQuietly(unresolvedArray);
-                }
+            // Separate statement: under READ COMMITTED, must see rows won by a concurrent inserter
+            // after ON CONFLICT waits. A single CTE snapshot cannot guarantee this.
+            Array unresolvedArray = null;
+            try (PreparedStatement select = connection.prepareStatement(
+                    "SELECT meta_hash,id FROM " + table + " WHERE meta_hash=ANY(?::bytea[])")) {
+                unresolvedArray = connection.createArrayOf("bytea", unresolved.toArray(byte[][]::new));
+                select.setArray(1, unresolvedArray);
+                readLongIdsByHash(select, namespace, items);
             }
+            finally {
+                freeQuietly(unresolvedArray);
+            }
+        }
+
+        private void fillResolvedItemIds(byte[][] values, ByteArrayKey[] hashes, Long[] ids) throws SQLException {
             for (int i = 0; i < values.length; i++) {
                 if (values[i] != null && ids[i] == null) {
                     ids[i] = items.get(new ScopedKey<>(namespace, hashes[i]));
-                    if (ids[i] == null) throw new SQLException("Unresolved metadata reference", "40001");
+                    if (ids[i] == null) {
+                        throw new SQLException("Unresolved metadata reference", "40001");
+                    }
                 }
             }
-            return ids;
         }
 
         Integer[] profileIds(SkullProfile[] values) throws SQLException {
             Integer[] ids = new Integer[values.length];
-            ByteArrayKey[] hashes = new ByteArrayKey[values.length];
             Map<ByteArrayKey, SkullProfile> missing = new LinkedHashMap<>();
+            ByteArrayKey[] hashes = collectMissingProfiles(values, ids, missing);
+            if (missing.isEmpty()) {
+                return ids;
+            }
+            String table = prefix + "skull_profile_map";
+            batchInsertMissingProfiles(table, missing);
+            resolveConflictedProfiles(table, missing);
+            fillResolvedProfileIds(hashes, ids);
+            return ids;
+        }
+
+        private ByteArrayKey[] collectMissingProfiles(
+                SkullProfile[] values,
+                Integer[] ids,
+                Map<ByteArrayKey, SkullProfile> missing) throws SQLException {
+            ByteArrayKey[] hashes = new ByteArrayKey[values.length];
             for (int i = 0; i < values.length; i++) {
                 SkullProfile profile = values[i];
-                var hash = hashes[i] = new ByteArrayKey(profileHash(profile.owner, profile.skinRaw));
-                var key = new ScopedKey<>(namespace(), hash);
-                ids[i] = profiles.get(key);
-                if (ids[i] == null) ids[i] = skullProfileIdByHash.getIfPresent(key);
-                if (ids[i] == null) missing.putIfAbsent(hash, profile);
+                ByteArrayKey hash = new ByteArrayKey(profileHash(profile.owner, profile.skinRaw));
+                hashes[i] = hash;
+                ScopedKey<ByteArrayKey> key = new ScopedKey<>(namespace(), hash);
+                Integer cached = profiles.get(key);
+                if (cached == null) {
+                    cached = skullProfileIdByHash.getIfPresent(key);
+                }
+                if (cached == null) {
+                    missing.putIfAbsent(hash, profile);
+                }
+                else {
+                    ids[i] = cached;
+                }
             }
-            if (missing.isEmpty()) return ids;
-            String table = prefix + "skull_profile_map";
-            java.sql.Array hashArray = null;
-            java.sql.Array owners = null;
-            java.sql.Array skins = null;
-            try (var insert = connection.prepareStatement("INSERT INTO " + table + "(profile_hash,owner,skin_raw) SELECT * FROM unnest(?::bytea[],?::text[],?::bytea[]) ORDER BY 1 ON CONFLICT(profile_hash) DO NOTHING RETURNING profile_hash,id")) {
+            return hashes;
+        }
+
+        private void batchInsertMissingProfiles(String table, Map<ByteArrayKey, SkullProfile> missing)
+                throws SQLException {
+            Array hashArray = null;
+            Array owners = null;
+            Array skins = null;
+            String sql = "INSERT INTO " + table
+                    + "(profile_hash,owner,skin_raw) SELECT * FROM unnest(?::bytea[],?::text[],?::bytea[]) ORDER BY 1 "
+                    + "ON CONFLICT(profile_hash) DO NOTHING RETURNING profile_hash,id";
+            try (PreparedStatement insert = connection.prepareStatement(sql)) {
                 hashArray = connection.createArrayOf("bytea", missing.keySet().stream().map(k -> k.bytes).toArray(byte[][]::new));
                 owners = connection.createArrayOf("text", missing.values().stream().map(v -> v.owner).toArray(String[]::new));
                 skins = connection.createArrayOf("bytea", missing.values().stream().map(v -> v.skinRaw).toArray(byte[][]::new));
                 insert.setArray(1, hashArray);
                 insert.setArray(2, owners);
                 insert.setArray(3, skins);
-                try (ResultSet rs = insert.executeQuery()) {
-                    while (rs != null && rs.next()) {
-                        profiles.put(new ScopedKey<>(namespace, new ByteArrayKey(rs.getBytes(1))), rs.getInt(2));
-                    }
-                }
+                readIntIdsByHash(insert, namespace, profiles);
             }
             finally {
                 freeQuietly(hashArray);
                 freeQuietly(owners);
                 freeQuietly(skins);
             }
-            java.util.List<byte[]> unresolved = null;
-            for (ByteArrayKey key : missing.keySet()) {
-                if (!profiles.containsKey(new ScopedKey<>(namespace, key))) {
-                    if (unresolved == null) unresolved = new java.util.ArrayList<>();
+        }
+
+        private void resolveConflictedProfiles(String table, Map<ByteArrayKey, SkullProfile> missing)
+                throws SQLException {
+            List<byte[]> unresolved = collectUnresolvedHashes(namespace, missing.keySet(), profiles);
+            if (unresolved == null) {
+                return;
+            }
+            // Separate statement: under READ COMMITTED, must see rows won by a concurrent inserter
+            // after ON CONFLICT waits. A single CTE snapshot cannot guarantee this.
+            Array unresolvedArray = null;
+            try (PreparedStatement select = connection.prepareStatement(
+                    "SELECT profile_hash,id FROM " + table + " WHERE profile_hash=ANY(?::bytea[])")) {
+                unresolvedArray = connection.createArrayOf("bytea", unresolved.toArray(byte[][]::new));
+                select.setArray(1, unresolvedArray);
+                readIntIdsByHash(select, namespace, profiles);
+            }
+            finally {
+                freeQuietly(unresolvedArray);
+            }
+        }
+
+        private void fillResolvedProfileIds(ByteArrayKey[] hashes, Integer[] ids) throws SQLException {
+            for (int i = 0; i < ids.length; i++) {
+                if (ids[i] == null) {
+                    ids[i] = profiles.get(new ScopedKey<>(namespace, hashes[i]));
+                }
+                if (ids[i] == null) {
+                    throw new SQLException("Unresolved skull profile reference", "40001");
+                }
+            }
+        }
+
+        private static <V> List<byte[]> collectUnresolvedHashes(
+                Namespace ns,
+                Set<ByteArrayKey> candidateKeys,
+                Map<ScopedKey<ByteArrayKey>, V> resolvedMap) {
+            List<byte[]> unresolved = null;
+            for (ByteArrayKey key : candidateKeys) {
+                if (!resolvedMap.containsKey(new ScopedKey<>(ns, key))) {
+                    if (unresolved == null) {
+                        unresolved = new ArrayList<>();
+                    }
                     unresolved.add(key.bytes);
                 }
             }
-            if (unresolved != null) {
-                // Separate statement: under READ COMMITTED, must see rows won by a concurrent inserter
-                // after ON CONFLICT waits. A single CTE snapshot cannot guarantee this.
-                java.sql.Array unresolvedArray = null;
-                try (var select = connection.prepareStatement("SELECT profile_hash,id FROM " + table + " WHERE profile_hash=ANY(?::bytea[])")) {
-                    unresolvedArray = connection.createArrayOf("bytea", unresolved.toArray(byte[][]::new));
-                    select.setArray(1, unresolvedArray);
-                    try (ResultSet rs = select.executeQuery()) {
-                        while (rs != null && rs.next()) {
-                            profiles.put(new ScopedKey<>(namespace, new ByteArrayKey(rs.getBytes(1))), rs.getInt(2));
-                        }
-                    }
-                }
-                finally {
-                    freeQuietly(unresolvedArray);
+            return unresolved;
+        }
+
+        private static void readLongIdsByHash(
+                PreparedStatement statement,
+                Namespace ns,
+                Map<ScopedKey<ByteArrayKey>, Long> target) throws SQLException {
+            try (ResultSet rs = statement.executeQuery()) {
+                while (rs != null && rs.next()) {
+                    target.put(new ScopedKey<>(ns, new ByteArrayKey(rs.getBytes(1))), rs.getLong(2));
                 }
             }
-            for (int i = 0; i < ids.length; i++) {
-                if (ids[i] == null) ids[i] = profiles.get(new ScopedKey<>(namespace, hashes[i]));
-                if (ids[i] == null) throw new SQLException("Unresolved skull profile reference", "40001");
+        }
+
+        private static void readIntIdsByHash(
+                PreparedStatement statement,
+                Namespace ns,
+                Map<ScopedKey<ByteArrayKey>, Integer> target) throws SQLException {
+            try (ResultSet rs = statement.executeQuery()) {
+                while (rs != null && rs.next()) {
+                    target.put(new ScopedKey<>(ns, new ByteArrayKey(rs.getBytes(1))), rs.getInt(2));
+                }
             }
-            return ids;
         }
 
         private static void freeQuietly(java.sql.Array array) {

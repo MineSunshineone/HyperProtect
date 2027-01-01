@@ -199,8 +199,12 @@ public final class PostgresRollbackState {
         if (rolledBack != 0) {
             if (rolledBack < 0 || rolledBack > 3) throw new IllegalArgumentException("Invalid rollback state");
             String source = switch (tableId) {
-                case TABLE_BLOCK -> "block"; case TABLE_CONTAINER -> "container"; case TABLE_ITEM -> "item";
-                case TABLE_ENTITY_CONTAINER -> "entity_container"; case TABLE_SIGN -> "sign"; case TABLE_ENTITY_INTERACTION -> "entity_interaction";
+                case TABLE_BLOCK -> "block";
+                case TABLE_CONTAINER -> "container";
+                case TABLE_ITEM -> "item";
+                case TABLE_ENTITY_CONTAINER -> "entity_container";
+                case TABLE_SIGN -> "sign";
+                case TABLE_ENTITY_INTERACTION -> "entity_interaction";
                 default -> throw new IllegalArgumentException("Unknown rollback table");
             };
             String p = PostgresSchema.validatePrefix(prefix);

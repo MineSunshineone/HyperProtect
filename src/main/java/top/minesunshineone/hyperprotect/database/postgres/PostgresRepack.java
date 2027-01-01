@@ -1,7 +1,9 @@
 package top.minesunshineone.hyperprotect.database.postgres;
 
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.List;
 import java.util.logging.Logger;
 
@@ -55,9 +57,9 @@ final class PostgresRepack {
 
     static Candidate candidate(Connection c, String prefix, int maxMiB, PostgresPurgeExecutor.CancellationCheck cancel)
             throws SQLException, InterruptedException {
-        if (maxMiB < 32 || maxMiB > 4096 || !c.getAutoCommit()) return null;
-        var version = DatabaseCatalogProbe.probeServerVersion(c, DatabaseVendor.POSTGRESQL);
-        if (!PostgresVersionProfile.forVersion(version, false).supportsNativeRepack()) return null;
+        if (!canProbeCandidates(c, maxMiB)) {
+            return null;
+        }
         String ns = DatabaseCatalogProbe.probeExtensionSchema(c, "pgstattuple");
         if (ns == null) {
             LOGGER.warning("Optional REPACK skipped: pgstattuple is not installed or its schema is unreadable.");
@@ -66,36 +68,132 @@ final class PostgresRepack {
         String measure = "SELECT approx_free_percent FROM " + DatabaseCapabilities.extensionPrefix(ns)
                 + "pgstattuple_approx(?::oid::regclass)";
         String safe = PostgresSchema.validatePrefix(prefix);
-        try (var candidate = c.prepareStatement(CANDIDATE); var stats = c.prepareStatement(measure)) {
-            candidate.setQueryTimeout(3);
-            stats.setQueryTimeout(5);
+        try (var candidateStmt = c.prepareStatement(CANDIDATE); var statsStmt = c.prepareStatement(measure)) {
+            candidateStmt.setQueryTimeout(3);
+            statsStmt.setQueryTimeout(5);
             for (String suffix : HEAPS) {
-                if (cancel != null) cancel.check();
-                String table = safe + suffix;
-                candidate.setString(1, table);
-                long oid;
-                String qualified;
-                long bytes;
-                try (var r = candidate.executeQuery()) {
-                    if (!r.next()) continue;
-                    bytes = r.getLong(3);
-                    if (bytes < 32 * MIB || bytes > maxMiB * MIB) continue;
-                    oid = r.getLong(1);
-                    stats.setLong(1, oid);
-                    qualified = r.getString(2);
+                Candidate found = probeHeapCandidate(c, safe + suffix, maxMiB, cancel, candidateStmt, statsStmt);
+                if (found != null) {
+                    return found;
                 }
-                if (!PostgresMaintenance.relationIdle(c, table, true)) continue;
-                try (var r = stats.executeQuery()) {
-                    if (!r.next()) continue;
-                    double free = r.getDouble(1);
-                    if (r.wasNull() || !Double.isFinite(free) || free < 45.0) continue;
-                }
-                if (cancel != null) cancel.check();
-                if (!PostgresMaintenance.relationIdle(c, table, true)) continue;
-                return new Candidate(table, qualified, oid, bytes);
             }
         }
         return null;
+    }
+
+    private static boolean canProbeCandidates(Connection c, int maxMiB) throws SQLException {
+        if (maxMiB < 32 || maxMiB > 4096 || !c.getAutoCommit()) {
+            return false;
+        }
+        var version = DatabaseCatalogProbe.probeServerVersion(c, DatabaseVendor.POSTGRESQL);
+        return PostgresVersionProfile.forVersion(version, false).supportsNativeRepack();
+    }
+
+    private static Candidate probeHeapCandidate(
+            Connection c, String table, int maxMiB, PostgresPurgeExecutor.CancellationCheck cancel,
+            PreparedStatement candidateStmt, PreparedStatement statsStmt)
+            throws SQLException, InterruptedException {
+        if (cancel != null) {
+            cancel.check();
+        }
+        Candidate target = queryEligibleRelation(candidateStmt, table, maxMiB);
+        if (target == null || !PostgresMaintenance.relationIdle(c, table, true)) {
+            return null;
+        }
+        if (!hasEnoughFreeSpace(statsStmt, target.oid())) {
+            return null;
+        }
+        if (cancel != null) {
+            cancel.check();
+        }
+        return PostgresMaintenance.relationIdle(c, table, true) ? target : null;
+    }
+
+    private static Candidate queryEligibleRelation(PreparedStatement candidateStmt, String table, int maxMiB)
+            throws SQLException {
+        candidateStmt.setString(1, table);
+        try (var r = candidateStmt.executeQuery()) {
+            if (!r.next()) {
+                return null;
+            }
+            long bytes = r.getLong(3);
+            if (bytes < 32 * MIB || bytes > maxMiB * MIB) {
+                return null;
+            }
+            long oid = r.getLong(1);
+            String qualified = r.getString(2);
+            return new Candidate(table, qualified, oid, bytes);
+        }
+    }
+
+    private static boolean hasEnoughFreeSpace(PreparedStatement statsStmt, long oid) throws SQLException {
+        statsStmt.setLong(1, oid);
+        try (var r = statsStmt.executeQuery()) {
+            if (!r.next()) {
+                return false;
+            }
+            double free = r.getDouble(1);
+            return !r.wasNull() && Double.isFinite(free) && free >= 45.0;
+        }
+    }
+
+    private record SessionTimeouts(int prevLock, int prevStmt) {}
+
+    private static SessionTimeouts readSessionTimeouts(Statement st) throws SQLException {
+        int prevLock = -1;
+        int prevStmt = -1;
+        try (var r = st.executeQuery(
+                "SELECT name, setting::int FROM pg_catalog.pg_settings WHERE name IN ('lock_timeout','statement_timeout')")) {
+            while (r.next()) {
+                String name = r.getString(1);
+                if ("lock_timeout".equals(name)) {
+                    prevLock = r.getInt(2);
+                }
+                else if ("statement_timeout".equals(name)) {
+                    prevStmt = r.getInt(2);
+                }
+            }
+        }
+        if (prevLock < 0 || prevStmt < 0) {
+            throw new SQLException("Cannot verify session timeouts");
+        }
+        return new SessionTimeouts(prevLock, prevStmt);
+    }
+
+    private static SQLException restoreSetting(
+            Statement st, String sql, Throwable primaryFailure, SQLException cleanupFailure) {
+        try {
+            st.execute(sql);
+            return cleanupFailure;
+        }
+        catch (SQLException e) {
+            if (primaryFailure != null) {
+                primaryFailure.addSuppressed(e);
+                return cleanupFailure;
+            }
+            if (cleanupFailure != null) {
+                cleanupFailure.addSuppressed(e);
+                return cleanupFailure;
+            }
+            return e;
+        }
+    }
+
+    private static void restoreSessionTimeouts(
+            Statement st, SessionTimeouts timeouts, boolean changeStmt, boolean changeLock,
+            Throwable primaryFailure) throws SQLException {
+        SQLException cleanupFailure = null;
+        if (changeStmt) {
+            cleanupFailure = restoreSetting(
+                    st, "SET statement_timeout=" + timeouts.prevStmt(), primaryFailure, cleanupFailure);
+        }
+        if (changeLock) {
+            cleanupFailure = restoreSetting(
+                    st, "SET lock_timeout=" + timeouts.prevLock(), primaryFailure, cleanupFailure);
+        }
+        if (cleanupFailure != null) {
+            throw cleanupFailure;
+        }
     }
 
     private static void repack(Connection c, String qualified, long bytes) throws SQLException {
@@ -105,22 +203,17 @@ final class PostgresRepack {
         int timeoutMs = timeoutSec * 1000;
         try (var st = c.createStatement()) {
             st.setQueryTimeout(timeoutSec);
-            int prevLock = -1;
-            int prevStmt = -1;
-            try (var r = st.executeQuery(
-                    "SELECT name, setting::int FROM pg_catalog.pg_settings WHERE name IN ('lock_timeout','statement_timeout')")) {
-                while (r.next()) {
-                    if ("lock_timeout".equals(r.getString(1))) prevLock = r.getInt(2);
-                    else if ("statement_timeout".equals(r.getString(1))) prevStmt = r.getInt(2);
-                }
+            SessionTimeouts timeouts = readSessionTimeouts(st);
+            boolean changeLock = timeouts.prevLock() == 0 || timeouts.prevLock() > 1000;
+            boolean changeStmt = timeouts.prevStmt() == 0 || timeouts.prevStmt() > timeoutMs;
+            if (changeLock) {
+                st.execute("SET lock_timeout='1s'");
             }
-            if (prevLock < 0 || prevStmt < 0) throw new SQLException("Cannot verify session timeouts");
-            boolean changeLock = prevLock == 0 || prevLock > 1000;
-            boolean changeStmt = prevStmt == 0 || prevStmt > timeoutMs;
-            if (changeLock) st.execute("SET lock_timeout='1s'");
             Throwable primaryFailure = null;
             try {
-                if (changeStmt) st.execute("SET statement_timeout=" + timeoutMs);
+                if (changeStmt) {
+                    st.execute("SET statement_timeout=" + timeoutMs);
+                }
                 st.execute("REPACK (CONCURRENTLY, ANALYZE) " + qualified);
             }
             catch (SQLException | RuntimeException | Error failure) {
@@ -128,27 +221,7 @@ final class PostgresRepack {
                 throw failure;
             }
             finally {
-                SQLException cleanupFailure = null;
-                if (changeStmt) {
-                    try {
-                        st.execute("SET statement_timeout=" + prevStmt);
-                    }
-                    catch (SQLException e) {
-                        if (primaryFailure != null) primaryFailure.addSuppressed(e);
-                        else cleanupFailure = e;
-                    }
-                }
-                if (changeLock) {
-                    try {
-                        st.execute("SET lock_timeout=" + prevLock);
-                    }
-                    catch (SQLException e) {
-                        if (primaryFailure != null) primaryFailure.addSuppressed(e);
-                        else if (cleanupFailure != null) cleanupFailure.addSuppressed(e);
-                        else cleanupFailure = e;
-                    }
-                }
-                if (cleanupFailure != null) throw cleanupFailure;
+                restoreSessionTimeouts(st, timeouts, changeStmt, changeLock, primaryFailure);
             }
         }
     }

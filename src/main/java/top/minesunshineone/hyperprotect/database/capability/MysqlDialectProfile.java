@@ -284,47 +284,73 @@ public final class MysqlDialectProfile {
         DatabaseServerVersion version = capabilities.serverVersion();
         List<String> warnings = new ArrayList<>();
 
-        if (!sslEnabled && requiresCachingSha2OrTls(vendor, version)) {
-            String authStatus = isNativePasswordRemoved(vendor, version)
-                    ? "removed"
-                    : "disabled by default";
-            if (allowPublicKeyRetrieval) {
-                warnings.add("MySQL " + version.majorMinorString() + " has mysql_native_password " + authStatus
-                        + "; using opportunistic TLS (sslMode=PREFERRED on MySQL Connector/J) and using allowPublicKeyRetrieval=true fallback for unencrypted caching_sha2_password authentication. "
-                        + "Enabling TLS (enable-ssl: true) is recommended for non-local connections.");
-            }
-            else {
-                warnings.add("MySQL " + version.majorMinorString() + " has mysql_native_password " + authStatus
-                        + "; using opportunistic TLS (sslMode=PREFERRED on MySQL Connector/J). "
-                        + "Enable TLS (enable-ssl: true) or set mysql-allow-public-key-retrieval: true "
-                        + "for unencrypted local caching_sha2_password connections.");
-            }
-        }
+        addAuthAdvisoryWarning(warnings, vendor, version, sslEnabled, allowPublicKeyRetrieval);
+        addWindowFunctionWarning(warnings, capabilities, vendor, version);
+        addTimeoutOrDriverMismatchWarning(warnings, capabilities, vendor, driverClassName);
 
+        return List.copyOf(warnings);
+    }
+
+    private static void addAuthAdvisoryWarning(
+            List<String> warnings,
+            DatabaseVendor vendor,
+            DatabaseServerVersion version,
+            boolean sslEnabled,
+            boolean allowPublicKeyRetrieval) {
+        if (sslEnabled || !requiresCachingSha2OrTls(vendor, version)) {
+            return;
+        }
+        String authStatus = isNativePasswordRemoved(vendor, version)
+                ? "removed"
+                : "disabled by default";
+        if (allowPublicKeyRetrieval) {
+            warnings.add("MySQL " + version.majorMinorString() + " has mysql_native_password " + authStatus
+                    + "; using opportunistic TLS (sslMode=PREFERRED on MySQL Connector/J) and using allowPublicKeyRetrieval=true fallback for unencrypted caching_sha2_password authentication. "
+                    + "Enabling TLS (enable-ssl: true) is recommended for non-local connections.");
+        }
+        else {
+            warnings.add("MySQL " + version.majorMinorString() + " has mysql_native_password " + authStatus
+                    + "; using opportunistic TLS (sslMode=PREFERRED on MySQL Connector/J). "
+                    + "Enable TLS (enable-ssl: true) or set mysql-allow-public-key-retrieval: true "
+                    + "for unencrypted local caching_sha2_password connections.");
+        }
+    }
+
+    private static void addWindowFunctionWarning(
+            List<String> warnings,
+            DatabaseCapabilities capabilities,
+            DatabaseVendor vendor,
+            DatabaseServerVersion version) {
         if (version != null && version.isKnown() && !supportsWindowFunctions(vendor, version)) {
             warnings.add(capabilities.engineDisplayName()
                     + " does not support SQL summary window functions; "
                     + "upgrading to MySQL 8.4 LTS+ or MariaDB 11.4 LTS+ is recommended.");
         }
+    }
 
+    private static void addTimeoutOrDriverMismatchWarning(
+            List<String> warnings,
+            DatabaseCapabilities capabilities,
+            DatabaseVendor vendor,
+            String driverClassName) {
         if (!capabilities.supportsMaxStatementTime() && !capabilities.supportsMaxExecutionTime()) {
             warnings.add("No supported server-side query timeout on " + capabilities.engineDisplayName()
                     + "; retaining JDBC/socket timeouts on the read pool.");
+            return;
         }
-        else if (driverClassName != null && !driverClassName.isBlank()) {
-            boolean driverIsMariaDb = containsIgnoreCase(driverClassName, "mariadb");
-            boolean driverIsMySql = containsIgnoreCase(driverClassName, "mysql");
-            if (vendor == DatabaseVendor.MARIADB && driverIsMySql && !driverIsMariaDb) {
-                warnings.add("Detected MariaDB server behind MySQL JDBC driver (" + driverClassName
-                        + "); vendor was auto-detected and read-only session timeout was adapted to max_statement_time.");
-            }
-            else if (vendor == DatabaseVendor.MYSQL && driverIsMariaDb) {
-                warnings.add("Detected MySQL server behind MariaDB JDBC driver (" + driverClassName
-                        + "); vendor was auto-detected and read-only session timeout was adapted to max_execution_time.");
-            }
+        if (driverClassName == null || driverClassName.isBlank()) {
+            return;
         }
-
-        return List.copyOf(warnings);
+        boolean driverIsMariaDb = containsIgnoreCase(driverClassName, "mariadb");
+        boolean driverIsMySql = containsIgnoreCase(driverClassName, "mysql");
+        if (vendor == DatabaseVendor.MARIADB && driverIsMySql && !driverIsMariaDb) {
+            warnings.add("Detected MariaDB server behind MySQL JDBC driver (" + driverClassName
+                    + "); vendor was auto-detected and read-only session timeout was adapted to max_statement_time.");
+        }
+        else if (vendor == DatabaseVendor.MYSQL && driverIsMariaDb) {
+            warnings.add("Detected MySQL server behind MariaDB JDBC driver (" + driverClassName
+                    + "); vendor was auto-detected and read-only session timeout was adapted to max_execution_time.");
+        }
     }
 
     private static boolean containsIgnoreCase(String value, String needle) {

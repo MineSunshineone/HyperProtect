@@ -2,6 +2,7 @@ package top.minesunshineone.hyperprotect.database.postgres;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -18,6 +19,7 @@ import top.minesunshineone.hyperprotect.database.DatabasePlan.Kind;
 import top.minesunshineone.hyperprotect.database.DatabasePlan.Mode;
 import top.minesunshineone.hyperprotect.database.DatabasePlan.Options;
 import top.minesunshineone.hyperprotect.database.DatabasePlan.Step;
+import top.minesunshineone.hyperprotect.database.capability.DatabaseCapabilities;
 import top.minesunshineone.hyperprotect.database.capability.DatabaseCatalogProbe;
 import top.minesunshineone.hyperprotect.database.capability.JdbcSavepoints;
 import top.minesunshineone.hyperprotect.database.capability.TimescaleVersionProfile;
@@ -107,6 +109,14 @@ public final class PostgresInspection {
                         && i.definition.endsWith(" USING btree (\"time\", rowid)"));
     }
 
+    private record TimescaleInspectionContext(String targetSuffix, Set<String> compressed, boolean allowCompressed) {
+        static final TimescaleInspectionContext NONE = new TimescaleInspectionContext("", Set.of(), false);
+
+        boolean isDeferred(String table) {
+            return compressed.contains(table) && !allowCompressed;
+        }
+    }
+
     public static DatabasePlan inspect(Connection c, Options o) throws SQLException, InterruptedException {
         String p = o.prefix();
         var caps = DatabaseCatalogProbe.probePostgres(c, o.type(), o.type());
@@ -114,71 +124,150 @@ public final class PostgresInspection {
         var steps = new ArrayList<Step>();
         String target = "PostgreSQL " + caps.serverVersion() + " / " + c.getCatalog() + "." + c.getSchema() + " / " + p;
         var tables = catalog(c, p);
-        if (!tables.containsKey(p+"block")) throw new SQLException("Missing block table in current schema");
-        if (caps.supportsNativeRepack() && o.mode() != Mode.REPACK && DatabaseCatalogProbe.probeExtensionSchema(c, "pgstattuple") == null) {
-            notes.add(Phrase.build(Phrase.DB_EXTENSION, "pgstattuple (REPACK)"));
+        if (!tables.containsKey(p + "block")) {
+            throw new SQLException("Missing block table in current schema");
         }
-        if (!caps.pgTrgmAvailable()) notes.add(Phrase.build(Phrase.DB_EXTENSION, "pg_trgm"));
-        Set<String> compressed = Set.of();
-        boolean allowCompressed = false;
-        if (o.type().isTimescaleDB()) {
-            var profile = caps.timescaleProfile();
-            if (!profile.isAvailable()) throw new SQLException("TimescaleDB not detected");
-            profile.checkServerCompatibility(caps.serverVersion());
-            target += " / TimescaleDB " + profile.version();
-            String warning = caps.postgresProfile().timescaleCompatibilityWarning();
-            if (warning != null) notes.add(warning);
-            compressed = PostgresSchema.readCompressedHypertables(c);
-            var locks = PostgresMaintenance.checkTimescaleLockCapacity(c);
-            allowCompressed = o.compressedDdl() && profile.supportsCompressedIndexDdl() && locks != null && !locks.insufficient();
-            describeLayout(c, p, profile, notes);
+        addExtensionNotes(c, o, caps, notes);
+        TimescaleInspectionContext ts = o.type().isTimescaleDB()
+                ? inspectTimescaleContext(c, o, caps, notes)
+                : TimescaleInspectionContext.NONE;
+        if (!ts.targetSuffix().isEmpty()) {
+            target += ts.targetSuffix();
         }
         describeHeaps(c, p, notes);
+        addInvalidIndexNotes(tables, notes);
+        if (o.mode() == Mode.REPACK) {
+            inspectRepackPlan(c, o, caps, notes, steps);
+            return new DatabasePlan(target, notes, steps);
+        }
+        var deferred = new ArrayList<String>();
+        if (o.mode() == Mode.REPAIR) {
+            planRepairSteps(p, caps.pgTrgmOperatorClass(), tables, ts, steps, deferred);
+        }
+        planTrimSteps(o, tables, ts, notes, steps, deferred);
+        if (!deferred.isEmpty()) {
+            notes.add(Phrase.build(Phrase.DB_DEFERRED, String.join(", ", deferred)));
+        }
+        return new DatabasePlan(target, notes, steps);
+    }
+
+    private static void addExtensionNotes(Connection c, Options o, DatabaseCapabilities caps, List<String> notes) {
+        if (caps.supportsNativeRepack() && o.mode() != Mode.REPACK
+                && DatabaseCatalogProbe.probeExtensionSchema(c, "pgstattuple") == null) {
+            notes.add(Phrase.build(Phrase.DB_EXTENSION, "pgstattuple (REPACK)"));
+        }
+        if (!caps.pgTrgmAvailable()) {
+            notes.add(Phrase.build(Phrase.DB_EXTENSION, "pg_trgm"));
+        }
+    }
+
+    private static TimescaleInspectionContext inspectTimescaleContext(
+            Connection c, Options o, DatabaseCapabilities caps, List<String> notes) throws SQLException {
+        var profile = caps.timescaleProfile();
+        if (!profile.isAvailable()) {
+            throw new SQLException("TimescaleDB not detected");
+        }
+        profile.checkServerCompatibility(caps.serverVersion());
+        String suffix = " / TimescaleDB " + profile.version();
+        String warning = caps.postgresProfile().timescaleCompatibilityWarning();
+        if (warning != null) {
+            notes.add(warning);
+        }
+        Set<String> compressed = PostgresSchema.readCompressedHypertables(c);
+        var locks = PostgresMaintenance.checkTimescaleLockCapacity(c);
+        boolean allowCompressed = o.compressedDdl() && profile.supportsCompressedIndexDdl()
+                && locks != null && !locks.insufficient();
+        describeLayout(c, o.prefix(), profile, notes);
+        return new TimescaleInspectionContext(suffix, compressed, allowCompressed);
+    }
+
+    private static void addInvalidIndexNotes(Map<String, Table> tables, List<String> notes) {
         var invalid = tables.values().stream()
                 .flatMap(t -> t.indexes.entrySet().stream())
                 .filter(e -> !e.getValue().valid)
                 .map(Map.Entry::getKey)
                 .sorted()
                 .toList();
-        if (!invalid.isEmpty()) notes.add(Phrase.build(Phrase.DB_ACTION, "INVALID", String.join(", ", invalid)));
-        if (o.mode() == Mode.REPACK) {
-            if (o.type().isTimescaleDB() || !caps.supportsNativeRepack()) notes.add(Phrase.build(Phrase.DB_NOT_APPLICABLE));
-            else if (o.repackMiB() == 0) notes.add(Phrase.build(Phrase.DB_OPTION, "postgres-repack-max-mib"));
-            else if (DatabaseCatalogProbe.probeExtensionSchema(c,"pgstattuple") == null) notes.add(Phrase.build(Phrase.DB_EXTENSION,"pgstattuple"));
+        if (!invalid.isEmpty()) {
+            notes.add(Phrase.build(Phrase.DB_ACTION, "INVALID", String.join(", ", invalid)));
+        }
+    }
+
+    private static void inspectRepackPlan(
+            Connection c, Options o, DatabaseCapabilities caps, List<String> notes, List<Step> steps)
+            throws SQLException, InterruptedException {
+        if (o.type().isTimescaleDB() || !caps.supportsNativeRepack()) {
+            notes.add(Phrase.build(Phrase.DB_NOT_APPLICABLE));
+        }
+        else if (o.repackMiB() == 0) {
+            notes.add(Phrase.build(Phrase.DB_OPTION, "postgres-repack-max-mib"));
+        }
+        else if (DatabaseCatalogProbe.probeExtensionSchema(c, "pgstattuple") == null) {
+            notes.add(Phrase.build(Phrase.DB_EXTENSION, "pgstattuple"));
+        }
+        else {
+            var candidate = PostgresRepack.candidate(c, o.prefix(), o.repackMiB(), null);
+            if (candidate != null) {
+                steps.add(new Step(Kind.REPACK, candidate.table(), candidate.table(), candidate.oid(), 0));
+            }
+        }
+    }
+
+    private static void planRepairSteps(
+            String prefix, String opClass, Map<String, Table> tables,
+            TimescaleInspectionContext ts, List<Step> steps, List<String> deferred) throws SQLException {
+        for (var entry : expected(prefix, opClass).entrySet()) {
+            String name = entry.getKey();
+            String table = PostgresSchema.parseCreateIndexTarget(entry.getValue()).tableName();
+            var t = tables.get(table);
+            if (t == null) {
+                throw new SQLException("Missing plugin table: " + table);
+            }
+            Index idx = t.indexes.get(name);
+            if (idx != null && !needsRebuild(idx, entry.getValue())) {
+                continue;
+            }
+            if (ts.isDeferred(table)) {
+                deferred.add(name);
+            }
             else {
-                var candidate = PostgresRepack.candidate(c, p, o.repackMiB(), null);
-                if (candidate != null) steps.add(new Step(Kind.REPACK, candidate.table(), candidate.table(), candidate.oid(), 0));
-            }
-            return new DatabasePlan(target, notes, steps);
-        }
-        var deferred = new ArrayList<String>();
-        if (o.mode() == Mode.REPAIR) {
-            for (var entry : expected(p, caps.pgTrgmOperatorClass()).entrySet()) {
-                String name = entry.getKey();
-                String table = PostgresSchema.parseCreateIndexTarget(entry.getValue()).tableName();
-                var t = tables.get(table);
-                if (t == null) throw new SQLException("Missing plugin table: " + table);
-                Index idx = t.indexes.get(name);
-                if (idx != null && !needsRebuild(idx, entry.getValue())) continue;
-                if (compressed.contains(table) && !allowCompressed) deferred.add(name);
-                else steps.add(new Step(idx == null ? Kind.CREATE : Kind.REBUILD, table, name, t.oid, idx == null ? 0 : idx.oid));
+                Kind kind = idx == null ? Kind.CREATE : Kind.REBUILD;
+                long oldOid = idx == null ? 0 : idx.oid;
+                steps.add(new Step(kind, table, name, t.oid, oldOid));
             }
         }
-        if (o.type().isTimescaleDB()) {
-            var redundant = new ArrayList<String>();
-            for (String suffix : PostgresSchema.ALL_EVENT_TABLES) {
-                String table = p + suffix, name = table+"_time_idx";
-                Table t = tables.get(table);
-                if (t == null || !canTrim(t, t.indexes.get(name))) continue;
-                if (o.mode() != Mode.TRIM) redundant.add(name);
-                else if (compressed.contains(table) && !allowCompressed) deferred.add(name);
-                else steps.add(new Step(Kind.TRIM, table, name, t.oid, t.indexes.get(name).oid));
+    }
+
+    private static void planTrimSteps(
+            Options o, Map<String, Table> tables, TimescaleInspectionContext ts,
+            List<String> notes, List<Step> steps, List<String> deferred) {
+        if (!o.type().isTimescaleDB()) {
+            if (o.mode() == Mode.TRIM) {
+                notes.add(Phrase.build(Phrase.DB_NOT_APPLICABLE));
             }
-            if (!redundant.isEmpty()) notes.add(Phrase.build(Phrase.DB_REDUNDANT, String.join(", ", redundant)));
+            return;
         }
-        else if (o.mode() == Mode.TRIM) notes.add(Phrase.build(Phrase.DB_NOT_APPLICABLE));
-        if (!deferred.isEmpty()) notes.add(Phrase.build(Phrase.DB_DEFERRED, String.join(", ", deferred)));
-        return new DatabasePlan(target, notes, steps);
+        var redundant = new ArrayList<String>();
+        for (String suffix : PostgresSchema.ALL_EVENT_TABLES) {
+            String table = o.prefix() + suffix;
+            String name = table + "_time_idx";
+            Table t = tables.get(table);
+            if (t == null || !canTrim(t, t.indexes.get(name))) {
+                continue;
+            }
+            if (o.mode() != Mode.TRIM) {
+                redundant.add(name);
+            }
+            else if (ts.isDeferred(table)) {
+                deferred.add(name);
+            }
+            else {
+                steps.add(new Step(Kind.TRIM, table, name, t.oid, t.indexes.get(name).oid));
+            }
+        }
+        if (!redundant.isEmpty()) {
+            notes.add(Phrase.build(Phrase.DB_REDUNDANT, String.join(", ", redundant)));
+        }
     }
 
     private static void describeLayout(Connection c, String p, TimescaleVersionProfile profile, List<String> notes) throws SQLException {
@@ -197,7 +286,8 @@ public final class PostgresInspection {
     private static void describeHeaps(Connection c, String p, List<String> notes) throws SQLException {
         try (var q = c.prepareStatement("SELECT relname,pg_total_relation_size(relid)/1048576,n_dead_tup,n_live_tup "
                 + "FROM pg_stat_user_tables WHERE schemaname=current_schema() AND relname IN (?,?) ORDER BY relname")) {
-            q.setString(1, p+"rollback_state"); q.setString(2, p+"entity_spawn");
+            q.setString(1, p + "rollback_state");
+            q.setString(2, p + "entity_spawn");
             try (var r = q.executeQuery()) {
                 while (r.next()) notes.add(Phrase.build(Phrase.DB_HEAP, r.getString(1), r.getString(2), r.getString(3), r.getString(4)));
             }
@@ -206,51 +296,16 @@ public final class PostgresInspection {
 
     public static void apply(Connection c, Options o, Step step) throws SQLException, InterruptedException {
         if (step.kind() == Kind.REPACK) {
-            var candidate = PostgresRepack.candidate(c, o.prefix(), o.repackMiB(), null);
-            if (o.mode() != Mode.REPACK || o.type().isTimescaleDB() || candidate == null || candidate.oid() != step.tableOid()) {
-                throw new SQLException("REPACK candidate changed");
-            }
-            PostgresRepack.execute(c, candidate);
+            applyRepackStep(c, o, step);
             return;
         }
-        if (!PostgresMaintenance.canStartIndexDdl(c, step.table(), step.kind() != Kind.CREATE)) throw new SQLException("Table busy", "55P03");
+        if (!PostgresMaintenance.canStartIndexDdl(c, step.table(), step.kind() != Kind.CREATE)) {
+            throw new SQLException("Table busy", "55P03");
+        }
         c.setAutoCommit(false);
         Throwable primaryFailure = null;
         try (var st = c.createStatement()) {
-            st.execute("SET LOCAL lock_timeout='1s'");
-            st.execute("SET LOCAL statement_timeout='60s'");
-            st.execute("LOCK TABLE ONLY " + TablePrefix.quoteIdentifier(step.table(), DatabaseType.POSTGRESQL)
-                    + " IN SHARE UPDATE EXCLUSIVE MODE NOWAIT");
-            // Refresh the specific index under its parent lock. Avoid calling the complete
-            // diagnostic scan (stats, layouts and extension probes) once per DDL statement.
-            Table before = catalog(c, o.prefix()).get(step.table());
-            if (before == null || before.oid != step.tableOid()) throw new SQLException("Table changed");
-            Index old = before.indexes.get(step.name());
-            String sql = expected(o.prefix(), PostgresSchema.trgmOperatorClass(c)).get(step.name());
-            boolean valid = switch (step.kind()) {
-                case CREATE -> sql != null && old == null;
-                case REBUILD -> sql != null && old != null && old.oid == step.indexOid() && needsRebuild(old, sql);
-                case TRIM -> o.mode() == Mode.TRIM && o.type().isTimescaleDB()
-                        && PostgresSchema.ALL_EVENT_TABLES.stream().anyMatch(t -> step.table().equals(o.prefix() + t))
-                        && step.name().equals(step.table() + "_time_idx") && canTrim(before, old) && old.oid == step.indexOid();
-                default -> false;
-            };
-            if (!valid) throw new SQLException("Index plan changed");
-            if (o.type().isTimescaleDB() && PostgresSchema.readCompressedHypertables(c).contains(step.table())) {
-                var capacity = PostgresMaintenance.checkTimescaleLockCapacity(c);
-                if (!o.compressedDdl() || capacity == null || capacity.insufficient()
-                        || !DatabaseCatalogProbe.requireTimescaleProfile(c).supportsCompressedIndexDdl()) {
-                    throw new SQLException("Compressed index maintenance not available");
-                }
-            }
-            if (step.kind() != Kind.CREATE) st.execute("DROP INDEX " + TablePrefix.quoteIdentifier(step.name(), DatabaseType.POSTGRESQL));
-            if (step.kind() != Kind.TRIM) {
-                st.execute(sql);
-            }
-            Table after = catalog(c, o.prefix()).get(step.table());
-            Index afterIdx = after == null ? null : after.indexes.get(step.name());
-            boolean verified = step.kind() == Kind.TRIM ? afterIdx == null : (afterIdx != null && afterIdx.valid);
-            if (!verified) throw new SQLException("Index not verified");
+            executeLockedIndexDdl(c, st, o, step);
             c.commit();
         }
         catch (SQLException | RuntimeException | Error failure) {
@@ -259,6 +314,81 @@ public final class PostgresInspection {
         }
         finally {
             JdbcSavepoints.rollbackAndRestoreAutoCommit(c, primaryFailure);
+        }
+    }
+
+    private static void applyRepackStep(Connection c, Options o, Step step) throws SQLException, InterruptedException {
+        var candidate = PostgresRepack.candidate(c, o.prefix(), o.repackMiB(), null);
+        if (o.mode() != Mode.REPACK || o.type().isTimescaleDB()
+                || candidate == null || candidate.oid() != step.tableOid()) {
+            throw new SQLException("REPACK candidate changed");
+        }
+        PostgresRepack.execute(c, candidate);
+    }
+
+    private static void executeLockedIndexDdl(Connection c, Statement st, Options o, Step step) throws SQLException {
+        st.execute("SET LOCAL lock_timeout='1s'");
+        st.execute("SET LOCAL statement_timeout='60s'");
+        st.execute("LOCK TABLE ONLY " + TablePrefix.quoteIdentifier(step.table(), DatabaseType.POSTGRESQL)
+                + " IN SHARE UPDATE EXCLUSIVE MODE NOWAIT");
+        // Refresh the specific index under its parent lock. Avoid calling the complete
+        // diagnostic scan (stats, layouts and extension probes) once per DDL statement.
+        Table before = catalog(c, o.prefix()).get(step.table());
+        if (before == null || before.oid != step.tableOid()) {
+            throw new SQLException("Table changed");
+        }
+        String sql = expected(o.prefix(), PostgresSchema.trgmOperatorClass(c)).get(step.name());
+        if (!isStepPlanStillValid(o, step, before, before.indexes.get(step.name()), sql)) {
+            throw new SQLException("Index plan changed");
+        }
+        verifyCompressedIndexDdlAllowed(c, o, step.table());
+        if (step.kind() != Kind.CREATE) {
+            st.execute("DROP INDEX " + TablePrefix.quoteIdentifier(step.name(), DatabaseType.POSTGRESQL));
+        }
+        if (step.kind() != Kind.TRIM) {
+            st.execute(sql);
+        }
+        verifyIndexStepApplied(c, o.prefix(), step);
+    }
+
+    private static boolean isStepPlanStillValid(Options o, Step step, Table before, Index old, String sql) {
+        return switch (step.kind()) {
+            case CREATE -> sql != null && old == null;
+            case REBUILD -> sql != null && old != null && old.oid == step.indexOid() && needsRebuild(old, sql);
+            case TRIM -> isTrimStepStillValid(o, step, before, old);
+            default -> false;
+        };
+    }
+
+    private static boolean isTrimStepStillValid(Options o, Step step, Table before, Index old) {
+        if (o.mode() != Mode.TRIM || !o.type().isTimescaleDB()) {
+            return false;
+        }
+        boolean knownEventTable = PostgresSchema.ALL_EVENT_TABLES.stream()
+                .anyMatch(t -> step.table().equals(o.prefix() + t));
+        return knownEventTable
+                && step.name().equals(step.table() + "_time_idx")
+                && canTrim(before, old)
+                && old.oid == step.indexOid();
+    }
+
+    private static void verifyCompressedIndexDdlAllowed(Connection c, Options o, String table) throws SQLException {
+        if (!o.type().isTimescaleDB() || !PostgresSchema.readCompressedHypertables(c).contains(table)) {
+            return;
+        }
+        var capacity = PostgresMaintenance.checkTimescaleLockCapacity(c);
+        if (!o.compressedDdl() || capacity == null || capacity.insufficient()
+                || !DatabaseCatalogProbe.requireTimescaleProfile(c).supportsCompressedIndexDdl()) {
+            throw new SQLException("Compressed index maintenance not available");
+        }
+    }
+
+    private static void verifyIndexStepApplied(Connection c, String prefix, Step step) throws SQLException {
+        Table after = catalog(c, prefix).get(step.table());
+        Index afterIdx = after == null ? null : after.indexes.get(step.name());
+        boolean verified = step.kind() == Kind.TRIM ? afterIdx == null : (afterIdx != null && afterIdx.valid);
+        if (!verified) {
+            throw new SQLException("Index not verified");
         }
     }
 }

@@ -219,40 +219,66 @@ public final class DatabaseSqlDialect {
             return sql;
         }
         StringBuilder rewritten = new StringBuilder(sql.length() + 16);
-        char quote = '\0';
-        boolean backslashEscapes = false;
-        for (int index = 0; index < sql.length();) {
+        int index = 0;
+        while (index < sql.length()) {
             char character = sql.charAt(index);
-            if (quote != '\0') {
-                rewritten.append(character);
-                index++;
-                if (index < sql.length() && ((backslashEscapes && character == '\\') || (character == quote && sql.charAt(index) == quote))) {
-                    rewritten.append(sql.charAt(index++));
-                }
-                else if (character == quote) {
-                    quote = '\0';
-                }
-                continue;
+            if (isQuoteDelimiter(character)) {
+                index = appendQuotedLiteral(sql, index, rewritten);
             }
-            if (character == '\'' || character == '"' || character == '`') {
-                quote = character;
-                backslashEscapes = character == '\'' && index > 0 && isBoundary(sql, index - 2)
-                        && (sql.charAt(index - 1) == 'e' || sql.charAt(index - 1) == 'E');
-                rewritten.append(character);
-                index++;
-                continue;
-            }
-            if (sql.regionMatches(true, index, identifier, 0, identifier.length())
-                    && isBoundary(sql, index - 1) && isBoundary(sql, index + identifier.length())
-                    && previousNonWhitespace(sql, index) != ':') {
+            else if (matchesUnquotedIdentifier(sql, index, identifier)) {
                 rewritten.append(replacement);
                 index += identifier.length();
-                continue;
             }
-            rewritten.append(character);
-            index++;
+            else {
+                rewritten.append(character);
+                index++;
+            }
         }
         return rewritten.toString();
+    }
+
+    private static boolean isQuoteDelimiter(char character) {
+        return character == '\'' || character == '"' || character == '`';
+    }
+
+    private static boolean isPostgresEscapeStringStart(String sql, int index, char quote) {
+        if (quote != '\'' || index <= 0 || !isBoundary(sql, index - 2)) {
+            return false;
+        }
+        char prefix = sql.charAt(index - 1);
+        return prefix == 'e' || prefix == 'E';
+    }
+
+    private static boolean isEscapedInQuote(String sql, int nextIndex, char current, char quote, boolean backslashEscapes) {
+        if (nextIndex >= sql.length()) {
+            return false;
+        }
+        return (backslashEscapes && current == '\\') || (current == quote && sql.charAt(nextIndex) == quote);
+    }
+
+    private static int appendQuotedLiteral(String sql, int openQuoteIndex, StringBuilder rewritten) {
+        char quote = sql.charAt(openQuoteIndex);
+        boolean backslashEscapes = isPostgresEscapeStringStart(sql, openQuoteIndex, quote);
+        rewritten.append(quote);
+        int index = openQuoteIndex + 1;
+        while (index < sql.length()) {
+            char character = sql.charAt(index++);
+            rewritten.append(character);
+            if (isEscapedInQuote(sql, index, character, quote, backslashEscapes)) {
+                rewritten.append(sql.charAt(index++));
+            }
+            else if (character == quote) {
+                break;
+            }
+        }
+        return index;
+    }
+
+    private static boolean matchesUnquotedIdentifier(String sql, int index, String identifier) {
+        return sql.regionMatches(true, index, identifier, 0, identifier.length())
+                && isBoundary(sql, index - 1)
+                && isBoundary(sql, index + identifier.length())
+                && previousNonWhitespace(sql, index) != ':';
     }
 
     private static boolean isBoundary(String value, int index) {
