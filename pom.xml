@@ -2,7 +2,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>top.minesunshineone</groupId>
   <artifactId>HyperProtect</artifactId>
-  <version>27.1.1</version>
+  <version>27.1.2</version>
   <properties>
     <project.branch>hyperprotect</project.branch>
     <craftengine.version>26.12.2</craftengine.version>
