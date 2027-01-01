@@ -1,5 +1,7 @@
 package net.coreprotect.command.parser;
 
+import java.util.Set;
+
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.World;
@@ -34,6 +36,16 @@ public class LocationParser {
             "radius:",
             "r:"
     };
+
+    private static final Set<String> DEFERRED_RADIUS_SPECS = Set.of(
+            "#worldedit",
+            "#we",
+            "global",
+            "off",
+            "-1",
+            "none",
+            "false"
+    );
 
     public static String stripCoordinatePrefix(String argument) {
         return ParserUtils.stripPrefix(argument, COORDINATE_PREFIXES);
@@ -101,40 +113,56 @@ public class LocationParser {
      * @return The modified location
      */
     public static Location parseCoordinates(Location location, String[] inputArguments, int worldId) {
-        String worldName = worldId > 0 ? WorldUtils.getWorldName(worldId) : null;
-        World targetWorld = (worldName != null && !worldName.isEmpty() && Bukkit.getServer() != null) ? Bukkit.getWorld(worldName) : null;
-        int next = 0;
+        World targetWorld = resolveTargetWorld(worldId);
+        boolean expectingCoordinates = false;
         for (int index = 1; index < inputArguments.length; index++) {
             String argument = ParserUtils.normalize(inputArguments[index]);
             String stripped = stripCoordinatePrefix(argument);
             if ("".equals(stripped)) {
-                next = 2;
+                expectingCoordinates = true;
                 continue;
             }
-
-            if (next == 2 || stripped != null) {
-                next = 0;
+            if (expectingCoordinates || stripped != null) {
+                expectingCoordinates = false;
                 double[] parsed = parseCoordinateValues(stripped != null ? stripped : argument);
-                if (parsed == null) {
-                    continue;
+                if (parsed != null) {
+                    location = applyParsedCoordinates(location, targetWorld, parsed);
                 }
-
-                double x = parsed[0];
-                double y = (parsed.length == 3) ? parsed[1] : (location != null ? location.getY() : 0.0);
-                double z = parsed[parsed.length - 1];
-
-                if (targetWorld != null) {
-                    location = new Location(targetWorld, x, clampY(targetWorld, y), z);
-                }
-                else if (location != null) {
-                    World world = location.getWorld();
-                    location = new Location(world, x, clampY(world, y), z, location.getYaw(), location.getPitch());
-                }
-            }
-            else {
-                next = 0;
             }
         }
+        return applyTargetWorldFallback(location, targetWorld);
+    }
+
+    private static World resolveTargetWorld(int worldId) {
+        String worldName = worldId > 0 ? WorldUtils.getWorldName(worldId) : null;
+        if (worldName == null || worldName.isEmpty() || Bukkit.getServer() == null) {
+            return null;
+        }
+        return Bukkit.getWorld(worldName);
+    }
+
+    private static Location applyParsedCoordinates(Location location, World targetWorld, double[] parsed) {
+        double x = parsed[0];
+        double y = resolveParsedY(location, parsed);
+        double z = parsed[parsed.length - 1];
+        if (targetWorld != null) {
+            return new Location(targetWorld, x, clampY(targetWorld, y), z);
+        }
+        if (location != null) {
+            World world = location.getWorld();
+            return new Location(world, x, clampY(world, y), z, location.getYaw(), location.getPitch());
+        }
+        return null;
+    }
+
+    private static double resolveParsedY(Location location, double[] parsed) {
+        if (parsed.length == 3) {
+            return parsed[1];
+        }
+        return location != null ? location.getY() : 0.0;
+    }
+
+    private static Location applyTargetWorldFallback(Location location, World targetWorld) {
         if (targetWorld != null && location != null && !targetWorld.equals(location.getWorld())) {
             return new Location(targetWorld, location.getX(), clampY(targetWorld, location.getY()), location.getZ(), location.getYaw(), location.getPitch());
         }
@@ -190,83 +218,91 @@ public class LocationParser {
      */
     public static Integer[] parseRadius(String[] inputArguments, CommandSender user, Location location) {
         Integer[] radius = null;
-        int next = 0;
+        boolean expectingRadius = false;
         for (int index = 1; index < inputArguments.length; index++) {
             String argument = ParserUtils.normalize(inputArguments[index]);
             if (ParserUtils.equalsAny(argument, RADIUS_PREFIXES)) {
-                if (next == 2) {
+                if (expectingRadius) {
                     return new Integer[] { -1 };
                 }
-                next = 2;
+                expectingRadius = true;
                 continue;
             }
 
             String stripped = ParserUtils.stripPrefix(argument, RADIUS_PREFIXES);
-            if (next == 2 || stripped != null) {
-                String radiusSpec = (stripped != null) ? stripped : argument;
-                next = 0;
-
-                if (radiusSpec.equals("#worldedit") || radiusSpec.equals("#we")
-                        || (radiusSpec.startsWith("#") && radiusSpec.length() > 1)
-                        || radiusSpec.equals("global") || radiusSpec.equals("off") || radiusSpec.equals("-1") || radiusSpec.equals("none") || radiusSpec.equals("false")) {
-                    // Handled by WorldParser / CommandParser
-                }
-                else {
-                    String[] dimensions = radiusSpec.contains("x") ? radiusSpec.split("x", -1) : new String[] { radiusSpec };
-                    int r_x = 0;
-                    int r_y = -1;
-                    int r_z = 0;
-                    boolean validRadius = dimensions.length >= 1 && dimensions.length <= 3;
-
-                    if (validRadius) {
-                        for (int rcount = 0; rcount < dimensions.length; rcount++) {
-                            String value = dimensions[rcount];
-                            if (!ParserUtils.isUnsignedDecimal(value)) {
-                                validRadius = false;
-                                break;
-                            }
-                            double parsed = Double.parseDouble(value);
-                            if (!Double.isFinite(parsed)) {
-                                validRadius = false;
-                                break;
-                            }
-                            int parsedInt = parsed >= Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) parsed;
-                            if (rcount == 0) {
-                                r_x = parsedInt;
-                                r_z = parsedInt;
-                            }
-                            else if (rcount == 1) {
-                                r_y = parsedInt;
-                            }
-                            else {
-                                r_z = parsedInt;
-                            }
-                        }
-                    }
-
-                    if (!validRadius) {
-                        return new Integer[] { -1 };
-                    }
-                    else if (location != null) {
-                        Integer xmin = Util.clampCoordinate((long) location.getBlockX() - r_x);
-                        Integer xmax = Util.clampCoordinate((long) location.getBlockX() + r_x);
-                        Integer ymin = null;
-                        Integer ymax = null;
-                        Integer zmin = Util.clampCoordinate((long) location.getBlockZ() - r_z);
-                        Integer zmax = Util.clampCoordinate((long) location.getBlockZ() + r_z);
-                        if (r_y > -1) {
-                            ymin = Util.clampCoordinate((long) location.getBlockY() - r_y);
-                            ymax = Util.clampCoordinate((long) location.getBlockY() + r_y);
-                        }
-                        int max = Math.max(r_x, Math.max(r_y, r_z));
-                        radius = new Integer[] { max, xmin, xmax, ymin, ymax, zmin, zmax, 0 };
-                    }
-                }
+            if (!expectingRadius && stripped == null) {
+                continue;
             }
-            else {
-                next = 0;
+            expectingRadius = false;
+            String radiusSpec = stripped != null ? stripped : argument;
+            if (isDeferredRadiusSpec(radiusSpec)) {
+                continue;
             }
+            int[] axes = parseRadiusDimensions(radiusSpec);
+            // A numeric radius without a center must never degrade into an unbounded query or rollback.
+            if (axes == null || location == null) {
+                return new Integer[] { -1 };
+            }
+            radius = buildRadiusBounds(location, axes);
         }
-        return next == 2 ? new Integer[] { -1 } : radius;
+        return expectingRadius ? new Integer[] { -1 } : radius;
+    }
+
+    private static boolean isDeferredRadiusSpec(String radiusSpec) {
+        return DEFERRED_RADIUS_SPECS.contains(radiusSpec) || (radiusSpec.startsWith("#") && radiusSpec.length() > 1);
+    }
+
+    private static int[] parseRadiusDimensions(String radiusSpec) {
+        String[] dimensions = radiusSpec.contains("x") ? radiusSpec.split("x", -1) : new String[] { radiusSpec };
+        if (dimensions.length < 1 || dimensions.length > 3) {
+            return null;
+        }
+        int[] axes = new int[] { 0, -1, 0 };
+        for (int index = 0; index < dimensions.length; index++) {
+            int parsedInt = parseUnsignedRadiusAxis(dimensions[index]);
+            if (parsedInt < 0) {
+                return null;
+            }
+            applyRadiusAxis(axes, index, parsedInt);
+        }
+        return axes;
+    }
+
+    private static int parseUnsignedRadiusAxis(String value) {
+        if (!ParserUtils.isUnsignedDecimal(value)) {
+            return -1;
+        }
+        double parsed = Double.parseDouble(value);
+        if (!Double.isFinite(parsed)) {
+            return -1;
+        }
+        return parsed >= Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) parsed;
+    }
+
+    private static void applyRadiusAxis(int[] axes, int index, int value) {
+        if (index == 0) {
+            axes[0] = value;
+            axes[2] = value;
+        }
+        else if (index == 1) {
+            axes[1] = value;
+        }
+        else {
+            axes[2] = value;
+        }
+    }
+
+    private static Integer[] buildRadiusBounds(Location location, int[] axes) {
+        int rX = axes[0];
+        int rY = axes[1];
+        int rZ = axes[2];
+        Integer xmin = Util.clampCoordinate((long) location.getBlockX() - rX);
+        Integer xmax = Util.clampCoordinate((long) location.getBlockX() + rX);
+        Integer ymin = rY > -1 ? Util.clampCoordinate((long) location.getBlockY() - rY) : null;
+        Integer ymax = rY > -1 ? Util.clampCoordinate((long) location.getBlockY() + rY) : null;
+        Integer zmin = Util.clampCoordinate((long) location.getBlockZ() - rZ);
+        Integer zmax = Util.clampCoordinate((long) location.getBlockZ() + rZ);
+        int max = Math.max(rX, Math.max(rY, rZ));
+        return new Integer[] { max, xmin, xmax, ymin, ymax, zmin, zmax, 0 };
     }
 }

@@ -70,6 +70,7 @@ public class PurgeCommand {
                 statement.cancel();
             }
             catch (Exception ignored) {
+                // Best-effort cancellation during shutdown
             }
         }
 
@@ -149,122 +150,201 @@ public class PurgeCommand {
         ErrorReporter.report(exception);
     }
 
+    private static final class PurgeArgScanState {
+        boolean listContinuation;
+        String emptyList;
+        boolean hasRadius;
+        boolean hasWorld;
+        String coordinateArgument;
+        String timeRangeArgument;
+        String unsupportedToken;
+    }
+
+    private static final class ParsedPurgeInputs {
+        Location location;
+        Integer[] argRadius;
+        List<Integer> argAction;
+        List<Object> argBlocks;
+        Map<Object, Boolean> argExclude;
+        List<String> argExcludeUsers;
+        long startTime;
+        long endTime;
+        int argWid;
+    }
+
+    private static final class ResolvedPurgeTargets {
+        final StringBuilder restrict = new StringBuilder();
+        final StringBuilder exclude = new StringBuilder();
+        final List<Integer> includeBlockIds = new ArrayList<>();
+        final List<Integer> includeEntityIds = new ArrayList<>();
+        final List<Integer> excludeEntityIds = new ArrayList<>();
+        boolean hasBlock;
+        boolean entity;
+        int restrictCount;
+    }
+
+    private static final class PurgeRunState {
+        PurgeLease lease;
+        String retainedPrefix;
+        Connection connection;
+        boolean consumerPaused;
+        boolean maintenanceLocked;
+        boolean resumePersistence = true;
+        boolean handoffStarted;
+        boolean purgeStarted;
+        boolean deletesCompleted;
+        long removed;
+    }
+
     static String findUnsupportedPurgeArgument(String[] args) {
         if (args == null || args.length <= 1) {
             return null;
         }
-        boolean listContinuation = false;
-        String emptyList = null; // an include or exclude argument that has no value yet
-        boolean hasRadius = false;
-        boolean hasWorld = false;
-        String coordinateArgument = null;
-        String timeRangeArgument = null;
+        PurgeArgScanState state = new PurgeArgScanState();
         for (int i = 1; i < args.length; i++) {
             String token = args[i] == null ? "" : args[i].trim();
-            if (token.length() == 0) {
+            if (token.isEmpty() || isPurgeFlagToken(token)) {
                 continue;
             }
-            String argument = token.toLowerCase(Locale.ROOT);
+            int nextIndex = scanPurgeArgumentToken(args, i, token, state);
+            if (state.unsupportedToken != null) {
+                return state.unsupportedToken;
+            }
+            i = nextIndex;
+        }
+        return validateCompletedPurgeScan(args, state);
+    }
 
-            if (argument.equals("#optimize") || argument.equals("#preview")) {
-                continue;
-            }
+    private static boolean isPurgeFlagToken(String token) {
+        String argument = token.toLowerCase(Locale.ROOT);
+        return argument.equals("#optimize") || argument.equals("#preview");
+    }
 
-            String materialArgument = ParserUtils.normalize(token);
-            String listValues = MaterialParser.stripIncludePrefix(materialArgument);
-            if (listValues == null) {
-                listValues = MaterialParser.stripExcludePrefix(materialArgument);
-            }
+    private static String stripIncludeOrExcludePrefix(String materialArgument) {
+        String listValues = MaterialParser.stripIncludePrefix(materialArgument);
+        return listValues != null ? listValues : MaterialParser.stripExcludePrefix(materialArgument);
+    }
 
-            if (listValues != null) {
-                if (emptyList != null) {
-                    return emptyList;
-                }
-                listContinuation = listValues.isBlank() || listValues.endsWith(",");
-                emptyList = hasListValue(listValues) ? null : token;
-                continue;
+    private static boolean tryConsumePurgeListToken(String token, String materialArgument, PurgeArgScanState state) {
+        String listValues = stripIncludeOrExcludePrefix(materialArgument);
+        if (listValues != null) {
+            if (state.emptyList != null) {
+                state.unsupportedToken = state.emptyList;
+                return true;
             }
+            state.listContinuation = listValues.isBlank() || listValues.endsWith(",");
+            state.emptyList = hasListValue(listValues) ? null : token;
+            return true;
+        }
+        if (!state.listContinuation || !isListValue(materialArgument)) {
+            return false;
+        }
+        if (materialArgument.isBlank()) {
+            state.unsupportedToken = state.emptyList == null ? token : state.emptyList;
+            return true;
+        }
+        state.listContinuation = materialArgument.endsWith(",");
+        if (hasListValue(materialArgument)) {
+            state.emptyList = null;
+        }
+        return true;
+    }
 
-            if (listContinuation && isListValue(materialArgument)) {
-                if (materialArgument.isBlank()) {
-                    return emptyList == null ? token : emptyList;
-                }
-                listContinuation = materialArgument.endsWith(",");
-                if (hasListValue(materialArgument)) {
-                    emptyList = null;
-                }
-                continue;
-            }
-            // The radius, world and action parsers read a key such as r: or a: even inside a list
-            listContinuation = false;
-            if (hasEscapedCharacters(token)) {
-                return token;
-            }
-
-            int valueStart = argument.indexOf(':') + 1;
-            if (valueStart == 0) {
-                return token;
-            }
-
-            String prefix = argument.substring(0, valueStart);
-            String value = argument.substring(valueStart);
-            if (value.isEmpty() && i + 1 < args.length) {
-                String nextArg = args[++i];
-                value = (nextArg == null ? "" : nextArg.trim()).toLowerCase(Locale.ROOT);
-                if (hasEscapedCharacters(value) || !value.startsWith("#") && value.indexOf(':') >= 0) {
-                    return token;
-                }
-            }
-            if (value.isEmpty()) {
-                return token;
-            }
-
-            switch (prefix) {
-                case "a:":
-                case "action:":
-                    if (!CommandParser.parseAction(new String[] { "purge", prefix + value }).equals(Collections.singletonList(LookupActions.ENTITY_KILL))) {
-                        return token;
-                    }
-                    break;
-                case "t:":
-                case "time:":
-                    if (!TimeParser.isValidDuration(value)) {
-                        return token;
-                    }
-                    timeRangeArgument = token;
-                    break;
-                case "r:":
-                case "radius:":
-                    boolean global = WorldParser.isGlobalKeyword(value);
-                    boolean world = global || value.startsWith("#");
-                    boolean numeric = global || !world;
-                    if (value.equals("#") || world && hasWorld || numeric && hasRadius) {
-                        return token;
-                    }
-                    hasWorld |= world;
-                    hasRadius |= numeric;
-                    break;
-                default:
-                    if (LocationParser.stripCoordinatePrefix(prefix) == null || !LocationParser.isValidBlockCoordinates(value)) {
-                        return token;
-                    }
-                    coordinateArgument = token;
-                    break;
+    private static int scanPurgeArgumentToken(String[] args, int index, String token, PurgeArgScanState state) {
+        String materialArgument = ParserUtils.normalize(token);
+        if (tryConsumePurgeListToken(token, materialArgument, state)) {
+            return index;
+        }
+        // The radius, world and action parsers read a key such as r: or a: even inside a list
+        state.listContinuation = false;
+        String argument = token.toLowerCase(Locale.ROOT);
+        int valueStart = argument.indexOf(':') + 1;
+        if (hasEscapedCharacters(token) || valueStart == 0) {
+            state.unsupportedToken = token;
+            return index;
+        }
+        String prefix = argument.substring(0, valueStart);
+        String value = argument.substring(valueStart);
+        if (value.isEmpty() && index + 1 < args.length) {
+            String nextArg = args[++index];
+            value = (nextArg == null ? "" : nextArg.trim()).toLowerCase(Locale.ROOT);
+            if (!isValidSeparatedPurgeValue(value)) {
+                state.unsupportedToken = token;
+                return index;
             }
         }
-
-        if (coordinateArgument != null && (!hasRadius || LocationParser.parseRadius(args, null, new Location(null, 0, 0, 0)) == null)) {
-            return coordinateArgument;
+        if (value.isEmpty() || !acceptPurgeKeyValue(prefix, value, token, state)) {
+            state.unsupportedToken = token;
         }
-        if (timeRangeArgument != null) {
-            long[] time = TimeParser.parsePurgeTime(args);
-            if (time[0] == time[1] || Math.max(time[0], time[1]) >= System.currentTimeMillis() / 1000L) {
-                return timeRangeArgument;
-            }
-        }
+        return index;
+    }
 
+    private static boolean isValidSeparatedPurgeValue(String value) {
+        if (hasEscapedCharacters(value)) {
+            return false;
+        }
+        return value.startsWith("#") || value.indexOf(':') < 0;
+    }
+
+    private static boolean acceptPurgeKeyValue(String prefix, String value, String token, PurgeArgScanState state) {
+        switch (prefix) {
+            case "a:":
+            case "action:":
+                return CommandParser.parseAction(new String[] { "purge", prefix + value })
+                        .equals(Collections.singletonList(LookupActions.ENTITY_KILL));
+            case "t:":
+            case "time:":
+                if (!TimeParser.isValidDuration(value)) {
+                    return false;
+                }
+                state.timeRangeArgument = token;
+                return true;
+            case "r:":
+            case "radius:":
+                return acceptPurgeRadiusValue(value, state);
+            default:
+                return acceptPurgeCoordinateValue(prefix, value, token, state);
+        }
+    }
+
+    private static boolean acceptPurgeRadiusValue(String value, PurgeArgScanState state) {
+        if (value.equals("#")) {
+            return false;
+        }
+        boolean global = WorldParser.isGlobalKeyword(value);
+        boolean world = global || value.startsWith("#");
+        boolean numeric = global || !world;
+        if ((world && state.hasWorld) || (numeric && state.hasRadius)) {
+            return false;
+        }
+        state.hasWorld |= world;
+        state.hasRadius |= numeric;
+        return true;
+    }
+
+    private static boolean acceptPurgeCoordinateValue(String prefix, String value, String token, PurgeArgScanState state) {
+        if (LocationParser.stripCoordinatePrefix(prefix) == null || !LocationParser.isValidBlockCoordinates(value)) {
+            return false;
+        }
+        state.coordinateArgument = token;
+        return true;
+    }
+
+    private static String validateCompletedPurgeScan(String[] args, PurgeArgScanState state) {
+        if (state.coordinateArgument != null
+                && (!state.hasRadius || LocationParser.parseRadius(args, null, new Location(null, 0, 0, 0)) == null)) {
+            return state.coordinateArgument;
+        }
+        if (state.timeRangeArgument != null && isInvalidPurgeTimeRange(args)) {
+            return state.timeRangeArgument;
+        }
         // An empty list would silently purge without that include or exclude restriction
-        return emptyList;
+        return state.emptyList;
+    }
+
+    private static boolean isInvalidPurgeTimeRange(String[] args) {
+        long[] time = TimeParser.parsePurgeTime(args);
+        return time[0] == time[1] || Math.max(time[0], time[1]) >= System.currentTimeMillis() / 1000L;
     }
 
     private static boolean hasListValue(String values) {
@@ -286,271 +366,367 @@ public class PurgeCommand {
 
     protected static void runCommand(final CommandSender player, String label, boolean permission, String[] args) {
         String safeLabel = (label == null || label.trim().isEmpty()) ? "hp" : label.trim();
+        if (!checkPurgePreconditions(player, safeLabel, permission, args)) {
+            return;
+        }
+        ParsedPurgeInputs inputs = parsePurgeInputs(player, args);
+        if (inputs == null) {
+            return;
+        }
+        if (!validatePurgeArgumentsAndWorld(player, safeLabel, args, inputs)) {
+            return;
+        }
+        ResolvedPurgeTargets targets = resolvePurgeTargets(player, safeLabel, inputs);
+        if (targets == null) {
+            return;
+        }
+        boolean killsOnly = inputs.argAction.contains(LookupActions.ENTITY_KILL);
+        dispatchPurgeExecution(player, args, inputs, targets, killsOnly);
+    }
+
+    private static boolean checkPurgePreconditions(CommandSender player, String safeLabel, boolean permission, String[] args) {
         if (ConfigHandler.converterRunning || ConfigHandler.migrationRunning) {
             Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.UPGRADE_IN_PROGRESS));
-            return;
+            return false;
         }
         if (ConfigHandler.purgeRunning || Consumer.isBackgroundPurgeRunning()) {
             Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.PURGE_IN_PROGRESS));
-            return;
+            return false;
         }
         if (!permission) {
             Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_PERMISSION));
-            return;
+            return false;
         }
         if (!CoreProtectRuntime.checkCommandReadiness(player, false)) {
-            return;
+            return false;
         }
         if (CommandThrottle.isThrottled(player, CommandThrottle.LOOKUP_MILLIS)) {
             Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.COMMAND_THROTTLED));
-            return;
+            return false;
         }
         if (args == null || args.length <= 1) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, Phrase.build(Phrase.USAGE_PURGE_TIME, "/" + safeLabel)));
-            return;
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(
+                    Phrase.MISSING_PARAMETERS, Phrase.build(Phrase.USAGE_PURGE_TIME, "/" + safeLabel)));
+            return false;
         }
         String unsupportedArgument = findUnsupportedPurgeArgument(args);
         if (unsupportedArgument != null) {
             Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, unsupportedArgument));
             Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, "/" + safeLabel + " help purge"));
-            return;
+            return false;
         }
+        return true;
+    }
 
-        Location location = CommandParser.parseLocation(player, args);
-        final Integer[] argRadius = LocationParser.parseRadius(args, player, location != null ? location : new Location(null, 0, 0, 0));
-        final List<Integer> argAction = CommandParser.parseAction(args);
-        final List<Object> argBlocks = CommandParser.parseRestricted(player, args, argAction);
-        final Map<Object, Boolean> argExclude = CommandParser.parseExcluded(player, args, argAction);
-        final List<String> argExcludeUsers = CommandParser.parseExcludedUsers(player, args);
-        final long[] argTime = TimeParser.parsePurgeTime(args);
-        final int argWid = CommandParser.parseWorld(args, false, false);
-        final List<Integer> supportedActions = List.of(LookupActions.ENTITY_KILL);
-        long startTime = argTime[0];
-        long endTime = argTime[1];
+    private static ParsedPurgeInputs parsePurgeInputs(CommandSender player, String[] args) {
+        ParsedPurgeInputs inputs = new ParsedPurgeInputs();
+        inputs.location = CommandParser.parseLocation(player, args);
+        Location fallbackLocation = inputs.location != null ? inputs.location : new Location(null, 0, 0, 0);
+        inputs.argRadius = LocationParser.parseRadius(args, player, fallbackLocation);
+        inputs.argAction = CommandParser.parseAction(args);
+        inputs.argBlocks = CommandParser.parseRestricted(player, args, inputs.argAction);
+        inputs.argExclude = CommandParser.parseExcluded(player, args, inputs.argAction);
+        inputs.argExcludeUsers = CommandParser.parseExcludedUsers(player, args);
+        long[] argTime = TimeParser.parsePurgeTime(args);
+        inputs.startTime = argTime[0];
+        inputs.endTime = argTime[1];
+        inputs.argWid = CommandParser.parseWorld(args, false, false);
+        if (inputs.argBlocks == null || inputs.argExclude == null || inputs.argExcludeUsers == null) {
+            return null;
+        }
+        return inputs;
+    }
 
-        if (argBlocks == null || argExclude == null || argExcludeUsers == null) {
-            return;
+    private static boolean validatePurgeArgumentsAndWorld(CommandSender player, String safeLabel, String[] args, ParsedPurgeInputs inputs) {
+        String emptyListToken = findEmptyParsedListToken(args, inputs);
+        if (emptyListToken != null) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, emptyListToken));
+            return false;
         }
-        for (String raw : args) {
-            String argument = ParserUtils.normalize(raw);
-            if ((argBlocks.isEmpty() && MaterialParser.stripIncludePrefix(argument) != null)
-                    || (argExclude.isEmpty() && argExcludeUsers.isEmpty() && MaterialParser.stripExcludePrefix(argument) != null)) {
-                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, raw));
-                return;
-            }
-        }
-        if (startTime == 0L && endTime == 0L) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, Phrase.build(Phrase.USAGE_PURGE_TIME, "/" + safeLabel)));
-            return;
+        if (inputs.startTime == 0L && inputs.endTime == 0L) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(
+                    Phrase.MISSING_PARAMETERS, Phrase.build(Phrase.USAGE_PURGE_TIME, "/" + safeLabel)));
+            return false;
         }
         if (CommandParser.parseWorldEdit(args)) {
             Chat.sendMessage(player, new ChatMessage(Phrase.build(Phrase.INVALID_WORLD)).build());
-            return;
+            return false;
         }
-        if (argRadius != null && argRadius[0] == -1) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_RADIUS));
-            return;
+        if (!validatePurgeRadiusAndWorld(player, args, inputs)) {
+            return false;
         }
-        int maxRadius = Config.getGlobal().MAX_RADIUS;
-        if (argRadius != null && maxRadius > 0 && argRadius[0] > maxRadius) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MAXIMUM_PURGE_RADIUS, Integer.toString(maxRadius)));
-            return;
+        return validatePurgeMinimumTimeAndActions(player, inputs);
+    }
+
+    private static String findEmptyParsedListToken(String[] args, ParsedPurgeInputs inputs) {
+        boolean emptyExcludes = inputs.argExclude.isEmpty() && inputs.argExcludeUsers.isEmpty();
+        for (String raw : args) {
+            String argument = ParserUtils.normalize(raw);
+            if (inputs.argBlocks.isEmpty() && MaterialParser.stripIncludePrefix(argument) != null) {
+                return raw;
+            }
+            if (emptyExcludes && MaterialParser.stripExcludePrefix(argument) != null) {
+                return raw;
+            }
         }
-        if (argRadius != null && (location == null || location.getWorld() == null)) {
-            Chat.sendMessage(player, new ChatMessage(Phrase.build(Phrase.INVALID_WORLD)).build());
-            return;
+        return null;
+    }
+
+    private static boolean validatePurgeRadiusAndWorld(CommandSender player, String[] args, ParsedPurgeInputs inputs) {
+        if (inputs.argRadius != null) {
+            if (inputs.argRadius[0] == -1) {
+                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_RADIUS));
+                return false;
+            }
+            int maxRadius = Config.getGlobal().MAX_RADIUS;
+            if (maxRadius > 0 && inputs.argRadius[0] > maxRadius) {
+                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MAXIMUM_PURGE_RADIUS, Integer.toString(maxRadius)));
+                return false;
+            }
+            if (inputs.location == null || inputs.location.getWorld() == null) {
+                Chat.sendMessage(player, new ChatMessage(Phrase.build(Phrase.INVALID_WORLD)).build());
+                return false;
+            }
         }
-        if (argWid == -1) {
+        if (inputs.argWid == -1) {
             String worldName = CommandParser.parseWorldName(args, false);
             Chat.sendMessage(player, new ChatMessage(Phrase.build(Phrase.WORLD_NOT_FOUND, worldName)).build());
-            return;
+            return false;
         }
-        if (player instanceof Player && endTime < 2592000) {
+        return true;
+    }
+
+    private static boolean validatePurgeMinimumTimeAndActions(CommandSender player, ParsedPurgeInputs inputs) {
+        if (player instanceof Player && inputs.endTime < 2592000) {
             Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.PURGE_MINIMUM_TIME, "30", Selector.FIRST)); // 30 days
-            return;
+            return false;
         }
-        else if (endTime < 86400) {
+        if (inputs.endTime < 86400) {
             Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.PURGE_MINIMUM_TIME, "24", Selector.SECOND)); // 24 hours
-            return;
+            return false;
         }
-        for (int action : argAction) {
-            if (!supportedActions.contains(action)) {
+        for (int action : inputs.argAction) {
+            if (action != LookupActions.ENTITY_KILL) {
                 Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.ACTION_NOT_SUPPORTED));
-                // Functions.sendMessage(player, new ChatMessage("Please specify a valid purge action.").build());
-                return;
+                return false;
             }
         }
+        return true;
+    }
 
-        StringBuilder restrict = new StringBuilder();
-        List<Integer> includeBlockIds = new ArrayList<>();
-        List<Integer> includeEntityIds = new ArrayList<>();
-        boolean hasBlock = false;
-        boolean entity = false;
-        int restrictCount = 0;
+    private static ResolvedPurgeTargets resolvePurgeTargets(CommandSender player, String safeLabel, ParsedPurgeInputs inputs) {
+        ResolvedPurgeTargets targets = new ResolvedPurgeTargets();
+        if (!inputs.argBlocks.isEmpty() && !collectPurgeIncludeTargets(player, inputs.argBlocks, targets)) {
+            return null;
+        }
+        if (!collectPurgeExcludeTargets(player, inputs.argExclude, inputs.argExcludeUsers, targets)) {
+            return null;
+        }
+        boolean killsOnly = inputs.argAction.contains(LookupActions.ENTITY_KILL);
+        if (!validatePurgeTargetCombination(player, safeLabel, inputs.argRadius, killsOnly, targets)) {
+            return null;
+        }
+        return targets;
+    }
 
-        if (argBlocks.size() > 0) {
-            for (Object restrictTarget : argBlocks) {
-                String targetName = "";
-
-                if (restrictTarget instanceof Material) {
-                    targetName = ((Material) restrictTarget).name();
-                    int blockId = MaterialUtils.getBlockId(targetName, false);
-                    if (blockId >= 0) {
-                        includeBlockIds.add(blockId);
-                    }
-
-                    /* Include legacy IDs */
-                    int legacyId = BukkitAdapter.ADAPTER.getLegacyBlockId((Material) restrictTarget);
-                    if (legacyId > 0) {
-                        includeBlockIds.add(legacyId);
-                    }
-
-                    targetName = ((Material) restrictTarget).name().toLowerCase(Locale.ROOT);
-                    hasBlock = true;
-                }
-                else if (restrictTarget instanceof EntityType) {
-                    EntityType type = (EntityType) restrictTarget;
-                    targetName = type.name().toLowerCase(Locale.ROOT);
-                    List<Integer> ids = type == EntityType.PLAYER ? List.of(0) : EntityUtils.getEntityIds(type);
-                    if (ids.isEmpty()) {
-                        Chat.sendMessage(player, Phrase.build(Phrase.INVALID_PARAMETER, "i:" + targetName));
-                        return;
-                    }
-                    includeEntityIds.addAll(ids);
-                    entity = true;
-                }
-                else if (restrictTarget instanceof String) {
-                    int blockId = MaterialUtils.getBlockId((String) restrictTarget, false);
-                    if (blockId >= 0) {
-                        includeBlockIds.add(blockId);
-                    }
-
-                    targetName = ((String) restrictTarget).toLowerCase(Locale.ROOT);
-                    hasBlock = true;
-                }
-
-                if (restrictCount == 0) {
-                    restrict.append(targetName);
-                }
-                else {
-                    restrict.append(", ").append(targetName);
-                }
-
-                restrictCount++;
-            }
-            if (includeBlockIds.isEmpty() && includeEntityIds.isEmpty()) {
-                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, "i:" + restrict));
-                return;
+    private static boolean collectPurgeIncludeTargets(CommandSender player, List<Object> argBlocks, ResolvedPurgeTargets targets) {
+        for (Object restrictTarget : argBlocks) {
+            if (!appendIncludedTarget(player, restrictTarget, targets)) {
+                return false;
             }
         }
+        if (targets.includeBlockIds.isEmpty() && targets.includeEntityIds.isEmpty()) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, "i:" + targets.restrict));
+            return false;
+        }
+        return true;
+    }
 
-        List<Integer> excludeEntityIds = new ArrayList<>();
-        StringBuilder exclude = new StringBuilder();
+    private static boolean appendIncludedTarget(CommandSender player, Object restrictTarget, ResolvedPurgeTargets targets) {
+        String targetName = "";
+        if (restrictTarget instanceof Material material) {
+            appendIncludedMaterial(material, targets);
+            targetName = material.name().toLowerCase(Locale.ROOT);
+        }
+        else if (restrictTarget instanceof EntityType type) {
+            targetName = type.name().toLowerCase(Locale.ROOT);
+            List<Integer> ids = type == EntityType.PLAYER ? List.of(0) : EntityUtils.getEntityIds(type);
+            if (ids.isEmpty()) {
+                Chat.sendMessage(player, Phrase.build(Phrase.INVALID_PARAMETER, "i:" + targetName));
+                return false;
+            }
+            targets.includeEntityIds.addAll(ids);
+            targets.entity = true;
+        }
+        else if (restrictTarget instanceof String blockName) {
+            int blockId = MaterialUtils.getBlockId(blockName, false);
+            if (blockId >= 0) {
+                targets.includeBlockIds.add(blockId);
+            }
+            targetName = blockName.toLowerCase(Locale.ROOT);
+            targets.hasBlock = true;
+        }
+        if (targets.restrictCount > 0) {
+            targets.restrict.append(", ");
+        }
+        targets.restrict.append(targetName);
+        targets.restrictCount++;
+        return true;
+    }
+
+    private static void appendIncludedMaterial(Material material, ResolvedPurgeTargets targets) {
+        int blockId = MaterialUtils.getBlockId(material.name(), false);
+        if (blockId >= 0) {
+            targets.includeBlockIds.add(blockId);
+        }
+        int legacyId = BukkitAdapter.ADAPTER.getLegacyBlockId(material);
+        if (legacyId > 0) {
+            targets.includeBlockIds.add(legacyId);
+        }
+        targets.hasBlock = true;
+    }
+
+    private static boolean collectPurgeExcludeTargets(CommandSender player, Map<Object, Boolean> argExclude,
+            List<String> argExcludeUsers, ResolvedPurgeTargets targets) {
         for (Object excludeTarget : argExclude.keySet()) {
-            if (!(excludeTarget instanceof EntityType)) {
+            if (!(excludeTarget instanceof EntityType type)) {
                 // Purge exclusions only support entity types (kills to keep).
-                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, "e:" + excludeTarget.toString().toLowerCase(Locale.ROOT)));
-                return;
+                Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(
+                        Phrase.INVALID_PARAMETER, "e:" + excludeTarget.toString().toLowerCase(Locale.ROOT)));
+                return false;
             }
-            EntityType type = (EntityType) excludeTarget;
             String targetName = type.name().toLowerCase(Locale.ROOT);
             List<Integer> ids = type == EntityType.PLAYER ? List.of(0) : EntityUtils.getEntityIds(type);
             if (ids.isEmpty()) {
                 Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, "e:" + targetName));
-                return;
+                return false;
             }
-            excludeEntityIds.addAll(ids);
-            exclude.append(exclude.length() == 0 ? "" : ", ").append(targetName);
+            targets.excludeEntityIds.addAll(ids);
+            if (targets.exclude.length() > 0) {
+                targets.exclude.append(", ");
+            }
+            targets.exclude.append(targetName);
         }
-        if (!argExclude.isEmpty() && excludeEntityIds.isEmpty()) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, "e:" + exclude));
-            return;
+        if (!argExclude.isEmpty() && targets.excludeEntityIds.isEmpty()) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, "e:" + targets.exclude));
+            return false;
         }
         if (!argExcludeUsers.isEmpty()) {
             Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, "e:" + argExcludeUsers.get(0)));
-            return;
+            return false;
         }
+        return true;
+    }
 
-        boolean killsOnly = argAction.contains(LookupActions.ENTITY_KILL);
+    private static boolean validatePurgeTargetCombination(CommandSender player, String safeLabel, Integer[] argRadius,
+            boolean killsOnly, ResolvedPurgeTargets targets) {
         // An exclusion alone must never turn “keep these mobs” into “delete everything else”.
-        if (!excludeEntityIds.isEmpty() && !entity && !killsOnly) {
+        if (!targets.excludeEntityIds.isEmpty() && !targets.entity && !killsOnly) {
             Chat.sendMessage(player, Phrase.build(Phrase.USAGE_PURGE_ENTITY_FILTER));
-            return;
+            return false;
         }
-        if (killsOnly && hasBlock) {
+        if (killsOnly && targets.hasBlock) {
             Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.ACTION_NOT_SUPPORTED));
-            return;
+            return false;
         }
-        if (argRadius != null && !hasBlock && !entity && !killsOnly) {
+        if (argRadius != null && !targets.hasBlock && !targets.entity && !killsOnly) {
             // A radius only limits block rows, so the purge must be restricted to them
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, Phrase.build(Phrase.USAGE_PURGE_RADIUS, "/" + safeLabel)));
-            return;
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(
+                    Phrase.MISSING_PARAMETERS, Phrase.build(Phrase.USAGE_PURGE_RADIUS, "/" + safeLabel)));
+            return false;
         }
+        return true;
+    }
 
-        boolean optimizeCheck = false;
-        for (String arg : args) {
-            if (arg != null && arg.trim().equalsIgnoreCase("#optimize")) {
-                optimizeCheck = true;
-                break;
-            }
-        }
-
-        final StringBuilder restrictTargets = restrict;
-        final StringBuilder excludeTargets = exclude;
-        final List<Integer> includeBlockIdsFinal = List.copyOf(includeBlockIds);
-        final List<Integer> includeEntityIdsFinal = List.copyOf(includeEntityIds);
-        final List<Integer> excludeEntityIdsFinal = List.copyOf(excludeEntityIds);
-        final boolean killsOnlyFinal = killsOnly;
-        final boolean optimize = optimizeCheck;
-        final int restrictCountFinal = restrictCount;
-        final int purgeWorldId = argWid > 0 || argRadius == null ? argWid : WorldUtils.getWorldId(location.getWorld().getName());
-        if (argRadius != null && purgeWorldId <= 0) {
+    private static void dispatchPurgeExecution(CommandSender player, String[] args, ParsedPurgeInputs inputs,
+            ResolvedPurgeTargets targets, boolean killsOnly) {
+        int purgeWorldId = inputs.argWid > 0 || inputs.argRadius == null
+                ? inputs.argWid
+                : WorldUtils.getWorldId(inputs.location.getWorld().getName());
+        if (inputs.argRadius != null && purgeWorldId <= 0) {
             Chat.sendMessage(player, new ChatMessage(Phrase.build(Phrase.INVALID_WORLD)).build());
             return;
         }
-        String restrictSelector = Selector.FIRST; // block
-        if (hasBlock && entity) {
-            restrictSelector = Selector.THIRD; // target
-        }
-        else if (entity) {
-            restrictSelector = Selector.SECOND; // entity
-        }
-        final String restrictKind = restrictSelector;
-
+        boolean optimize = hasPurgeFlag(args, "#optimize");
+        List<Integer> includeBlocks = List.copyOf(targets.includeBlockIds);
+        List<Integer> includeEntities = List.copyOf(targets.includeEntityIds);
+        List<Integer> excludeEntities = List.copyOf(targets.excludeEntityIds);
         long now = System.currentTimeMillis() / 1000L;
-        PurgeFilter filter = new PurgeFilter(startTime > 0 ? now - startTime : 0, now - endTime, purgeWorldId,
-                argRadius, includeBlockIdsFinal, includeEntityIdsFinal, excludeEntityIdsFinal, killsOnlyFinal);
-        String worldName = argWid > 0 ? CommandParser.parseWorldName(args, false)
-                : argRadius != null ? location.getWorld().getName() : "#global";
-        Runnable announce = () -> announcePurge(player, worldName, argRadius, restrictCountFinal, restrictTargets.toString(),
-                restrictKind, excludeEntityIdsFinal, excludeTargets.toString());
+        PurgeFilter filter = new PurgeFilter(
+                inputs.startTime > 0 ? now - inputs.startTime : 0,
+                now - inputs.endTime,
+                purgeWorldId,
+                inputs.argRadius,
+                includeBlocks,
+                includeEntities,
+                excludeEntities,
+                killsOnly);
         if (optimize && (filter.isEventTargeted() || filter.worldId() > 0)) {
             Chat.sendMessage(player, Phrase.build(Phrase.INCOMPATIBLE_ACTION, "#optimize"));
             return;
         }
-        boolean preview = java.util.Arrays.stream(args).anyMatch(arg -> arg != null && "#preview".equalsIgnoreCase(arg.trim()));
-        if (preview) {
-            if (optimize || (!hasBlock && !entity && !killsOnly)) {
-                Chat.sendMessage(player, Phrase.build(Phrase.USAGE_PURGE_ENTITY_FILTER));
-                return;
-            }
-            String prefix = ConfigHandler.prefix;
-            var dialect = ConfigHandler.databaseType;
-            String sql = "SELECT COUNT(*) FROM (SELECT 1 FROM " + prefix + "block WHERE "
-                    + filter.deleteCondition("block", prefix, dialect) + " LIMIT 1001) matched";
-            OperationTiming.AsyncTimer previewTiming = OperationTiming.handoff(player, "/hp purge");
-            if (!CommandExecutorPool.submitLookup(player, () -> {
-                try {
-                    previewFilteredEvents(player, sql);
-                }
-                finally {
-                    previewTiming.finish();
-                }
-            })) {
-                previewTiming.finish();
-            }
+        if (hasPurgeFlag(args, "#preview")) {
+            submitPurgePreview(player, filter, optimize, targets, killsOnly);
             return;
         }
+        String worldName = resolvePurgeWorldDisplayName(args, inputs);
+        String restrictKind = resolveRestrictSelector(targets.hasBlock, targets.entity);
+        String restrictText = targets.restrict.toString();
+        String excludeText = targets.exclude.toString();
+        int restrictCount = targets.restrictCount;
+        Runnable announce = () -> announcePurge(player, worldName, inputs.argRadius, restrictCount, restrictText, restrictKind, excludeEntities, excludeText);
+        startPurgeWorkerThread(player, filter, optimize, announce);
+    }
+
+    private static boolean hasPurgeFlag(String[] args, String flag) {
+        for (String arg : args) {
+            if (arg != null && flag.equalsIgnoreCase(arg.trim())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String resolvePurgeWorldDisplayName(String[] args, ParsedPurgeInputs inputs) {
+        if (inputs.argWid > 0) {
+            return CommandParser.parseWorldName(args, false);
+        }
+        return inputs.argRadius != null ? inputs.location.getWorld().getName() : "#global";
+    }
+
+    private static String resolveRestrictSelector(boolean hasBlock, boolean entity) {
+        if (hasBlock && entity) {
+            return Selector.THIRD;
+        }
+        return entity ? Selector.SECOND : Selector.FIRST;
+    }
+
+    private static void submitPurgePreview(CommandSender player, PurgeFilter filter, boolean optimize,
+            ResolvedPurgeTargets targets, boolean killsOnly) {
+        if (optimize || (!targets.hasBlock && !targets.entity && !killsOnly)) {
+            Chat.sendMessage(player, Phrase.build(Phrase.USAGE_PURGE_ENTITY_FILTER));
+            return;
+        }
+        String prefix = ConfigHandler.prefix;
+        var dialect = ConfigHandler.databaseType;
+        String sql = "SELECT COUNT(*) FROM (SELECT 1 FROM " + prefix + "block WHERE "
+                + filter.deleteCondition("block", prefix, dialect) + " LIMIT 1001) matched";
+        OperationTiming.AsyncTimer previewTiming = OperationTiming.handoff(player, "/hp purge");
+        if (!CommandExecutorPool.submitLookup(player, () -> runTimedPreview(player, sql, previewTiming))) {
+            previewTiming.finish();
+        }
+    }
+
+    private static void runTimedPreview(CommandSender player, String sql, OperationTiming.AsyncTimer previewTiming) {
+        try {
+            previewFilteredEvents(player, sql);
+        }
+        finally {
+            previewTiming.finish();
+        }
+    }
+
+    private static void startPurgeWorkerThread(CommandSender player, PurgeFilter filter, boolean optimize, Runnable announce) {
         OperationTiming.AsyncTimer purgeTiming = OperationTiming.handoff(player, "/hp purge");
         try {
             new Thread(() -> {
@@ -596,226 +772,280 @@ public class PurgeCommand {
     }
 
     static void runPurge(CommandSender player, PurgeFilter filter, boolean optimize, Runnable announce) {
-        PurgeLease lease = null;
-        boolean consumerPaused = false;
-        boolean maintenanceLocked = false;
-        boolean resumePersistence = true;
-        boolean handoffStarted = false;
-        boolean purgeStarted = false;
-        boolean deletesCompleted = false;
-        long removed = 0;
-        Connection connection = null;
+        PurgeRunState state = new PurgeRunState();
         try {
-            requirePurgeNotCancelled();
-            if (Consumer.isPersistenceHalted()) {
-                Chat.sendGlobalMessage(player, Phrase.build(Phrase.DATABASE_BUSY));
+            if (!preparePurgeExecution(player, filter, announce, state)) {
                 return;
             }
-            var selectedPool = ConfigHandler.hikariDataSource;
-            var selectedType = ConfigHandler.databaseType;
-            String retainedPrefix = ConfigHandler.prefix;
-            lease = PurgeLease.acquire(selectedType, filter);
-            Consumer.OperationStartResult startResult = lease.result();
-            if (startResult != Consumer.OperationStartResult.STARTED) {
-                Phrase phrase = startResult == Consumer.OperationStartResult.PURGE_RUNNING ? Phrase.PURGE_IN_PROGRESS
-                        : startResult == Consumer.OperationStartResult.RELOAD_RUNNING ? Phrase.DATABASE_BUSY
-                                : startResult == Consumer.OperationStartResult.PERSISTENCE_HALTED ? Phrase.DATABASE_PERSISTENCE_HALTED : Phrase.ROLLBACK_IN_PROGRESS;
-                Chat.sendGlobalMessage(player, Phrase.build(phrase));
+            if (!executeLockedPurgeWork(player, filter, optimize, state)) {
                 return;
             }
-            if (selectedPool != ConfigHandler.hikariDataSource || selectedType != ConfigHandler.databaseType
-                    || !retainedPrefix.equals(ConfigHandler.prefix)) {
-                Chat.sendGlobalMessage(player, Phrase.build(Phrase.DATABASE_BUSY));
-                return;
-            }
-            activePurgeThread = Thread.currentThread();
-            requirePurgeNotCancelled();
-
-            for (int i = 0; i <= 5; i++) {
-                requirePurgeNotCancelled();
-                connection = Database.openMaintenanceConnection(!lease.online());
-                if (connection != null) {
-                    break;
-                }
-                Thread.sleep(1000);
-            }
-
-            if (connection == null) {
-                Chat.sendGlobalMessage(player, Phrase.build(Phrase.DATABASE_BUSY));
-                return;
-            }
-
-            requirePurgeNotCancelled();
-            announce.run();
-
-            boolean onlinePostgresPurge = lease.online();
-
-            if (!onlinePostgresPurge) {
-                while (!Consumer.isPauseAcknowledged() && !Consumer.isPersistenceHalted()) {
-                    requirePurgeNotCancelled();
-                    if (!Consumer.isRunning()) throw new SQLException("Consumer stopped before exclusive purge");
-                    Thread.sleep(10);
-                }
-                if (Consumer.isPersistenceHalted()) {
-                    Chat.sendGlobalMessage(player, Phrase.build(Phrase.DATABASE_BUSY));
-                    return;
-                }
-                Consumer.setMaintenancePaused(true);
-                consumerPaused = true;
-            }
-            requirePurgeNotCancelled();
-
-            try (AutoCloseable boundLock = Database.bindLockConnection(connection);
-                    RelationalDatabaseLock.LeaseScope leaseScope = Database.beginInProcessLeaseWork()) {
-                Integer[] lastVersion = Patch.getDatabaseVersion(connection, true);
-                boolean newVersion = VersionUtils.newVersion(lastVersion, VersionUtils.getInternalPluginVersion());
-                if (newVersion && !ConfigHandler.EDITION_BRANCH.contains("-dev")) {
-                    Chat.sendGlobalMessage(player, Phrase.build(Phrase.PURGE_FAILED));
-                    return;
-                }
-
-                purgeStarted = true;
-                if (onlinePostgresPurge) {
-                    PostgresPurgeExecutor.PurgeSummary summary = PostgresPurgeExecutor.executeOnlinePurge(
-                            connection,
-                            ConfigHandler.databaseType,
-                            retainedPrefix,
-                            filter,
-                            PurgeCommand::requirePurgeNotCancelled);
-                    removed = summary.rowsDeleted() + summary.rollbackStateRowsDeleted() + summary.chunksOrPartitionsDropped();
-                }
-                else if (ConfigHandler.databaseType != null && ConfigHandler.databaseType.isPostgreSQL()) {
-                    removed = PostgresPurgeExecutor.executeScopedPurge(
-                            connection,
-                            ConfigHandler.databaseType,
-                            retainedPrefix,
-                            filter,
-                            ConfigHandler.databaseTables,
-                            PurgeCommand::requirePurgeNotCancelled);
-                }
-                else {
-                    removed = deleteRelationalRows(connection, player, filter);
-                }
-
-                if (optimize && ConfigHandler.databaseType != null) {
-                    if (ConfigHandler.databaseType.isMySQL()) {
-                        removed += sweepMySqlOrphans(connection, filter);
-                    }
-                    else if (ConfigHandler.databaseType.isPostgreSQL()) {
-                        removed += PostgresPurgeExecutor.sweepOrphanedEntities(
-                                connection, retainedPrefix, filter, PurgeCommand::requirePurgeNotCancelled);
-                    }
-                }
-                // The orphan sweep cannot select by mob/material/radius. Leave unrelated tracking
-                // records alone on a targeted purge; a subsequent retention purge can collect them.
-                if (!filter.isEventTargeted()) {
-                    removed += deleteOrphanedEntityRows(connection, retainedPrefix, filter);
-                }
-                boolean pgDedupGcRan = false;
-                if (optimize && ConfigHandler.databaseType != null && ConfigHandler.databaseType.isPostgreSQL()) {
-                    // Only dictionary GC needs to exclude consumer transactions and invalidate their caches.
-                    if (!consumerPaused) Consumer.lockDatabaseMaintenanceInterruptibly();
-                    try {
-                        removed += PostgresPurgeExecutor.gcOrphanedDedupMaps(
-                                connection, ConfigHandler.databaseType, retainedPrefix, PurgeCommand::requirePurgeNotCancelled);
-                        pgDedupGcRan = true;
-                    }
-                    finally {
-                        if (!consumerPaused) Consumer.unlockDatabaseMaintenance();
-                    }
-                }
-                deletesCompleted = true;
-                if (optimize && ConfigHandler.databaseType != null) {
-                    if (ConfigHandler.databaseType.isMySQL()) {
-                        optimizeMySqlTables(connection, player);
-                    }
-                    else if (ConfigHandler.databaseType.isPostgreSQL()) {
-                        optimizePostgresTables(connection, player, retainedPrefix, pgDedupGcRan);
-                    }
-                }
-
-                if (leaseScope != null) {
-                    leaseScope.close(connection);
-                }
-            }
-
-            connection.close();
-            connection = null;
-            requirePurgeNotCancelled();
-
-            if (!onlinePostgresPurge) {
-                try {
-                    Consumer.lockDatabaseMaintenanceInterruptibly();
-                    maintenanceLocked = true;
-                    if (!Database.awaitConnectionDrain(CONNECTION_DRAIN_TIMEOUT_MILLIS)) {
-                        throw new SQLException("Timed out waiting for active database connections before purge handoff");
-                    }
-                    requirePurgeNotCancelled();
-                }
-                catch (InterruptedException exception) {
-                    Thread.currentThread().interrupt();
-                    throw exception;
-                }
-
-                resumePersistence = false;
-                handoffStarted = true;
-                ConfigHandler.loadDatabase();
-                handoffStarted = false;
-                resumePersistence = true;
-            }
+            completePurgeHandoff(state);
             EntitySpawnTracking.invalidateDatabaseVerification();
-
             Chat.sendGlobalMessage(player, Phrase.build(Phrase.PURGE_SUCCESS));
-            sendPurgeRows(player, removed);
+            sendPurgeRows(player, state.removed);
         }
         catch (Exception e) {
-            boolean shutdownCancelled = shutdownCancellationRequested || e instanceof InterruptedException;
-            boolean reloadRequired = false;
-            if (handoffStarted) {
-                Consumer.requireDatabaseReload();
-                ConfigHandler.databaseReachable = false;
-                reloadRequired = true;
+            handlePurgeException(player, state, e);
+        }
+        finally {
+            cleanupPurgeExecution(state);
+        }
+    }
+
+    private static boolean preparePurgeExecution(CommandSender player, PurgeFilter filter, Runnable announce, PurgeRunState state)
+            throws InterruptedException, SQLException {
+        requirePurgeNotCancelled();
+        if (Consumer.isPersistenceHalted()) {
+            Chat.sendGlobalMessage(player, Phrase.build(Phrase.DATABASE_BUSY));
+            return false;
+        }
+        var selectedPool = ConfigHandler.databaseSnapshot().write();
+        var selectedType = ConfigHandler.databaseType;
+        state.retainedPrefix = ConfigHandler.prefix;
+        state.lease = PurgeLease.acquire(selectedType, filter);
+        Consumer.OperationStartResult startResult = state.lease.result();
+        if (startResult != Consumer.OperationStartResult.STARTED) {
+            Chat.sendGlobalMessage(player, Phrase.build(purgeLeaseFailurePhrase(startResult)));
+            return false;
+        }
+        if (selectedPool != ConfigHandler.databaseSnapshot().write()
+                || selectedType != ConfigHandler.databaseType
+                || !state.retainedPrefix.equals(ConfigHandler.prefix)) {
+            Chat.sendGlobalMessage(player, Phrase.build(Phrase.DATABASE_BUSY));
+            return false;
+        }
+        activePurgeThread = Thread.currentThread();
+        state.connection = openPurgeConnectionWithRetry(!state.lease.online());
+        if (state.connection == null) {
+            Chat.sendGlobalMessage(player, Phrase.build(Phrase.DATABASE_BUSY));
+            return false;
+        }
+        requirePurgeNotCancelled();
+        announce.run();
+        return state.lease.online() || awaitConsumerPauseForExclusivePurge(player, state);
+    }
+
+    private static Phrase purgeLeaseFailurePhrase(Consumer.OperationStartResult startResult) {
+        if (startResult == Consumer.OperationStartResult.PURGE_RUNNING) {
+            return Phrase.PURGE_IN_PROGRESS;
+        }
+        if (startResult == Consumer.OperationStartResult.RELOAD_RUNNING) {
+            return Phrase.DATABASE_BUSY;
+        }
+        return startResult == Consumer.OperationStartResult.PERSISTENCE_HALTED
+                ? Phrase.DATABASE_PERSISTENCE_HALTED
+                : Phrase.ROLLBACK_IN_PROGRESS;
+    }
+
+    private static Connection openPurgeConnectionWithRetry(boolean exclusive) throws InterruptedException {
+        requirePurgeNotCancelled();
+        for (int i = 0; i <= 5; i++) {
+            requirePurgeNotCancelled();
+            Connection connection = Database.openMaintenanceConnection(exclusive);
+            if (connection != null) {
+                return connection;
             }
-            if (shutdownCancelled) {
-                Thread.currentThread().interrupt();
+            Thread.sleep(1000);
+        }
+        return null;
+    }
+
+    private static boolean awaitConsumerPauseForExclusivePurge(CommandSender player, PurgeRunState state)
+            throws InterruptedException, SQLException {
+        while (!Consumer.isPauseAcknowledged() && !Consumer.isPersistenceHalted()) {
+            requirePurgeNotCancelled();
+            if (!Consumer.isRunning()) {
+                throw new SQLException("Consumer stopped before exclusive purge");
             }
-            else {
-                if (purgeStarted) {
-                    EntitySpawnTracking.invalidateDatabaseVerification();
-                }
-                if (deletesCompleted) {
-                    Chat.sendGlobalMessage(player, Phrase.build(Phrase.PURGE_MAINTENANCE_FAILED));
-                    sendPurgeRows(player, removed);
-                }
-                else {
-                    Chat.sendGlobalMessage(player, Phrase.build(purgeStarted ? Phrase.PURGE_INCOMPLETE : Phrase.PURGE_FAILED));
-                }
-                if (reloadRequired) {
-                    Chat.sendGlobalMessage(player, Phrase.build(Phrase.RELOAD_FAILED));
-                }
+            Thread.sleep(10);
+        }
+        if (Consumer.isPersistenceHalted()) {
+            Chat.sendGlobalMessage(player, Phrase.build(Phrase.DATABASE_BUSY));
+            return false;
+        }
+        Consumer.setMaintenancePaused(true);
+        state.consumerPaused = true;
+        return true;
+    }
+
+    private static boolean executeLockedPurgeWork(CommandSender player, PurgeFilter filter, boolean optimize, PurgeRunState state)
+            throws Exception {
+        requirePurgeNotCancelled();
+        Connection connection = state.connection;
+        try (AutoCloseable boundLock = Database.bindLockConnection(connection);
+                RelationalDatabaseLock.LeaseScope leaseScope = Database.beginInProcessLeaseWork()) {
+            Integer[] lastVersion = Patch.getDatabaseVersion(connection, true);
+            boolean newVersion = VersionUtils.newVersion(lastVersion, VersionUtils.getInternalPluginVersion());
+            if (newVersion && !ConfigHandler.EDITION_BRANCH.contains("-dev")) {
+                Chat.sendGlobalMessage(player, Phrase.build(Phrase.PURGE_FAILED));
+                return false;
+            }
+            state.purgeStarted = true;
+            state.removed = executePrimaryPurgeDeletes(connection, player, filter, state.retainedPrefix, state.lease.online());
+            state.removed += executePurgeOrphanCleanup(connection, filter, optimize, state.retainedPrefix);
+            boolean pgDedupGcRan = runPostgresDedupGcIfNeeded(connection, optimize, state);
+            state.deletesCompleted = true;
+            runPurgeTableOptimization(connection, player, optimize, state.retainedPrefix, pgDedupGcRan);
+            if (leaseScope != null) {
+                leaseScope.close(connection);
+            }
+        }
+        return true;
+    }
+
+    private static long executePrimaryPurgeDeletes(Connection connection, CommandSender player, PurgeFilter filter,
+            String retainedPrefix, boolean onlinePostgresPurge) throws Exception {
+        if (onlinePostgresPurge) {
+            PostgresPurgeExecutor.PurgeSummary summary = PostgresPurgeExecutor.executeOnlinePurge(
+                    connection,
+                    ConfigHandler.databaseType,
+                    retainedPrefix,
+                    filter,
+                    PurgeCommand::requirePurgeNotCancelled);
+            return summary.rowsDeleted() + summary.rollbackStateRowsDeleted() + summary.chunksOrPartitionsDropped();
+        }
+        if (ConfigHandler.databaseType != null && ConfigHandler.databaseType.isPostgreSQL()) {
+            return PostgresPurgeExecutor.executeScopedPurge(
+                    connection,
+                    ConfigHandler.databaseType,
+                    retainedPrefix,
+                    filter,
+                    ConfigHandler.databaseTables,
+                    PurgeCommand::requirePurgeNotCancelled);
+        }
+        return deleteRelationalRows(connection, player, filter);
+    }
+
+    private static long executePurgeOrphanCleanup(Connection connection, PurgeFilter filter, boolean optimize, String retainedPrefix)
+            throws Exception {
+        long removed = 0;
+        if (optimize && ConfigHandler.databaseType != null) {
+            if (ConfigHandler.databaseType.isMySQL()) {
+                removed += sweepMySqlOrphans(connection, filter);
+            }
+            else if (ConfigHandler.databaseType.isPostgreSQL()) {
+                removed += PostgresPurgeExecutor.sweepOrphanedEntities(
+                        connection, retainedPrefix, filter, PurgeCommand::requirePurgeNotCancelled);
+            }
+        }
+        // The orphan sweep cannot select by mob/material/radius. Leave unrelated tracking
+        // records alone on a targeted purge; a subsequent retention purge can collect them.
+        if (!filter.isEventTargeted()) {
+            removed += deleteOrphanedEntityRows(connection, retainedPrefix, filter);
+        }
+        return removed;
+    }
+
+    private static boolean runPostgresDedupGcIfNeeded(Connection connection, boolean optimize, PurgeRunState state)
+            throws Exception {
+        if (!optimize || ConfigHandler.databaseType == null || !ConfigHandler.databaseType.isPostgreSQL()) {
+            return false;
+        }
+        // Only dictionary GC needs to exclude consumer transactions and invalidate their caches.
+        if (!state.consumerPaused) {
+            Consumer.lockDatabaseMaintenanceInterruptibly();
+        }
+        try {
+            state.removed += PostgresPurgeExecutor.gcOrphanedDedupMaps(
+                    connection, ConfigHandler.databaseType, state.retainedPrefix, PurgeCommand::requirePurgeNotCancelled);
+            return true;
+        }
+        finally {
+            if (!state.consumerPaused) {
+                Consumer.unlockDatabaseMaintenance();
+            }
+        }
+    }
+
+    private static void runPurgeTableOptimization(Connection connection, CommandSender player, boolean optimize,
+            String retainedPrefix, boolean pgDedupGcRan) throws Exception {
+        if (!optimize || ConfigHandler.databaseType == null) {
+            return;
+        }
+        if (ConfigHandler.databaseType.isMySQL()) {
+            optimizeMySqlTables(connection, player);
+        }
+        else if (ConfigHandler.databaseType.isPostgreSQL()) {
+            optimizePostgresTables(connection, player, retainedPrefix, pgDedupGcRan);
+        }
+    }
+
+    private static void completePurgeHandoff(PurgeRunState state) throws Exception {
+        state.connection.close();
+        state.connection = null;
+        requirePurgeNotCancelled();
+        if (state.lease.online()) {
+            return;
+        }
+        try {
+            Consumer.lockDatabaseMaintenanceInterruptibly();
+            state.maintenanceLocked = true;
+            if (!Database.awaitConnectionDrain(CONNECTION_DRAIN_TIMEOUT_MILLIS)) {
+                throw new SQLException("Timed out waiting for active database connections before purge handoff");
+            }
+            requirePurgeNotCancelled();
+        }
+        catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw exception;
+        }
+        state.resumePersistence = false;
+        state.handoffStarted = true;
+        ConfigHandler.loadDatabase();
+        state.handoffStarted = false;
+        state.resumePersistence = true;
+    }
+
+    private static void handlePurgeException(CommandSender player, PurgeRunState state, Exception e) {
+        boolean shutdownCancelled = shutdownCancellationRequested || e instanceof InterruptedException;
+        boolean reloadRequired = false;
+        if (state.handoffStarted) {
+            Consumer.requireDatabaseReload();
+            ConfigHandler.databaseReachable = false;
+            reloadRequired = true;
+        }
+        if (shutdownCancelled) {
+            Thread.currentThread().interrupt();
+            return;
+        }
+        if (state.purgeStarted) {
+            EntitySpawnTracking.invalidateDatabaseVerification();
+        }
+        if (state.deletesCompleted) {
+            Chat.sendGlobalMessage(player, Phrase.build(Phrase.PURGE_MAINTENANCE_FAILED));
+            sendPurgeRows(player, state.removed);
+        }
+        else {
+            Chat.sendGlobalMessage(player, Phrase.build(state.purgeStarted ? Phrase.PURGE_INCOMPLETE : Phrase.PURGE_FAILED));
+        }
+        if (reloadRequired) {
+            Chat.sendGlobalMessage(player, Phrase.build(Phrase.RELOAD_FAILED));
+        }
+        ErrorReporter.report(e);
+    }
+
+    private static void cleanupPurgeExecution(PurgeRunState state) {
+        if (state.connection != null) {
+            try {
+                state.connection.close();
+            }
+            catch (Exception e) {
                 ErrorReporter.report(e);
             }
         }
-        finally {
-            if (connection != null) {
-                try {
-                    connection.close();
-                }
-                catch (Exception e) {
-                    ErrorReporter.report(e);
-                }
-            }
-            if (maintenanceLocked) {
-                Consumer.unlockDatabaseMaintenance();
-            }
-            if (consumerPaused && resumePersistence && !Consumer.isPersistenceHalted()) {
-                Consumer.setMaintenancePaused(false);
-            }
-            if (lease != null) lease.close();
-            if (activePurgeThread == Thread.currentThread()) {
-                activePurgeStatement = null;
-                activePurgeThread = null;
-            }
+        if (state.maintenanceLocked) {
+            Consumer.unlockDatabaseMaintenance();
+        }
+        if (state.consumerPaused && state.resumePersistence && !Consumer.isPersistenceHalted()) {
+            Consumer.setMaintenancePaused(false);
+        }
+        if (state.lease != null) {
+            state.lease.close();
+        }
+        if (activePurgeThread == Thread.currentThread()) {
+            activePurgeStatement = null;
+            activePurgeThread = null;
         }
     }
 
@@ -922,7 +1152,7 @@ public class PurgeCommand {
     }
 
     private static void evictMySqlPurgeConnection(Connection connection, Throwable failure) {
-        var pool = ConfigHandler.hikariDataSource;
+        var pool = ConfigHandler.databaseSnapshot().write();
         if (pool != null) {
             try {
                 pool.evictConnection(connection);

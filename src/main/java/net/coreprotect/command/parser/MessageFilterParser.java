@@ -8,6 +8,8 @@ import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 
+import net.coreprotect.command.CommandArguments;
+
 public final class MessageFilterParser {
     public static final int MINIMUM_FILTER_CODE_POINTS = 3;
     /** H5: Maximum number of distinct {@code f:} message filters per command. */
@@ -21,83 +23,24 @@ public final class MessageFilterParser {
             "rows:"
     );
 
-    private static final List<String> NON_PAGINATION_VALUE_KEYS = List.of(
-            "a:",
-            "action:",
-            "b:",
-            "block:",
-            "blocks:",
-            "c:",
-            "count:",
-            "coord:",
-            "coords:",
-            "cord:",
-            "cords:",
-            "coordinate:",
-            "coordinates:",
-            "cordinate:",
-            "cordinates:",
-            "e:",
-            "exclude:",
-            "f:",
-            "filter:",
-            "i:",
-            "include:",
-            "item:",
-            "items:",
-            "location:",
-            "p:",
-            "position:",
-            "r:",
-            "radius:",
-            "t:",
-            "time:",
-            "type:",
-            "u:",
-            "user:",
-            "users:"
-    );
+    private static final List<String> VALUE_KEYS = buildValueKeys();
+    private static final List<String> NON_PAGINATION_VALUE_KEYS = buildNonPaginationValueKeys(VALUE_KEYS);
 
-    private static final List<String> VALUE_KEYS = List.of(
-            "a:",
-            "action:",
-            "b:",
-            "block:",
-            "blocks:",
-            "c:",
-            "count:",
-            "coord:",
-            "coords:",
-            "cord:",
-            "cords:",
-            "coordinate:",
-            "coordinates:",
-            "cordinate:",
-            "cordinates:",
-            "e:",
-            "exclude:",
-            "f:",
-            "filter:",
-            "i:",
-            "include:",
-            "item:",
-            "items:",
-            "limit:",
-            "location:",
-            "p:",
-            "page:",
-            "position:",
-            "r:",
-            "radius:",
-            "row:",
-            "rows:",
-            "t:",
-            "time:",
-            "type:",
-            "u:",
-            "user:",
-            "users:"
-    );
+    private static List<String> buildValueKeys() {
+        Set<String> keys = new LinkedHashSet<>(CommandArguments.valueKeys());
+        keys.add("count:");
+        return List.copyOf(keys);
+    }
+
+    private static List<String> buildNonPaginationValueKeys(List<String> allKeys) {
+        List<String> filtered = new ArrayList<>(allKeys.size());
+        for (String key : allKeys) {
+            if (!"page:".equals(key) && !PAGINATION_ROW_KEYS.contains(key)) {
+                filtered.add(key);
+            }
+        }
+        return List.copyOf(filtered);
+    }
 
     private MessageFilterParser() {
         throw new IllegalStateException("Parser class");

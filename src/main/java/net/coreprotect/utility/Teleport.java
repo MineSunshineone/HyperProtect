@@ -124,6 +124,9 @@ public class Teleport {
         return performSafeTeleport(player, location, true, ConfigHandler.isFolia, state);
     }
 
+    private record CandidateStep(int resolvedY, boolean safeBlock, boolean alert) {
+    }
+
     static CompletableFuture<?> performSafeTeleport(Player player, Location location, boolean enforceTeleport,
             boolean folia, PlayerTeleportState preCapturedState) {
         try {
@@ -132,26 +135,8 @@ public class Teleport {
             }
 
             // C3 (Folia): Never touch player.getGameMode()/isFlying() on a foreign Region thread.
-            PlayerTeleportState playerState = preCapturedState;
-            if (playerState == null) {
-                if (folia && PaperAdapter.ADAPTER != null && !PaperAdapter.ADAPTER.isOwnedByCurrentRegion(player)) {
-                    // Fail safe: treat player as vulnerable non-spectator rather than throwing cross-region access error.
-                    playerState = new PlayerTeleportState(true, false);
-                }
-                else {
-                    playerState = capturePlayerState(player);
-                }
-            }
-
-            Location targetLocation = location.clone();
-            if (enforceTeleport) {
-                if (Double.compare(targetLocation.getX(), Math.floor(targetLocation.getX())) == 0) {
-                    targetLocation.setX(targetLocation.getX() + 0.5D);
-                }
-                if (Double.compare(targetLocation.getZ(), Math.floor(targetLocation.getZ())) == 0) {
-                    targetLocation.setZ(targetLocation.getZ() + 0.5D);
-                }
-            }
+            PlayerTeleportState playerState = resolvePlayerState(player, folia, preCapturedState);
+            Location targetLocation = prepareTargetLocation(location, enforceTeleport);
             World world = targetLocation.getWorld();
             int minHeight = BukkitAdapter.ADAPTER != null ? BukkitAdapter.ADAPTER.getMinHeight(world) : world.getMinHeight();
             int maxFeetY = world.getMaxHeight() - 2;
@@ -164,79 +149,14 @@ public class Teleport {
 
             int targetY = Math.min(playerY, maxFeetY);
             int checkY = targetY > minHeight ? targetY - 1 : minHeight;
-            boolean safeBlock = false;
-            boolean alert = false;
-
-            while (!safeBlock && checkY <= maxFeetY) {
-                Block block1 = world.getBlockAt(playerX, checkY, playerZ);
-                Block block2 = world.getBlockAt(playerX, checkY + 1, playerZ);
-                Material type1 = block1.getType();
-                Material type2 = block2.getType();
-
-                if (BlockUtils.passableBlock(block1) && BlockUtils.passableBlock(block2) && !isUnsafeBlock(type1) && !isUnsafeBlock(type2)) {
-                    Block blockBelow = checkY > minHeight ? world.getBlockAt(playerX, checkY - 1, playerZ) : null;
-                    boolean needsSupport = enforceTeleport || (folia && checkY >= playerY);
-                    boolean belowHazardous = blockBelow == null
-                            || isUnsafeBlock(blockBelow.getType())
-                            || (needsSupport && BlockUtils.passableBlock(blockBelow) && !isSafeLiquid(blockBelow.getType()));
-
-                    if (belowHazardous && playerState.isVulnerable()) {
-                        // Folia stops region ticks before plugins can restore temporary blocks.
-                        if (!folia && checkY < maxFeetY) {
-                            Block blockAboveHead = world.getBlockAt(playerX, checkY + 2, playerZ);
-                            if (BlockUtils.passableBlock(blockAboveHead) && !isUnsafeBlock(blockAboveHead.getType())) {
-                                Location revertLocation = block1.getLocation();
-                                BlockData originalBlockData = block1.getBlockData().clone();
-                                long token = REVERT_SEQUENCE.incrementAndGet();
-                                REVERT_TOKENS.put(revertLocation, token);
-                                if (type1 != Material.BARRIER) {
-                                    revertBlocks.put(revertLocation, originalBlockData);
-                                    block1.setType(Material.BARRIER);
-                                }
-                                alert = true;
-                                checkY++;
-                                safeBlock = true;
-
-                                Scheduler.scheduleSyncDelayedTask(CoreProtect.getInstance(), () -> revertBlockIfUnchanged(revertLocation, token), revertLocation, 1200);
-                            }
-                        }
-                    }
-                    else {
-                        safeBlock = true;
-                    }
+            while (checkY <= maxFeetY) {
+                CandidateStep step = evaluateCandidateY(world, playerX, checkY, playerZ, playerY, minHeight, maxFeetY, enforceTeleport, folia, playerState);
+                if (step.safeBlock()) {
+                    return applySafeCandidate(player, targetLocation, step.resolvedY(), playerY, enforceTeleport, folia, step.alert());
                 }
-
-                if (!safeBlock && playerState.isSpectator()) {
-                    checkY = Math.min(checkY + 1, maxFeetY);
-                    safeBlock = true;
-                }
-
-                if (safeBlock && (checkY > playerY || enforceTeleport || alert)) {
-                    if (checkY != playerY || enforceTeleport) {
-                        double oldY = targetLocation.getY();
-                        targetLocation.setY(checkY);
-                        if (folia) {
-                            return PaperAdapter.ADAPTER.teleportAsync(player, targetLocation).whenComplete((teleported, failure) -> {
-                                if (failure != null) {
-                                    ErrorReporter.report(failure);
-                                }
-                                else if (Boolean.TRUE.equals(teleported)) {
-                                    sendTeleportSuccess(player, targetLocation, oldY, enforceTeleport);
-                                }
-                            });
-                        }
-                        else if (player.teleport(targetLocation)) {
-                            sendTeleportSuccess(player, targetLocation, oldY, enforceTeleport);
-                        }
-                    }
-                    if (alert) {
-                        Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + Color.ITALIC + "- " + Phrase.build(Phrase.DIRT_BLOCK));
-                    }
-                }
-
-                checkY++;
+                checkY = step.resolvedY() + 1;
             }
-            if (!safeBlock && enforceTeleport) {
+            if (enforceTeleport) {
                 Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.TELEPORT_UNSAFE));
             }
         }
@@ -244,6 +164,122 @@ public class Teleport {
             ErrorReporter.report(e);
         }
         return CompletableFuture.completedFuture(null);
+    }
+
+    private static PlayerTeleportState resolvePlayerState(Player player, boolean folia, PlayerTeleportState preCapturedState) {
+        if (preCapturedState != null) {
+            return preCapturedState;
+        }
+        if (folia && PaperAdapter.ADAPTER != null && !PaperAdapter.ADAPTER.isOwnedByCurrentRegion(player)) {
+            // Fail safe: treat player as vulnerable non-spectator rather than throwing cross-region access error.
+            return new PlayerTeleportState(true, false);
+        }
+        return capturePlayerState(player);
+    }
+
+    private static Location prepareTargetLocation(Location location, boolean enforceTeleport) {
+        Location targetLocation = location.clone();
+        if (enforceTeleport) {
+            if (Double.compare(targetLocation.getX(), Math.floor(targetLocation.getX())) == 0) {
+                targetLocation.setX(targetLocation.getX() + 0.5D);
+            }
+            if (Double.compare(targetLocation.getZ(), Math.floor(targetLocation.getZ())) == 0) {
+                targetLocation.setZ(targetLocation.getZ() + 0.5D);
+            }
+        }
+        return targetLocation;
+    }
+
+    private static CandidateStep evaluateCandidateY(World world, int x, int checkY, int z, int playerY,
+            int minHeight, int maxFeetY, boolean enforceTeleport, boolean folia, PlayerTeleportState playerState) {
+        Block block1 = world.getBlockAt(x, checkY, z);
+        Block block2 = world.getBlockAt(x, checkY + 1, z);
+        Material type1 = block1.getType();
+        Material type2 = block2.getType();
+
+        if (isPassableSafe(block1, type1) && isPassableSafe(block2, type2)) {
+            boolean needsSupport = enforceTeleport || (folia && checkY >= playerY);
+            if (!isBelowHazardous(world, x, checkY, z, minHeight, needsSupport) || !playerState.isVulnerable()) {
+                return new CandidateStep(checkY, true, false);
+            }
+            if (tryPlaceSafetyBarrier(world, block1, type1, x, checkY, z, maxFeetY, folia)) {
+                return new CandidateStep(checkY + 1, true, true);
+            }
+        }
+
+        if (playerState.isSpectator()) {
+            return new CandidateStep(Math.min(checkY + 1, maxFeetY), true, false);
+        }
+        return new CandidateStep(checkY, false, false);
+    }
+
+    private static boolean isPassableSafe(Block block, Material type) {
+        return BlockUtils.passableBlock(block) && !isUnsafeBlock(type);
+    }
+
+    private static boolean isBelowHazardous(World world, int x, int checkY, int z, int minHeight, boolean needsSupport) {
+        if (checkY <= minHeight) {
+            return true;
+        }
+        Block blockBelow = world.getBlockAt(x, checkY - 1, z);
+        Material belowType = blockBelow.getType();
+        if (isUnsafeBlock(belowType)) {
+            return true;
+        }
+        return needsSupport && BlockUtils.passableBlock(blockBelow) && !isSafeLiquid(belowType);
+    }
+
+    private static boolean tryPlaceSafetyBarrier(World world, Block feetBlock, Material feetType, int x, int checkY, int z, int maxFeetY, boolean folia) {
+        // Folia stops region ticks before plugins can restore temporary blocks.
+        if (folia || checkY >= maxFeetY) {
+            return false;
+        }
+        Block blockAboveHead = world.getBlockAt(x, checkY + 2, z);
+        if (!isPassableSafe(blockAboveHead, blockAboveHead.getType())) {
+            return false;
+        }
+        Location revertLocation = feetBlock.getLocation();
+        BlockData originalBlockData = feetBlock.getBlockData().clone();
+        long token = REVERT_SEQUENCE.incrementAndGet();
+        REVERT_TOKENS.put(revertLocation, token);
+        if (feetType != Material.BARRIER) {
+            revertBlocks.put(revertLocation, originalBlockData);
+            feetBlock.setType(Material.BARRIER);
+        }
+        Scheduler.scheduleSyncDelayedTask(CoreProtect.getInstance(), () -> revertBlockIfUnchanged(revertLocation, token), revertLocation, 1200);
+        return true;
+    }
+
+    private static CompletableFuture<?> applySafeCandidate(Player player, Location targetLocation, int resolvedY,
+            int playerY, boolean enforceTeleport, boolean folia, boolean alert) {
+        if (resolvedY <= playerY && !enforceTeleport && !alert) {
+            return CompletableFuture.completedFuture(null);
+        }
+        if (resolvedY != playerY || enforceTeleport) {
+            double oldY = targetLocation.getY();
+            targetLocation.setY(resolvedY);
+            if (folia) {
+                return teleportFoliaAsync(player, targetLocation, oldY, enforceTeleport);
+            }
+            if (player.teleport(targetLocation)) {
+                sendTeleportSuccess(player, targetLocation, oldY, enforceTeleport);
+            }
+        }
+        if (alert) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + Color.ITALIC + "- " + Phrase.build(Phrase.DIRT_BLOCK));
+        }
+        return CompletableFuture.completedFuture(null);
+    }
+
+    private static CompletableFuture<?> teleportFoliaAsync(Player player, Location targetLocation, double oldY, boolean enforceTeleport) {
+        return PaperAdapter.ADAPTER.teleportAsync(player, targetLocation).whenComplete((teleported, failure) -> {
+            if (failure != null) {
+                ErrorReporter.report(failure);
+            }
+            else if (Boolean.TRUE.equals(teleported)) {
+                sendTeleportSuccess(player, targetLocation, oldY, enforceTeleport);
+            }
+        });
     }
 
     private static void sendTeleportSuccess(Player player, Location destination, double oldY, boolean enforceTeleport) {

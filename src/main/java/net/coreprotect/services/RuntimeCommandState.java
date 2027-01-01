@@ -1,6 +1,7 @@
 package net.coreprotect.services;
 
 import net.coreprotect.command.CommandThrottle;
+import net.coreprotect.command.DatabaseCommand;
 import net.coreprotect.command.InspectorIndicators;
 import net.coreprotect.command.lookup.LookupPageCache;
 import net.coreprotect.config.CommandSessions;
@@ -10,6 +11,7 @@ import top.minesunshineone.hyperprotect.status.StorageStatusCache;
 
 /** One set of transient caches and admission tokens per runtime, never shared by successive plugin instances. */
 public final class RuntimeCommandState {
+    private final DatabaseCommand databaseCommand = new DatabaseCommand();
     private final InspectorIndicators indicators = new InspectorIndicators();
     private final CommandSessions sessions = new CommandSessions();
     private final LookupPageCache lookupPages = new LookupPageCache();
@@ -19,6 +21,7 @@ public final class RuntimeCommandState {
 
     RuntimeCommandState() {}
 
+    public DatabaseCommand databaseCommand() { return databaseCommand; }
     public InspectorIndicators indicators() { return indicators; }
     public CommandSessions sessions() { return sessions; }
     public LookupPageCache lookupPages() { return lookupPages; }

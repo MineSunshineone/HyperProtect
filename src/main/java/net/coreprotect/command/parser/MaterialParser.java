@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import org.bukkit.Material;
@@ -80,88 +81,9 @@ public class MaterialParser {
      */
     public static List<Object> parseRestricted(CommandSender player, String[] inputArguments, List<Integer> argAction) {
         Set<Object> restrictedSet = new LinkedHashSet<>();
-        int explicitTokens = 0;
-        int next = 0;
-        String activePrefix = null;
-        boolean hasResolvedItem = false;
-
-        for (int index = 1; index < inputArguments.length; index++) {
-            String argument = ParserUtils.normalize(inputArguments[index]);
-
-            if (ParserUtils.equalsAny(argument, INCLUDE_PREFIXES)) {
-                if (activePrefix != null && !hasResolvedItem) {
-                    rejectTarget(player, activePrefix);
-                    return null;
-                }
-                activePrefix = argument;
-                hasResolvedItem = false;
-                next = 4;
-                continue;
-            }
-
-            String stripped = stripIncludePrefix(argument);
-            boolean startsParameter = argument.indexOf(':') >= 0 && MessageFilterParser.isLookupTerminator(argument);
-            if (activePrefix != null && !hasResolvedItem && (startsParameter || stripped != null)) {
-                rejectTarget(player, activePrefix);
-                return null;
-            }
-            if (stripped == null && next == 4 && startsParameter) {
-                activePrefix = null;
-                hasResolvedItem = false;
-                next = 0;
-                continue;
-            }
-            if (next == 4 || stripped != null) {
-                if (stripped != null) {
-                    activePrefix = argument.substring(0, argument.length() - stripped.length());
-                    hasResolvedItem = false;
-                }
-                String spec = (stripped != null) ? stripped : argument;
-                if (spec.contains(",")) {
-                    for (String part : spec.split(",")) {
-                        String candidate = part.trim();
-                        if (!candidate.isEmpty()) {
-                            if (++explicitTokens > MAX_MATERIALS) {
-                                rejectTarget(player, candidate);
-                                return null;
-                            }
-                            if (!addRestrictedTarget(player, candidate, argAction, restrictedSet)) {
-                                return null;
-                            }
-                            hasResolvedItem = true;
-                        }
-                    }
-                    next = spec.endsWith(",") ? 4 : 0;
-                }
-                else {
-                    if (spec.isEmpty() && activePrefix != null && !hasResolvedItem) {
-                        rejectTarget(player, activePrefix);
-                        return null;
-                    }
-                    if (++explicitTokens > MAX_MATERIALS) {
-                        rejectTarget(player, spec);
-                        return null;
-                    }
-                    if (!addRestrictedTarget(player, spec, argAction, restrictedSet)) {
-                        return null;
-                    }
-                    hasResolvedItem = true;
-                    next = 0;
-                }
-                if (next == 0) {
-                    activePrefix = null;
-                    hasResolvedItem = false;
-                }
-            }
-            else {
-                next = 0;
-            }
-        }
-        if (activePrefix != null && !hasResolvedItem) {
-            rejectTarget(player, activePrefix);
-            return null;
-        }
-        return new ArrayList<>(restrictedSet);
+        boolean valid = scanMaterialArguments(player, inputArguments, INCLUDE_PREFIXES,
+                candidate -> addRestrictedTarget(player, candidate, argAction, restrictedSet));
+        return valid ? new ArrayList<>(restrictedSet) : null;
     }
 
     /**
@@ -177,88 +99,126 @@ public class MaterialParser {
      */
     public static Map<Object, Boolean> parseExcluded(CommandSender player, String[] inputArguments, List<Integer> argAction) {
         Map<Object, Boolean> excluded = new LinkedHashMap<>();
-        int explicitTokens = 0;
-        int next = 0;
-        String activePrefix = null;
-        boolean hasCandidate = false;
+        boolean valid = scanMaterialArguments(player, inputArguments, EXCLUDE_PREFIXES,
+                candidate -> addExcludedTarget(player, candidate, argAction, excluded));
+        return valid ? excluded : null;
+    }
 
+    private static final class MaterialScanState {
+
+        private int explicitTokens;
+        private boolean expectingValue;
+        private String activePrefix;
+        private boolean hasCandidate;
+
+        private boolean hasDanglingPrefix() {
+            return activePrefix != null && !hasCandidate;
+        }
+
+        private void beginPrefix(String prefix) {
+            activePrefix = prefix;
+            hasCandidate = false;
+            expectingValue = true;
+        }
+
+        private void reset() {
+            activePrefix = null;
+            hasCandidate = false;
+            expectingValue = false;
+        }
+    }
+
+    private static boolean scanMaterialArguments(CommandSender player, String[] inputArguments, String[] prefixes, Predicate<String> targetConsumer) {
+        MaterialScanState state = new MaterialScanState();
         for (int index = 1; index < inputArguments.length; index++) {
             String argument = ParserUtils.normalize(inputArguments[index]);
-
-            if (ParserUtils.equalsAny(argument, EXCLUDE_PREFIXES)) {
-                if (activePrefix != null && !hasCandidate) {
-                    rejectTarget(player, activePrefix);
-                    return null;
-                }
-                activePrefix = argument;
-                hasCandidate = false;
-                next = 5;
-                continue;
-            }
-
-            String stripped = stripExcludePrefix(argument);
-            boolean startsParameter = argument.indexOf(':') >= 0 && MessageFilterParser.isLookupTerminator(argument);
-            if (activePrefix != null && !hasCandidate && (startsParameter || stripped != null)) {
-                rejectTarget(player, activePrefix);
-                return null;
-            }
-            if (stripped == null && next == 5 && startsParameter) {
-                activePrefix = null;
-                hasCandidate = false;
-                next = 0;
-                continue;
-            }
-            if (next == 5 || stripped != null) {
-                if (stripped != null) {
-                    activePrefix = argument.substring(0, argument.length() - stripped.length());
-                    hasCandidate = false;
-                }
-                String spec = (stripped != null) ? stripped : argument;
-                if (spec.contains(",")) {
-                    for (String part : spec.split(",")) {
-                        String candidate = part.trim();
-                        if (!candidate.isEmpty()) {
-                            if (++explicitTokens > MAX_MATERIALS) {
-                                rejectTarget(player, candidate);
-                                return null;
-                            }
-                            if (!addExcludedTarget(player, candidate, argAction, excluded)) {
-                                return null;
-                            }
-                            hasCandidate = true;
-                        }
-                    }
-                    next = spec.endsWith(",") ? 5 : 0;
-                }
-                else {
-                    if (spec.isEmpty() && activePrefix != null && !hasCandidate) {
-                        rejectTarget(player, activePrefix);
-                        return null;
-                    }
-                    if (++explicitTokens > MAX_MATERIALS) {
-                        rejectTarget(player, spec);
-                        return null;
-                    }
-                    if (!addExcludedTarget(player, spec, argAction, excluded)) {
-                        return null;
-                    }
-                    hasCandidate = true;
-                    next = 0;
-                }
-                if (next == 0) {
-                    activePrefix = null;
-                    hasCandidate = false;
-                }
-            }
-            else {
-                next = 0;
+            if (!processMaterialArgument(player, argument, prefixes, state, targetConsumer)) {
+                return false;
             }
         }
-        if (activePrefix != null && !hasCandidate) {
-            rejectTarget(player, activePrefix);
-            return null;
+        if (state.hasDanglingPrefix()) {
+            return rejectTarget(player, state.activePrefix);
         }
-        return excluded;
+        return true;
+    }
+
+    private static boolean processMaterialArgument(CommandSender player, String argument, String[] prefixes, MaterialScanState state, Predicate<String> targetConsumer) {
+        if (ParserUtils.equalsAny(argument, prefixes)) {
+            if (state.hasDanglingPrefix()) {
+                return rejectTarget(player, state.activePrefix);
+            }
+            state.beginPrefix(argument);
+            return true;
+        }
+
+        String stripped = ParserUtils.stripPrefix(argument, prefixes);
+        boolean startsParameter = isParameterTerminator(argument);
+        if (state.hasDanglingPrefix() && (startsParameter || stripped != null)) {
+            return rejectTarget(player, state.activePrefix);
+        }
+        if (stripped == null && state.expectingValue && startsParameter) {
+            state.reset();
+            return true;
+        }
+        if (!state.expectingValue && stripped == null) {
+            return true;
+        }
+        return consumeMaterialSpec(player, argument, stripped, state, targetConsumer);
+    }
+
+    private static boolean isParameterTerminator(String argument) {
+        return argument.indexOf(':') >= 0 && MessageFilterParser.isLookupTerminator(argument);
+    }
+
+    private static boolean consumeMaterialSpec(CommandSender player, String argument, String stripped, MaterialScanState state, Predicate<String> targetConsumer) {
+        if (stripped != null) {
+            state.activePrefix = argument.substring(0, argument.length() - stripped.length());
+            state.hasCandidate = false;
+        }
+        String spec = stripped != null ? stripped : argument;
+        boolean ok = spec.contains(",")
+                ? consumeCommaSeparatedSpec(player, spec, state, targetConsumer)
+                : consumeSingleSpec(player, spec, state, targetConsumer);
+        if (!ok) {
+            return false;
+        }
+        if (!state.expectingValue) {
+            state.reset();
+        }
+        return true;
+    }
+
+    private static boolean consumeCommaSeparatedSpec(CommandSender player, String spec, MaterialScanState state, Predicate<String> targetConsumer) {
+        for (String part : spec.split(",")) {
+            String candidate = part.trim();
+            if (!candidate.isEmpty() && !consumeCandidateToken(player, candidate, state, targetConsumer)) {
+                return false;
+            }
+        }
+        state.expectingValue = spec.endsWith(",");
+        return true;
+    }
+
+    private static boolean consumeSingleSpec(CommandSender player, String spec, MaterialScanState state, Predicate<String> targetConsumer) {
+        if (spec.isEmpty() && state.hasDanglingPrefix()) {
+            return rejectTarget(player, state.activePrefix);
+        }
+        if (!consumeCandidateToken(player, spec, state, targetConsumer)) {
+            return false;
+        }
+        state.expectingValue = false;
+        return true;
+    }
+
+    private static boolean consumeCandidateToken(CommandSender player, String candidate, MaterialScanState state, Predicate<String> targetConsumer) {
+        if (++state.explicitTokens > MAX_MATERIALS) {
+            return rejectTarget(player, candidate);
+        }
+        if (!targetConsumer.test(candidate)) {
+            return false;
+        }
+        state.hasCandidate = true;
+        return true;
     }
 
     private static boolean addRestrictedTarget(CommandSender player, String token, List<Integer> argAction, Set<Object> restricted) {
@@ -313,12 +273,11 @@ public class MaterialParser {
     }
 
     private static Object resolveTarget(String token, List<Integer> argAction) {
-        token = normalizeDefaultNamespace(token);
-        String materialToken = LocalizedNames.resolveMaterialAlias(token);
-        String entityToken = LocalizedNames.resolveEntityAlias(token);
-        boolean materialAction = argAction != null && (argAction.contains(LookupActions.CONTAINER) || argAction.contains(LookupActions.ITEM));
-        boolean entityAction = argAction != null && !argAction.isEmpty()
-                && argAction.stream().allMatch(action -> action == LookupActions.ENTITY_KILL || action == LookupActions.ENTITY_SPAWN);
+        String normalizedToken = normalizeDefaultNamespace(token);
+        String materialToken = LocalizedNames.resolveMaterialAlias(normalizedToken);
+        String entityToken = LocalizedNames.resolveEntityAlias(normalizedToken);
+        boolean materialAction = isMaterialAction(argAction);
+        boolean entityAction = isEntityOnlyAction(argAction);
         if (entityAction) {
             EntityType entityType = EntityUtils.getEntityType(entityToken);
             if (entityType != null) {
@@ -326,7 +285,7 @@ public class MaterialParser {
             }
         }
         Material material = MaterialUtils.getType(materialToken);
-        if (material != null && (materialAction || isBlockLoggedMaterial(material) || material.isBlock())) {
+        if (isSelectableMaterial(material, materialAction)) {
             return material;
         }
         if (!materialAction && !entityAction && BlockTypeUtils.hasBlockType(materialToken)) {
@@ -336,10 +295,20 @@ public class MaterialParser {
             return materialToken.trim().toLowerCase(Locale.ROOT);
         }
         EntityType entityType = EntityUtils.getEntityType(entityToken);
-        if (entityType != null) {
-            return entityType;
-        }
-        return material;
+        return entityType != null ? entityType : material;
+    }
+
+    private static boolean isMaterialAction(List<Integer> argAction) {
+        return argAction != null && (argAction.contains(LookupActions.CONTAINER) || argAction.contains(LookupActions.ITEM));
+    }
+
+    private static boolean isEntityOnlyAction(List<Integer> argAction) {
+        return argAction != null && !argAction.isEmpty()
+                && argAction.stream().allMatch(action -> action == LookupActions.ENTITY_KILL || action == LookupActions.ENTITY_SPAWN);
+    }
+
+    private static boolean isSelectableMaterial(Material material, boolean materialAction) {
+        return material != null && (materialAction || isBlockLoggedMaterial(material) || material.isBlock());
     }
 
     private static boolean isBlockLoggedMaterial(Material material) {

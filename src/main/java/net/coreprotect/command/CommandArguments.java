@@ -150,88 +150,110 @@ public final class CommandArguments {
             if (normalized.isEmpty()) {
                 continue;
             }
-            if (continuation == KeyContinuation.LIST) {
-                if (!startsWithKey(normalized, VALUE_KEYS)) {
-                    continuation = normalized.endsWith(",") ? KeyContinuation.LIST : KeyContinuation.NONE;
-                    continue;
-                }
-                continuation = KeyContinuation.NONE;
+            KeyContinuation consumed = tryConsumeContinuation(continuation, normalized);
+            if (consumed != null) {
+                continuation = consumed;
+                continue;
             }
-            else if (continuation == KeyContinuation.USER) {
-                if (!isLookupTerminator(normalized)) {
-                    continuation = normalized.endsWith(",") ? KeyContinuation.USER : KeyContinuation.NONE;
-                    continue;
-                }
-                continuation = KeyContinuation.NONE;
-            }
-            else if (continuation == KeyContinuation.SINGLE_RADIUS) {
-                continuation = KeyContinuation.NONE;
-                if (!startsWithKey(normalized, VALUE_KEYS) && (normalized.indexOf(':') < 0 || normalized.startsWith("#"))) {
-                    continue;
-                }
-            }
-            else if (continuation == KeyContinuation.SINGLE_PAGE) {
-                continuation = KeyContinuation.NONE;
-                if (!startsWithKey(normalized, VALUE_KEYS) && (normalized.indexOf(':') < 0 || isPageRowsPair(normalized))) {
-                    continue;
-                }
-            }
-            else if (continuation == KeyContinuation.SINGLE) {
-                continuation = KeyContinuation.NONE;
-                if (!startsWithKey(normalized, VALUE_KEYS) && normalized.indexOf(':') < 0) {
-                    continue;
-                }
-            }
-
+            continuation = KeyContinuation.NONE;
             if (normalized.indexOf(':') < 0) {
                 continue;
             }
-
-            String matchedPrefix = findMatchingPrefix(normalized, USER_KEYS);
-            if (matchedPrefix != null) {
-                String value = normalized.substring(matchedPrefix.length());
-                if (value.isEmpty() || value.endsWith(",")) {
-                    continuation = KeyContinuation.USER;
-                }
-                continue;
+            KeyContinuation matched = matchKnownKeyArgument(normalized, allowMessageFilter, allowPaginationKeys);
+            if (matched == null) {
+                return raw.trim();
             }
-
-            matchedPrefix = findMatchingPrefix(normalized, LIST_KEYS);
-            if (matchedPrefix != null) {
-                String value = normalized.substring(matchedPrefix.length());
-                if (value.isEmpty() || value.endsWith(",")) {
-                    continuation = KeyContinuation.LIST;
-                }
-                continue;
-            }
-
-            matchedPrefix = findMatchingPrefix(normalized, SINGLE_KEYS);
-            if (matchedPrefix != null) {
-                if (normalized.length() == matchedPrefix.length()) {
-                    continuation = (matchedPrefix.equals("r:") || matchedPrefix.equals("radius:"))
-                            ? KeyContinuation.SINGLE_RADIUS
-                            : KeyContinuation.SINGLE;
-                }
-                continue;
-            }
-
-            if (allowMessageFilter && findMatchingPrefix(normalized, FILTER_KEYS) != null) {
-                continue;
-            }
-
-            if (allowPaginationKeys) {
-                matchedPrefix = findMatchingPrefix(normalized, PAGINATION_KEYS);
-                if (matchedPrefix != null) {
-                    if (normalized.length() == matchedPrefix.length()) {
-                        continuation = "page:".equals(matchedPrefix) ? KeyContinuation.SINGLE_PAGE : KeyContinuation.SINGLE;
-                    }
-                    continue;
-                }
-            }
-
-            return raw.trim();
+            continuation = matched;
         }
         return null;
+    }
+
+    private static KeyContinuation tryConsumeContinuation(KeyContinuation continuation, String normalized) {
+        switch (continuation) {
+            case LIST:
+                if (!startsWithKey(normalized, VALUE_KEYS)) {
+                    return normalized.endsWith(",") ? KeyContinuation.LIST : KeyContinuation.NONE;
+                }
+                return null;
+            case USER:
+                if (!isLookupTerminator(normalized)) {
+                    return normalized.endsWith(",") ? KeyContinuation.USER : KeyContinuation.NONE;
+                }
+                return null;
+            case SINGLE_RADIUS:
+            case SINGLE_PAGE:
+            case SINGLE:
+                return consumeSingleValue(continuation, normalized) ? KeyContinuation.NONE : null;
+            default:
+                return null;
+        }
+    }
+
+    private static boolean consumeSingleValue(KeyContinuation continuation, String normalized) {
+        if (startsWithKey(normalized, VALUE_KEYS)) {
+            return false;
+        }
+        if (normalized.indexOf(':') < 0) {
+            return true;
+        }
+        if (continuation == KeyContinuation.SINGLE_RADIUS) {
+            return normalized.startsWith("#");
+        }
+        return continuation == KeyContinuation.SINGLE_PAGE && isPageRowsPair(normalized);
+    }
+
+    private static KeyContinuation matchKnownKeyArgument(String normalized, boolean allowMessageFilter, boolean allowPaginationKeys) {
+        KeyContinuation listOrUser = matchListOrUserKey(normalized);
+        if (listOrUser != null) {
+            return listOrUser;
+        }
+        String singlePrefix = findMatchingPrefix(normalized, SINGLE_KEYS);
+        if (singlePrefix != null) {
+            return resolveSingleKeyContinuation(normalized, singlePrefix);
+        }
+        if (allowMessageFilter && startsWithKey(normalized, FILTER_KEYS)) {
+            return KeyContinuation.NONE;
+        }
+        if (allowPaginationKeys) {
+            String pagePrefix = findMatchingPrefix(normalized, PAGINATION_KEYS);
+            if (pagePrefix != null) {
+                return resolvePaginationContinuation(normalized, pagePrefix);
+            }
+        }
+        return null;
+    }
+
+    private static KeyContinuation matchListOrUserKey(String normalized) {
+        String userPrefix = findMatchingPrefix(normalized, USER_KEYS);
+        if (userPrefix != null) {
+            return resolveMultiValueContinuation(normalized, userPrefix, KeyContinuation.USER);
+        }
+        String listPrefix = findMatchingPrefix(normalized, LIST_KEYS);
+        if (listPrefix != null) {
+            return resolveMultiValueContinuation(normalized, listPrefix, KeyContinuation.LIST);
+        }
+        return null;
+    }
+
+    private static KeyContinuation resolveMultiValueContinuation(String normalized, String prefix, KeyContinuation continuationType) {
+        String value = normalized.substring(prefix.length());
+        return (value.isEmpty() || value.endsWith(",")) ? continuationType : KeyContinuation.NONE;
+    }
+
+    private static KeyContinuation resolveSingleKeyContinuation(String normalized, String matchedPrefix) {
+        if (normalized.length() != matchedPrefix.length()) {
+            return KeyContinuation.NONE;
+        }
+        return ("r:".equals(matchedPrefix) || "radius:".equals(matchedPrefix))
+                ? KeyContinuation.SINGLE_RADIUS
+                : KeyContinuation.SINGLE;
+    }
+
+    private static KeyContinuation resolvePaginationContinuation(String normalized, String matchedPrefix) {
+        if (normalized.length() != matchedPrefix.length()) {
+            return KeyContinuation.NONE;
+        }
+        return "page:".equals(matchedPrefix) ? KeyContinuation.SINGLE_PAGE : KeyContinuation.SINGLE;
     }
 
     private static boolean isPageRowsPair(String normalized) {

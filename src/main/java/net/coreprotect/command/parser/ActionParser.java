@@ -1,7 +1,10 @@
 package net.coreprotect.command.parser;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import net.coreprotect.config.Config;
 import net.coreprotect.model.action.EntityActionFilter;
@@ -18,6 +21,11 @@ public class ActionParser {
             "action:",
             "a:"
     };
+
+    private static final Map<String, ActionMapping> ACTION_MAPPINGS = buildActionMappings();
+
+    private record ActionMapping(List<Integer> actions, EntityActionFilter filter) {
+    }
 
     /**
      * Parse page from command arguments
@@ -58,61 +66,81 @@ public class ActionParser {
     }
 
     public static ParseResult parseActions(String[] inputArguments, boolean allowMultiple) {
-        List<Integer> result = new ArrayList<>();
-        EntityActionFilter entityActionFilter = EntityActionFilter.DEFAULT;
-        int next = 0;
+        ParseResult current = new ParseResult(new ArrayList<>(), EntityActionFilter.DEFAULT);
+        boolean expectingValue = false;
 
         for (int index = 1; index < inputArguments.length; index++) {
             String argument = ParserUtils.normalize(inputArguments[index]);
-
-            if (next == 1 && MessageFilterParser.isLookupTerminator(argument)) {
+            if (expectingValue && MessageFilterParser.isLookupTerminator(argument)) {
                 return invalidAction();
             }
             if (ParserUtils.equalsAny(argument, ACTION_PREFIXES)) {
-                next = 1;
+                expectingValue = true;
                 continue;
             }
 
-            String stripped = ParserUtils.stripPrefix(argument, ACTION_PREFIXES);
-            if (next == 1 || stripped != null) {
-                String actionSpec = (stripped != null) ? stripped : argument;
-                result.clear();
-                entityActionFilter = EntityActionFilter.NONE;
-                if (actionSpec.startsWith("#")) {
-                    actionSpec = actionSpec.substring(1);
+            String actionSpec = resolveActionSpec(argument, expectingValue);
+            expectingValue = false;
+            if (actionSpec != null) {
+                current = parseActionSpec(actionSpec, allowMultiple);
+                if (current.getActions().contains(-1)) {
+                    return current;
                 }
-                if (allowMultiple && actionSpec.contains(",")) {
-                    for (String action : actionSpec.split(",", -1)) {
-                        if (!action.isEmpty()) {
-                            ParseResult parsedAction = parseActions(new String[] { "lookup", "a:" + action }, false);
-                            List<Integer> selectedActions = parsedAction.getActions();
-                            if (selectedActions.contains(-1)) {
-                                return invalidAction();
-                            }
-                            if (!result.isEmpty() && lookupFamily(result.get(0)) != lookupFamily(selectedActions.get(0))) {
-                                return new ParseResult(List.of(-1), EntityActionFilter.NONE, action);
-                            }
-                            result.addAll(selectedActions);
-                            entityActionFilter = entityActionFilter.merge(parsedAction.getEntityActionFilter());
-                        }
-                    }
-                    if (result.isEmpty()) {
-                        return invalidAction();
-                    }
-                    next = 0;
-                    continue;
-                }
-                entityActionFilter = applySingleAction(actionSpec, result);
-                if (result.contains(-1)) {
-                    return invalidAction();
-                }
-                next = 0;
-            }
-            else {
-                next = 0;
             }
         }
-        return next == 1 ? invalidAction() : new ParseResult(result, entityActionFilter);
+        return expectingValue ? invalidAction() : current;
+    }
+
+    private static String resolveActionSpec(String argument, boolean expectingValue) {
+        String stripped = ParserUtils.stripPrefix(argument, ACTION_PREFIXES);
+        if (stripped != null) {
+            return stripped;
+        }
+        return expectingValue ? argument : null;
+    }
+
+    private static ParseResult parseActionSpec(String rawSpec, boolean allowMultiple) {
+        String actionSpec = rawSpec.startsWith("#") ? rawSpec.substring(1) : rawSpec;
+        if (allowMultiple && actionSpec.contains(",")) {
+            return parseMultipleActions(actionSpec);
+        }
+        return parseSingleAction(actionSpec);
+    }
+
+    private static ParseResult parseSingleAction(String actionSpec) {
+        List<Integer> result = new ArrayList<>();
+        EntityActionFilter filter = applySingleAction(actionSpec, result);
+        return result.contains(-1) ? invalidAction() : new ParseResult(result, filter);
+    }
+
+    private static ParseResult parseMultipleActions(String actionSpec) {
+        List<Integer> result = new ArrayList<>();
+        EntityActionFilter entityActionFilter = EntityActionFilter.NONE;
+        for (String action : actionSpec.split(",", -1)) {
+            if (action.isEmpty()) {
+                continue;
+            }
+            ParseResult parsedAction = parseSubActionToken(action);
+            List<Integer> selectedActions = parsedAction.getActions();
+            if (selectedActions.contains(-1)) {
+                return invalidAction();
+            }
+            if (!result.isEmpty() && lookupFamily(result.get(0)) != lookupFamily(selectedActions.get(0))) {
+                return new ParseResult(List.of(-1), EntityActionFilter.NONE, action);
+            }
+            result.addAll(selectedActions);
+            entityActionFilter = entityActionFilter.merge(parsedAction.getEntityActionFilter());
+        }
+        return result.isEmpty() ? invalidAction() : new ParseResult(result, entityActionFilter);
+    }
+
+    private static ParseResult parseSubActionToken(String token) {
+        String normalized = ParserUtils.stripPrefix(ParserUtils.normalize("a:" + token), ACTION_PREFIXES);
+        if (normalized == null || normalized.isEmpty()) {
+            return invalidAction();
+        }
+        String cleanToken = normalized.startsWith("#") ? normalized.substring(1) : normalized;
+        return parseSingleAction(cleanToken);
     }
 
     private static ParseResult invalidAction() {
@@ -136,117 +164,83 @@ public class ActionParser {
     }
 
     private static EntityActionFilter applySingleAction(String argument, List<Integer> result) {
-        if (argument.equals("broke") || argument.equals("break") || argument.equals("remove") || argument.equals("destroy") || argument.equals("block-break") || argument.equals("block-remove") || argument.equals("-block") || argument.equals("-blocks") || argument.equals("block-")
-                || argument.equals("破坏") || argument.equals("-方块") || argument.equals("破坏方块")) {
-            result.add(LookupActions.BLOCK_BREAK);
-            return EntityActionFilter.ALIASED;
-        }
-        if (argument.equals("placed") || argument.equals("place") || argument.equals("block-place") || argument.equals("+block") || argument.equals("+blocks") || argument.equals("block+")
-                || argument.equals("放置") || argument.equals("+方块") || argument.equals("放置方块")) {
-            result.add(LookupActions.BLOCK_PLACE);
-            return EntityActionFilter.ALIASED;
-        }
-        if (argument.equals("block") || argument.equals("blocks") || argument.equals("block-change") || argument.equals("change") || argument.equals("changes")
-                || argument.equals("方块")) {
-            result.add(LookupActions.BLOCK_BREAK);
-            result.add(LookupActions.BLOCK_PLACE);
-            return EntityActionFilter.ALIASED;
-        }
-        if (argument.equals("click") || argument.equals("clicks") || argument.equals("interact") || argument.equals("interaction") || argument.equals("player-interact") || argument.equals("player-interaction") || argument.equals("player-click")
-                || argument.equals("交互") || argument.equals("点击")) {
-            result.add(LookupActions.INTERACTION);
-        }
-        else if (argument.equals("death") || argument.equals("deaths") || argument.equals("entity-death") || argument.equals("entity-deaths") || argument.equals("kill") || argument.equals("kills") || argument.equals("entity-kill") || argument.equals("entity-kills")
-                || argument.equals("击杀") || argument.equals("杀死") || argument.equals("死亡")) {
-            result.add(LookupActions.ENTITY_KILL);
-        }
-        else if (argument.equals("spawn") || argument.equals("spawns") || argument.equals("entity-spawn") || argument.equals("entity-spawns")
-                || argument.equals("生成")) {
-            result.add(LookupActions.ENTITY_SPAWN);
-            return EntityActionFilter.SPAWNED;
-        }
-        else if (argument.equals("实体")) {
-            result.add(LookupActions.ENTITY_KILL);
-            result.add(LookupActions.ENTITY_SPAWN);
-            return EntityActionFilter.SPAWNED;
-        }
-        else if (argument.equals("container") || argument.equals("container-change") || argument.equals("containers") || argument.equals("chest") || argument.equals("transaction") || argument.equals("transactions")
-                || argument.equals("容器") || argument.equals("箱子")) {
-            result.add(LookupActions.CONTAINER);
-        }
-        else if (argument.equals("-container") || argument.equals("container-") || argument.equals("remove-container")
-                || argument.equals("取出") || argument.equals("拿取") || argument.equals("-容器")) {
-            result.add(LookupActions.CONTAINER);
-            result.add(ItemTransactionActions.REMOVE);
-        }
-        else if (argument.equals("+container") || argument.equals("container+") || argument.equals("container-add") || argument.equals("add-container")
-                || argument.equals("存入") || argument.equals("放入") || argument.equals("+容器")) {
-            result.add(LookupActions.CONTAINER);
-            result.add(ItemTransactionActions.ADD);
-        }
-        else if (argument.equals("chat") || argument.equals("chats") || argument.equals("message") || argument.equals("messages")
-                || argument.equals("聊天") || argument.equals("消息")) {
-            result.add(LookupActions.CHAT);
-        }
-        else if (argument.equals("command") || argument.equals("commands")
-                || argument.equals("指令") || argument.equals("命令")) {
-            result.add(LookupActions.COMMAND);
-        }
-        else if (argument.equals("logins") || argument.equals("login") || argument.equals("+session") || argument.equals("+sessions") || argument.equals("session+") || argument.equals("+connection") || argument.equals("connection+")
-                || argument.equals("登录") || argument.equals("上线") || argument.equals("+会话")) {
-            result.add(LookupActions.SESSION);
-            result.add(SessionActions.LOGIN);
-        }
-        else if (argument.equals("logout") || argument.equals("logouts") || argument.equals("-session") || argument.equals("-sessions") || argument.equals("session-") || argument.equals("-connection") || argument.equals("connection-")
-                || argument.equals("登出") || argument.equals("退出") || argument.equals("下线") || argument.equals("-会话")) {
-            result.add(LookupActions.SESSION);
-            result.add(SessionActions.LOGOUT);
-        }
-        else if (argument.equals("session") || argument.equals("sessions") || argument.equals("connection") || argument.equals("connections")
-                || argument.equals("会话") || argument.equals("上下线")) {
-            result.add(LookupActions.SESSION);
-        }
-        else if (argument.equals("username") || argument.equals("usernames") || argument.equals("user") || argument.equals("users") || argument.equals("name") || argument.equals("names") || argument.equals("uuid") || argument.equals("uuids") || argument.equals("username-change") || argument.equals("username-changes") || argument.equals("name-change") || argument.equals("name-changes")
-                || argument.equals("改名") || argument.equals("用户名")) {
-            result.add(LookupActions.USERNAME);
-        }
-        else if (argument.equals("sign") || argument.equals("signs")
-                || argument.equals("牌子") || argument.equals("告示牌")) {
-            result.add(LookupActions.SIGN);
-        }
-        else if (argument.equals("inv") || argument.equals("inventory") || argument.equals("inventories")
-                || argument.equals("背包") || argument.equals("物品栏")) {
-            result.add(LookupActions.CONTAINER);
-            result.add(LookupActions.ITEM);
-        }
-        else if (argument.equals("-inv") || argument.equals("inv-") || argument.equals("-inventory") || argument.equals("inventory-") || argument.equals("-inventories")) {
-            result.add(LookupActions.CONTAINER);
-            result.add(LookupActions.ITEM);
-            result.add(ItemTransactionActions.ADD);
-        }
-        else if (argument.equals("+inv") || argument.equals("inv+") || argument.equals("+inventory") || argument.equals("inventory+") || argument.equals("+inventories")) {
-            result.add(LookupActions.CONTAINER);
-            result.add(LookupActions.ITEM);
-            result.add(ItemTransactionActions.REMOVE);
-        }
-        else if (argument.equals("item") || argument.equals("items")
-                || argument.equals("物品")) {
-            result.add(LookupActions.ITEM);
-        }
-        else if (argument.equals("-item") || argument.equals("item-") || argument.equals("-items") || argument.equals("items-") || argument.equals("drop") || argument.equals("drops") || argument.equals("deposit") || argument.equals("deposits") || argument.equals("deposited")
-                || argument.equals("丢弃") || argument.equals("扔出") || argument.equals("-物品")) {
-            result.add(LookupActions.ITEM);
-            result.add(ItemTransactionActions.REMOVE);
-        }
-        else if (argument.equals("+item") || argument.equals("item+") || argument.equals("+items") || argument.equals("items+") || argument.equals("pickup") || argument.equals("pickups") || argument.equals("withdraw") || argument.equals("withdraws") || argument.equals("withdrew")
-                || argument.equals("拾取") || argument.equals("捡起") || argument.equals("+物品")) {
-            result.add(LookupActions.ITEM);
-            result.add(ItemTransactionActions.ADD);
-        }
-        else {
+        ActionMapping mapping = ACTION_MAPPINGS.get(argument);
+        if (mapping == null) {
             result.add(-1);
+            return EntityActionFilter.NONE;
         }
-        return EntityActionFilter.NONE;
+        result.addAll(mapping.actions());
+        return mapping.filter();
+    }
+
+    private static Map<String, ActionMapping> buildActionMappings() {
+        Map<String, ActionMapping> mappings = new HashMap<>();
+        registerBlockAndEntityActions(mappings);
+        registerContainerAndItemActions(mappings);
+        registerSessionAndTextActions(mappings);
+        return Collections.unmodifiableMap(mappings);
+    }
+
+    private static void registerBlockAndEntityActions(Map<String, ActionMapping> mappings) {
+        registerAction(mappings, EntityActionFilter.ALIASED, List.of(LookupActions.BLOCK_BREAK),
+                "broke", "break", "remove", "destroy", "block-break", "block-remove", "-block", "-blocks", "block-", "破坏", "-方块", "破坏方块");
+        registerAction(mappings, EntityActionFilter.ALIASED, List.of(LookupActions.BLOCK_PLACE),
+                "placed", "place", "block-place", "+block", "+blocks", "block+", "放置", "+方块", "放置方块");
+        registerAction(mappings, EntityActionFilter.ALIASED, List.of(LookupActions.BLOCK_BREAK, LookupActions.BLOCK_PLACE),
+                "block", "blocks", "block-change", "change", "changes", "方块");
+        registerAction(mappings, EntityActionFilter.NONE, List.of(LookupActions.INTERACTION),
+                "click", "clicks", "interact", "interaction", "player-interact", "player-interaction", "player-click", "交互", "点击");
+        registerAction(mappings, EntityActionFilter.NONE, List.of(LookupActions.ENTITY_KILL),
+                "death", "deaths", "entity-death", "entity-deaths", "kill", "kills", "entity-kill", "entity-kills", "击杀", "杀死", "死亡");
+        registerAction(mappings, EntityActionFilter.SPAWNED, List.of(LookupActions.ENTITY_SPAWN),
+                "spawn", "spawns", "entity-spawn", "entity-spawns", "生成");
+        registerAction(mappings, EntityActionFilter.SPAWNED, List.of(LookupActions.ENTITY_KILL, LookupActions.ENTITY_SPAWN),
+                "实体");
+    }
+
+    private static void registerContainerAndItemActions(Map<String, ActionMapping> mappings) {
+        registerAction(mappings, EntityActionFilter.NONE, List.of(LookupActions.CONTAINER),
+                "container", "container-change", "containers", "chest", "transaction", "transactions", "容器", "箱子");
+        registerAction(mappings, EntityActionFilter.NONE, List.of(LookupActions.CONTAINER, ItemTransactionActions.REMOVE),
+                "-container", "container-", "remove-container", "取出", "拿取", "-容器");
+        registerAction(mappings, EntityActionFilter.NONE, List.of(LookupActions.CONTAINER, ItemTransactionActions.ADD),
+                "+container", "container+", "container-add", "add-container", "存入", "放入", "+容器");
+        registerAction(mappings, EntityActionFilter.NONE, List.of(LookupActions.CONTAINER, LookupActions.ITEM),
+                "inv", "inventory", "inventories", "背包", "物品栏");
+        registerAction(mappings, EntityActionFilter.NONE, List.of(LookupActions.CONTAINER, LookupActions.ITEM, ItemTransactionActions.ADD),
+                "-inv", "inv-", "-inventory", "inventory-", "-inventories");
+        registerAction(mappings, EntityActionFilter.NONE, List.of(LookupActions.CONTAINER, LookupActions.ITEM, ItemTransactionActions.REMOVE),
+                "+inv", "inv+", "+inventory", "inventory+", "+inventories");
+        registerAction(mappings, EntityActionFilter.NONE, List.of(LookupActions.ITEM),
+                "item", "items", "物品");
+        registerAction(mappings, EntityActionFilter.NONE, List.of(LookupActions.ITEM, ItemTransactionActions.REMOVE),
+                "-item", "item-", "-items", "items-", "drop", "drops", "deposit", "deposits", "deposited", "丢弃", "扔出", "-物品");
+        registerAction(mappings, EntityActionFilter.NONE, List.of(LookupActions.ITEM, ItemTransactionActions.ADD),
+                "+item", "item+", "+items", "items+", "pickup", "pickups", "withdraw", "withdraws", "withdrew", "拾取", "捡起", "+物品");
+    }
+
+    private static void registerSessionAndTextActions(Map<String, ActionMapping> mappings) {
+        registerAction(mappings, EntityActionFilter.NONE, List.of(LookupActions.CHAT),
+                "chat", "chats", "message", "messages", "聊天", "消息");
+        registerAction(mappings, EntityActionFilter.NONE, List.of(LookupActions.COMMAND),
+                "command", "commands", "指令", "命令");
+        registerAction(mappings, EntityActionFilter.NONE, List.of(LookupActions.SESSION, SessionActions.LOGIN),
+                "logins", "login", "+session", "+sessions", "session+", "+connection", "connection+", "登录", "上线", "+会话");
+        registerAction(mappings, EntityActionFilter.NONE, List.of(LookupActions.SESSION, SessionActions.LOGOUT),
+                "logout", "logouts", "-session", "-sessions", "session-", "-connection", "connection-", "登出", "退出", "下线", "-会话");
+        registerAction(mappings, EntityActionFilter.NONE, List.of(LookupActions.SESSION),
+                "session", "sessions", "connection", "connections", "会话", "上下线");
+        registerAction(mappings, EntityActionFilter.NONE, List.of(LookupActions.USERNAME),
+                "username", "usernames", "user", "users", "name", "names", "uuid", "uuids", "username-change", "username-changes", "name-change", "name-changes", "改名", "用户名");
+        registerAction(mappings, EntityActionFilter.NONE, List.of(LookupActions.SIGN),
+                "sign", "signs", "牌子", "告示牌");
+    }
+
+    private static void registerAction(Map<String, ActionMapping> mappings, EntityActionFilter filter, List<Integer> actions, String... aliases) {
+        ActionMapping mapping = new ActionMapping(actions, filter);
+        for (String alias : aliases) {
+            mappings.put(alias, mapping);
+        }
     }
 
     public static final class ParseResult {

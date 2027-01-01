@@ -12,6 +12,7 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 
 import org.bukkit.Bukkit;
+import org.bukkit.Chunk;
 import org.bukkit.Location;
 import org.bukkit.Server;
 import org.bukkit.World;
@@ -193,26 +194,18 @@ public class TeleportCommand {
         return validateCoordinateBounds(x, y, z, centerX, centerZ, halfSize, minHeight, maxHeight);
     }
 
+    private record ParsedTeleportArgs(String firstArgument, World exactWorld, boolean hasWorldArg,
+            boolean hasY, double x, double y, double z) {}
+
     protected static void runCommand(CommandSender player, boolean permission, String[] args) {
         runCommand(player, "hp", permission, args);
     }
 
     protected static void runCommand(CommandSender player, String label, boolean permission, String[] args) {
-        String safeLabel = (label == null || label.trim().isEmpty()) ? "hp" : label.trim();
+        String safeLabel = resolveSafeLabel(label);
         int resultc = args == null ? 0 : args.length;
 
-        if (!permission) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_PERMISSION));
-            return;
-        }
-
-        if (!(player instanceof Player)) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.TELEPORT_PLAYERS));
-            return;
-        }
-
-        if (CommandThrottle.isTeleportThrottled(player, CommandThrottle.TELEPORT_MILLIS)) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.COMMAND_THROTTLED));
+        if (!checkTeleportPreconditions(player, permission)) {
             return;
         }
 
@@ -222,52 +215,21 @@ public class TeleportCommand {
         }
 
         Server server = Bukkit.getServer();
-        String firstArgument = args[1] == null ? "" : args[1].trim();
-        boolean coordinateFirst = resultc == 4 && isCoordinateCharactersOnly(firstArgument);
-        World exactWorld = coordinateFirst ? server.getWorld(firstArgument) : null;
-        boolean hasWorldArg = resultc == 5 || (resultc == 4 && (!coordinateFirst || exactWorld != null));
-        int coordStart = hasWorldArg ? 2 : 1;
-        boolean hasY = resultc - coordStart == 3;
-        double x = parseCoordinate(args[coordStart]);
-        double y = hasY ? parseCoordinate(args[coordStart + 1]) : 0.0;
-        double z = parseCoordinate(args[resultc - 1]);
-        if (Double.isNaN(x) || Double.isNaN(y) || Double.isNaN(z)) {
+        ParsedTeleportArgs parsed = parseTeleportArgs(server, args, resultc);
+        if (parsed == null) {
             sendUsage(player, safeLabel);
             return;
         }
 
         Player executor = (Player) player;
         Location location = executor.getLocation().clone();
-        World world = location.getWorld();
-        if (exactWorld != null) {
-            world = exactWorld;
-        }
-        else if (hasWorldArg) {
-            int wid = WorldUtils.matchWorld(firstArgument);
-            world = wid == -1 ? null : server.getWorld(WorldUtils.getWorldName(wid));
-        }
+        World world = resolveTargetWorld(server, location, parsed);
         if (world == null) {
-            Chat.sendMessage(player, new ChatMessage(Phrase.build(Phrase.WORLD_NOT_FOUND, firstArgument)).build());
+            Chat.sendMessage(player, new ChatMessage(Phrase.build(Phrase.WORLD_NOT_FOUND, parsed.firstArgument())).build());
             return;
         }
 
-        double effectiveY = hasY ? y : location.getY();
-        // H2: Strict world-border and vertical height bounds check BEFORE touching chunks.
-        if (!validateWorldCoordinates(world, x, effectiveY, z)) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.TELEPORT_UNSAFE));
-            return;
-        }
-
-        location.setWorld(world);
-        location.setX(x);
-        if (hasY) {
-            location.setY(y);
-        }
-        location.setZ(z);
-
-        int targetWorldId = WorldUtils.getWorldId(world.getName());
-        if (!isAuthorizedDestination(executor, world, targetWorldId, location.getBlockX(), location.getBlockY(), location.getBlockZ())) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_PERMISSION));
+        if (!prepareDestination(executor, world, location, parsed)) {
             return;
         }
 
@@ -277,13 +239,96 @@ public class TeleportCommand {
             return;
         }
 
+        dispatchAsyncTeleport(server, executor, world, location, claim);
+    }
+
+    private static String resolveSafeLabel(String label) {
+        return (label == null || label.trim().isEmpty()) ? "hp" : label.trim();
+    }
+
+    private static boolean checkTeleportPreconditions(CommandSender player, boolean permission) {
+        if (!permission) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_PERMISSION));
+            return false;
+        }
+        if (!(player instanceof Player)) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.TELEPORT_PLAYERS));
+            return false;
+        }
+        if (CommandThrottle.isTeleportThrottled(player, CommandThrottle.TELEPORT_MILLIS)) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.COMMAND_THROTTLED));
+            return false;
+        }
+        return true;
+    }
+
+    private static ParsedTeleportArgs parseTeleportArgs(Server server, String[] args, int resultc) {
+        String firstArgument = args[1] == null ? "" : args[1].trim();
+        boolean coordinateFirst = resultc == 4 && isCoordinateCharactersOnly(firstArgument);
+        World exactWorld = coordinateFirst ? server.getWorld(firstArgument) : null;
+        boolean hasWorldArg = hasWorldArgument(resultc, coordinateFirst, exactWorld);
+        int coordStart = hasWorldArg ? 2 : 1;
+        boolean hasY = resultc - coordStart == 3;
+        double x = parseCoordinate(args[coordStart]);
+        double y = hasY ? parseCoordinate(args[coordStart + 1]) : 0.0;
+        double z = parseCoordinate(args[resultc - 1]);
+        if (Double.isNaN(x) || Double.isNaN(y) || Double.isNaN(z)) {
+            return null;
+        }
+        return new ParsedTeleportArgs(firstArgument, exactWorld, hasWorldArg, hasY, x, y, z);
+    }
+
+    private static boolean hasWorldArgument(int resultc, boolean coordinateFirst, World exactWorld) {
+        if (resultc == 5) {
+            return true;
+        }
+        return resultc == 4 && (!coordinateFirst || exactWorld != null);
+    }
+
+    private static World resolveTargetWorld(Server server, Location location, ParsedTeleportArgs parsed) {
+        World world = location.getWorld();
+        if (parsed.exactWorld() != null) {
+            return parsed.exactWorld();
+        }
+        if (parsed.hasWorldArg()) {
+            int wid = WorldUtils.matchWorld(parsed.firstArgument());
+            return wid == -1 ? null : server.getWorld(WorldUtils.getWorldName(wid));
+        }
+        return world;
+    }
+
+    private static boolean prepareDestination(Player executor, World world, Location location, ParsedTeleportArgs parsed) {
+        double effectiveY = parsed.hasY() ? parsed.y() : location.getY();
+        // H2: Strict world-border and vertical height bounds check BEFORE touching chunks.
+        if (!validateWorldCoordinates(world, parsed.x(), effectiveY, parsed.z())) {
+            Chat.sendMessage(executor, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.TELEPORT_UNSAFE));
+            return false;
+        }
+
+        location.setWorld(world);
+        location.setX(parsed.x());
+        if (parsed.hasY()) {
+            location.setY(parsed.y());
+        }
+        location.setZ(parsed.z());
+
+        int targetWorldId = WorldUtils.getWorldId(world.getName());
+        if (!isAuthorizedDestination(executor, world, targetWorldId, location.getBlockX(), location.getBlockY(), location.getBlockZ())) {
+            Chat.sendMessage(executor, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_PERMISSION));
+            return false;
+        }
+        return true;
+    }
+
+    private static void dispatchAsyncTeleport(Server server, Player executor, World world,
+            Location location, CommandThrottle.Claim claim) {
         // C3 (Folia): Capture player gameMode/isFlying snapshot on the player's owning entity thread
         // BEFORE dispatching to the destination Region thread.
         Teleport.PlayerTeleportState playerState = Teleport.capturePlayerState(executor);
 
         int chunkX = location.getBlockX() >> 4;
         int chunkZ = location.getBlockZ() >> 4;
-        OperationTiming.AsyncTimer timing = OperationTiming.handoff(player, "/hp teleport");
+        OperationTiming.AsyncTimer timing = OperationTiming.handoff(executor, "/hp teleport");
         java.util.concurrent.atomic.AtomicBoolean claimClosed = new java.util.concurrent.atomic.AtomicBoolean(false);
         Runnable releaseClaim = () -> {
             if (claimClosed.compareAndSet(false, true)) {
@@ -292,39 +337,14 @@ public class TeleportCommand {
         };
         try {
             // H2: Load existing chunk asynchronously with generate=false (NEVER generate new chunks).
-            world.getChunkAtAsync(chunkX, chunkZ, false).thenAccept(chunk -> {
-                if (chunk == null) {
-                    try {
-                        if (Bukkit.getServer() == server && executor.isOnline() && server.getPlayer(executor.getUniqueId()) == executor) {
-                            Chat.sendMessage(executor, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.TELEPORT_UNSAFE));
-                        }
-                    }
-                    finally {
+            world.getChunkAtAsync(chunkX, chunkZ, false)
+                    .thenAccept(chunk -> handleLoadedChunk(chunk, server, executor, location, playerState, releaseClaim, timing))
+                    .exceptionally(error -> {
                         releaseClaim.run();
                         timing.finish();
-                    }
-                    return;
-                }
-                Scheduler.scheduleSyncDelayedTask(CoreProtect.getInstance(), () -> {
-                    if (Bukkit.getServer() != server || !executor.isOnline() || server.getPlayer(executor.getUniqueId()) != executor) {
-                        releaseClaim.run();
-                        timing.cancel();
-                        return;
-                    }
-                    Teleport.teleportCompletion(executor, location, playerState).whenComplete((result, failure) -> {
-                        releaseClaim.run();
-                        timing.finish();
+                        ErrorReporter.report(error);
+                        return null;
                     });
-                }, () -> {
-                    releaseClaim.run();
-                    timing.cancel();
-                }, location, 0);
-            }).exceptionally(error -> {
-                releaseClaim.run();
-                timing.finish();
-                ErrorReporter.report(error);
-                return null;
-            });
         }
         catch (RuntimeException | Error e) {
             claim.cancel();
@@ -332,6 +352,40 @@ public class TeleportCommand {
             timing.finish();
             throw e;
         }
+    }
+
+    private static void handleLoadedChunk(Chunk chunk, Server server, Player executor, Location location,
+            Teleport.PlayerTeleportState playerState, Runnable releaseClaim, OperationTiming.AsyncTimer timing) {
+        if (chunk == null) {
+            try {
+                if (isSameActivePlayer(server, executor)) {
+                    Chat.sendMessage(executor, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.TELEPORT_UNSAFE));
+                }
+            }
+            finally {
+                releaseClaim.run();
+                timing.finish();
+            }
+            return;
+        }
+        Scheduler.scheduleSyncDelayedTask(CoreProtect.getInstance(), () -> {
+            if (!isSameActivePlayer(server, executor)) {
+                releaseClaim.run();
+                timing.cancel();
+                return;
+            }
+            Teleport.teleportCompletion(executor, location, playerState).whenComplete((result, failure) -> {
+                releaseClaim.run();
+                timing.finish();
+            });
+        }, () -> {
+            releaseClaim.run();
+            timing.cancel();
+        }, location, 0);
+    }
+
+    private static boolean isSameActivePlayer(Server server, Player executor) {
+        return Bukkit.getServer() == server && executor.isOnline() && server.getPlayer(executor.getUniqueId()) == executor;
     }
 
     private static void sendUsage(CommandSender player, String label) {

@@ -24,52 +24,74 @@ public class ConsumerCommand {
     }
 
     protected static void runCommand(final CommandSender player, String label, boolean permission, String[] args) {
-        String safeLabel = (label == null || label.trim().isEmpty()) ? "hp" : label.trim();
-        if (!permission) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_PERMISSION));
+        String safeLabel = resolveSafeLabel(label);
+        if (!checkPreconditions(player, permission)) {
             return;
+        }
+
+        Boolean pauseCommand = parsePauseAction(args);
+        if (pauseCommand != null) {
+            applyConsumerToggle(player, pauseCommand.booleanValue());
+            return;
+        }
+
+        sendPrefixed(player, Phrase.build(Phrase.MISSING_PARAMETERS, Color.WHITE, "/" + safeLabel + " consumer <pause|resume>"));
+    }
+
+    private static String resolveSafeLabel(String label) {
+        return (label == null || label.trim().isEmpty()) ? "hp" : label.trim();
+    }
+
+    private static void sendPrefixed(CommandSender player, String message) {
+        Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + message);
+    }
+
+    private static boolean checkPreconditions(CommandSender player, boolean permission) {
+        if (!permission) {
+            sendPrefixed(player, Phrase.build(Phrase.NO_PERMISSION));
+            return false;
         }
         if (!(player instanceof ConsoleCommandSender)) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.COMMAND_CONSOLE));
-            return;
+            sendPrefixed(player, Phrase.build(Phrase.COMMAND_CONSOLE));
+            return false;
         }
         if (ConfigHandler.converterRunning || ConfigHandler.migrationRunning) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.UPGRADE_IN_PROGRESS));
-            return;
+            sendPrefixed(player, Phrase.build(Phrase.UPGRADE_IN_PROGRESS));
+            return false;
         }
         if (ConfigHandler.purgeRunning) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.PURGE_IN_PROGRESS));
-            return;
+            sendPrefixed(player, Phrase.build(Phrase.PURGE_IN_PROGRESS));
+            return false;
         }
         if (Consumer.isPersistenceHalted() || Consumer.isDatabaseReloadPaused()) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.DATABASE_BUSY));
+            sendPrefixed(player, Phrase.build(Phrase.DATABASE_BUSY));
+            return false;
+        }
+        return CoreProtectRuntime.checkCommandReadiness(player, false);
+    }
+
+    private static Boolean parsePauseAction(String[] args) {
+        if (args == null || args.length != 2 || args[1] == null) {
+            return null;
+        }
+        return switch (args[1].toLowerCase(Locale.ROOT)) {
+            case "pause", "disable", "stop" -> Boolean.TRUE;
+            case "resume", "enable", "start" -> Boolean.FALSE;
+            default -> null;
+        };
+    }
+
+    private static void applyConsumerToggle(CommandSender player, boolean pauseCommand) {
+        String selector = pauseCommand ? Selector.FIRST : Selector.SECOND;
+        if (ConfigHandler.pauseConsumer == pauseCommand) {
+            sendPrefixed(player, Phrase.build(Phrase.CONSUMER_ERROR, selector));
             return;
         }
-        if (!CoreProtectRuntime.checkCommandReadiness(player, false)) {
+        if (Consumer.trySetManualPause(pauseCommand)) {
+            sendPrefixed(player, Phrase.build(Phrase.CONSUMER_TOGGLED, selector));
             return;
         }
-
-        if (args != null && args.length == 2 && args[1] != null) {
-            String action = args[1].toLowerCase(Locale.ROOT);
-            boolean pauseCommand = (action.equals("pause") || action.equals("disable") || action.equals("stop"));
-            boolean resumeCommand = (action.equals("resume") || action.equals("enable") || action.equals("start"));
-
-            if (pauseCommand || resumeCommand) {
-                String selector = pauseCommand ? Selector.FIRST : Selector.SECOND;
-                if (ConfigHandler.pauseConsumer == pauseCommand) {
-                    Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.CONSUMER_ERROR, selector));
-                }
-                else if (Consumer.trySetManualPause(pauseCommand)) {
-                    Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.CONSUMER_TOGGLED, selector));
-                }
-                else {
-                    Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.DATABASE_BUSY));
-                }
-                return;
-            }
-        }
-
-        Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.MISSING_PARAMETERS, Color.WHITE, "/" + safeLabel + " consumer <pause|resume>"));
+        sendPrefixed(player, Phrase.build(Phrase.DATABASE_BUSY));
     }
 
 }

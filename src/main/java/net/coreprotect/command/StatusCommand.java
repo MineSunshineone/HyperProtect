@@ -86,74 +86,21 @@ public class StatusCommand {
             DatabaseCapabilities databaseCapabilities) {
 
         public StatusSnapshot(
-                String commandLabel,
-                String editionName,
-                String version,
-                String initialDbVersion,
-                DatabaseType databaseType,
-                String tablePrefix,
-                boolean databaseOpen,
-                boolean persistenceHalted,
-                boolean databaseReachable,
-                boolean consumerRunning,
-                long pendingQueueCount,
-                int inMemoryQueueSize,
-                int maxInMemoryCapacity,
-                long spilledQueueSize,
-                long droppedMachineCount,
-                PoolMetrics writePool,
-                PoolMetrics readPool,
-                boolean craftEngineAvailable,
-                int ceItemCount,
-                int ceBlockCount,
-                int ceFurnitureCount,
-                int ceTotalIds,
-                boolean worldEditInstalled,
-                boolean worldEditEnabled,
-                boolean farmControlEnabled,
-                FarmControlConfig.Mode farmControlMode,
-                int farmHotspotCount,
-                long farmEventCount,
-                long autoPurgeRows,
-                int cpuCores,
-                long usedHeapBytes,
-                long maxHeapBytes,
+                String commandLabel, String editionName, String version, String initialDbVersion,
+                DatabaseType databaseType, String tablePrefix, boolean databaseOpen, boolean persistenceHalted,
+                boolean databaseReachable, boolean consumerRunning, long pendingQueueCount, int inMemoryQueueSize,
+                int maxInMemoryCapacity, long spilledQueueSize, long droppedMachineCount, PoolMetrics writePool,
+                PoolMetrics readPool, boolean craftEngineAvailable, int ceItemCount, int ceBlockCount,
+                int ceFurnitureCount, int ceTotalIds, boolean worldEditInstalled, boolean worldEditEnabled,
+                boolean farmControlEnabled, FarmControlConfig.Mode farmControlMode, int farmHotspotCount, long farmEventCount,
+                long autoPurgeRows, int cpuCores, long usedHeapBytes, long maxHeapBytes,
                 PostgresSchema.InitializationResult postgresInit) {
-            this(
-                    commandLabel,
-                    editionName,
-                    version,
-                    initialDbVersion,
-                    databaseType,
-                    tablePrefix,
-                    databaseOpen,
-                    persistenceHalted,
-                    databaseReachable,
-                    consumerRunning,
-                    pendingQueueCount,
-                    inMemoryQueueSize,
-                    maxInMemoryCapacity,
-                    spilledQueueSize,
-                    droppedMachineCount,
-                    writePool,
-                    readPool,
-                    craftEngineAvailable,
-                    ceItemCount,
-                    ceBlockCount,
-                    ceFurnitureCount,
-                    ceTotalIds,
-                    worldEditInstalled,
-                    worldEditEnabled,
-                    farmControlEnabled,
-                    farmControlMode,
-                    farmHotspotCount,
-                    farmEventCount,
-                    autoPurgeRows,
-                    cpuCores,
-                    usedHeapBytes,
-                    maxHeapBytes,
-                    postgresInit,
-                    null);
+            this(commandLabel, editionName, version, initialDbVersion, databaseType, tablePrefix,
+                    databaseOpen, persistenceHalted, databaseReachable, consumerRunning, pendingQueueCount,
+                    inMemoryQueueSize, maxInMemoryCapacity, spilledQueueSize, droppedMachineCount, writePool, readPool,
+                    craftEngineAvailable, ceItemCount, ceBlockCount, ceFurnitureCount, ceTotalIds,
+                    worldEditInstalled, worldEditEnabled, farmControlEnabled, farmControlMode, farmHotspotCount,
+                    farmEventCount, autoPurgeRows, cpuCores, usedHeapBytes, maxHeapBytes, postgresInit, null);
         }
     }
 
@@ -162,86 +109,151 @@ public class StatusCommand {
     }
 
     protected static void runCommand(CommandSender player, String label, boolean permission, String[] args) {
-        String safeLabel = (label == null || label.trim().isEmpty()) ? "hp" : label.trim();
+        String safeLabel = resolveSafeLabel(label);
         if (!permission) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_PERMISSION));
+            sendPrefixed(player, Phrase.build(Phrase.NO_PERMISSION));
             return;
         }
-        String page = args != null && args.length > 1 ? args[1] : "1";
-        boolean detail = "detail".equalsIgnoreCase(page) || "details".equalsIgnoreCase(page) || "2".equals(page);
-        if ((args != null && args.length > 2) || (!detail && !"1".equals(page))) {
-            String invalid = args != null && args.length > 2 ? args[2] : page;
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.INVALID_PARAMETER, invalid));
+        Boolean detailFlag = parseDetailPage(player, args);
+        if (detailFlag == null) {
             return;
         }
+        boolean detail = detailFlag.booleanValue();
         // L2 / H4: Throttle /hp status to prevent thread/query flooding.
         CommandThrottle.Claim claim = CommandThrottle.tryAcquireStatus(player, detail, STATUS_COOLDOWN_MILLIS);
         if (claim == null) {
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.COMMAND_THROTTLED));
+            sendPrefixed(player, Phrase.build(Phrase.COMMAND_THROTTLED));
             return;
         }
 
-        CoreProtect instance = CoreProtect.getInstance();
+        CoreProtect instance = resolveReadyInstance(player);
         if (instance == null) {
             claim.cancel();
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.CORE_NOT_READY));
             return;
         }
-        if (!CoreProtectRuntime.checkCommandReadiness(player, false)) {
-            claim.cancel();
-            return;
-        }
-        if (instance.getServer() == null) {
-            claim.cancel();
-            Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.SERVER_NOT_READY));
-            return;
-        }
-        PluginDescriptionFile description = detail ? null : instance.getDescription();
-        boolean worldEditEnabled = ConfigHandler.worldeditEnabled;
-        boolean worldEditInstalled = !detail && instance.getServer().getPluginManager() != null
-                && instance.getServer().getPluginManager().getPlugin("WorldEdit") != null;
-        World world = !detail && player instanceof Player ? ((Player) player).getWorld() : null;
-        boolean includesSenderCommand = world != null && Config.getConfig(world).PLAYER_COMMANDS;
+
+        StatusRequestContext ctx = captureRequestContext(player, instance, safeLabel, detail);
         OperationTiming.AsyncTimer timing = OperationTiming.handoff(player, detail ? "/hp status detail" : "/hp status");
-        boolean submitted = CommandExecutorPool.submitStatus(player, () -> {
-            try {
-                List<String> lines;
-                if (detail) {
-                    // The storage page needs no hook inventory, player data or general status snapshot.
-                    DatabaseType type = ConfigHandler.databaseType;
-                    CoreProtectRuntime runtime = CoreProtectRuntime.active();
-                    StorageStatus storage = runtime.hasOpenDatabase() && ConfigHandler.databaseReachable && !runtime.isDatabaseReopenRequired()
-                            ? StorageStatus.capture(type, ConfigHandler.prefix, true) : StorageStatus.UNKNOWN;
-                    lines = StatusDetails.storagePage(safeLabel, type, storage, MemoryDiagnostics.estimatedCoreBytes(Consumer.getIngestQueue()));
-                }
-                else {
-                    CoreProtectRuntime runtime = CoreProtectRuntime.active();
-                    boolean canQueryStorage = runtime.hasOpenDatabase()
-                            && ConfigHandler.databaseReachable
-                            && !runtime.isDatabaseReopenRequired();
-                    StorageStatus storage = canQueryStorage
-                            ? StorageStatus.capture(ConfigHandler.databaseType, ConfigHandler.prefix, false)
-                            : StorageStatus.UNKNOWN;
-                    StatusSnapshot snapshot = captureLiveSnapshot(safeLabel, description, worldEditEnabled, worldEditInstalled, includesSenderCommand);
-                    BoundedDiskSpillQueue ingest = snapshot.consumerRunning() ? Consumer.getIngestQueue() : null;
-                    lines = renderStatusLines(snapshot, ingest == null ? null : ingest.loadSnapshot(), storage);
-                }
-                for (String line : lines) {
-                    Chat.sendComponent(player, line);
-                }
-            }
-            catch (Exception e) {
-                ErrorReporter.report(e);
-            }
-            finally {
-                claim.close();
-                timing.finish();
-            }
-        });
+        boolean submitted = CommandExecutorPool.submitStatus(player, () -> executeAsyncStatus(player, ctx, claim, timing));
         if (!submitted) {
             claim.cancel();
             timing.finish();
         }
+    }
+
+    private record StatusRequestContext(
+            String safeLabel,
+            boolean detail,
+            PluginDescriptionFile description,
+            boolean worldEditEnabled,
+            boolean worldEditInstalled,
+            boolean includesSenderCommand) {
+    }
+
+    private static String resolveSafeLabel(String label) {
+        return (label == null || label.trim().isEmpty()) ? "hp" : label.trim();
+    }
+
+    private static void sendPrefixed(CommandSender player, String message) {
+        Chat.sendMessage(player, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + message);
+    }
+
+    private static Boolean parseDetailPage(CommandSender player, String[] args) {
+        String page = (args != null && args.length > 1) ? args[1] : "1";
+        boolean detail = isDetailPageArg(page);
+        if (args != null && args.length > 2) {
+            sendPrefixed(player, Phrase.build(Phrase.INVALID_PARAMETER, args[2]));
+            return null;
+        }
+        if (!detail && !"1".equals(page)) {
+            sendPrefixed(player, Phrase.build(Phrase.INVALID_PARAMETER, page));
+            return null;
+        }
+        return Boolean.valueOf(detail);
+    }
+
+    private static boolean isDetailPageArg(String page) {
+        return "detail".equalsIgnoreCase(page) || "details".equalsIgnoreCase(page) || "2".equals(page);
+    }
+
+    private static CoreProtect resolveReadyInstance(CommandSender player) {
+        CoreProtect instance = CoreProtect.getInstance();
+        if (instance == null) {
+            sendPrefixed(player, Phrase.build(Phrase.CORE_NOT_READY));
+            return null;
+        }
+        if (!CoreProtectRuntime.checkCommandReadiness(player, false)) {
+            return null;
+        }
+        if (instance.getServer() == null) {
+            sendPrefixed(player, Phrase.build(Phrase.SERVER_NOT_READY));
+            return null;
+        }
+        return instance;
+    }
+
+    private static StatusRequestContext captureRequestContext(
+            CommandSender player,
+            CoreProtect instance,
+            String safeLabel,
+            boolean detail) {
+        boolean worldEditEnabled = ConfigHandler.worldeditEnabled;
+        if (detail) {
+            return new StatusRequestContext(safeLabel, true, null, worldEditEnabled, false, false);
+        }
+        PluginDescriptionFile description = instance.getDescription();
+        boolean worldEditInstalled = instance.getServer().getPluginManager() != null
+                && instance.getServer().getPluginManager().getPlugin("WorldEdit") != null;
+        World world = player instanceof Player ? ((Player) player).getWorld() : null;
+        boolean includesSenderCommand = world != null && Config.getConfig(world).PLAYER_COMMANDS;
+        return new StatusRequestContext(safeLabel, false, description, worldEditEnabled, worldEditInstalled, includesSenderCommand);
+    }
+
+    private static void executeAsyncStatus(
+            CommandSender player,
+            StatusRequestContext ctx,
+            CommandThrottle.Claim claim,
+            OperationTiming.AsyncTimer timing) {
+        try {
+            List<String> lines = ctx.detail() ? buildDetailLines(ctx.safeLabel()) : buildOverviewLines(ctx);
+            for (String line : lines) {
+                Chat.sendComponent(player, line);
+            }
+        }
+        catch (Exception e) {
+            ErrorReporter.report(e);
+        }
+        finally {
+            claim.close();
+            timing.finish();
+        }
+    }
+
+    private static StorageStatus captureCurrentStorage(DatabaseType type, boolean detailed) {
+        CoreProtectRuntime runtime = CoreProtectRuntime.active();
+        boolean canQueryStorage = runtime.hasOpenDatabase()
+                && ConfigHandler.databaseReachable
+                && !runtime.isDatabaseReopenRequired();
+        return canQueryStorage ? StorageStatus.capture(type, ConfigHandler.prefix, detailed) : StorageStatus.UNKNOWN;
+    }
+
+    private static List<String> buildDetailLines(String safeLabel) {
+        // The storage page needs no hook inventory, player data or general status snapshot.
+        DatabaseType type = ConfigHandler.databaseType;
+        StorageStatus storage = captureCurrentStorage(type, true);
+        return StatusDetails.storagePage(safeLabel, type, storage, MemoryDiagnostics.estimatedCoreBytes(Consumer.getIngestQueue()));
+    }
+
+    private static List<String> buildOverviewLines(StatusRequestContext ctx) {
+        StorageStatus storage = captureCurrentStorage(ConfigHandler.databaseType, false);
+        StatusSnapshot snapshot = captureLiveSnapshot(
+                ctx.safeLabel(),
+                ctx.description(),
+                ctx.worldEditEnabled(),
+                ctx.worldEditInstalled(),
+                ctx.includesSenderCommand());
+        BoundedDiskSpillQueue ingest = snapshot.consumerRunning() ? Consumer.getIngestQueue() : null;
+        return renderStatusLines(snapshot, ingest == null ? null : ingest.loadSnapshot(), storage);
     }
 
     static StatusSnapshot captureLiveSnapshot(
@@ -278,15 +290,16 @@ public class StatusCommand {
             int currentConsumerSize = Process.getCurrentConsumerSize();
             long legacyPending = currentConsumerSize == 0
                     ? (long) Consumer.getConsumerSize(0) + Consumer.getConsumerSize(1)
-                    : (long) Consumer.getConsumerSize(Consumer.currentConsumer == 1 ? 1 : 0) + currentConsumerSize;
+                    : (long) Consumer.getConsumerSize(Consumer.buffers().active == 1 ? 1 : 0) + currentConsumerSize;
             pendingCount = (long) inMemory + spilled + legacyPending;
             if (pendingCount >= 1L && includesSenderCommand) {
                 pendingCount--;
             }
         }
 
-        PoolMetrics writePool = readPoolMetrics(ConfigHandler.hikariDataSource);
-        PoolMetrics readPool = readPoolMetrics(ConfigHandler.readOnlyHikariDataSource);
+        var pools = ConfigHandler.databaseSnapshot();
+        PoolMetrics writePool = readPoolMetrics(pools.write());
+        PoolMetrics readPool = readPoolMetrics(pools.read());
 
         boolean ceAvailable = CraftEngineBridge.isAvailable();
         CraftEngineProvider.LoadedCounts ceCounts = CraftEngineBridge.loadedCounts();
@@ -329,7 +342,7 @@ public class StatusCommand {
                 runtime.availableProcessors(),
                 runtime.totalMemory() - runtime.freeMemory(),
                 runtime.maxMemory(),
-                ConfigHandler.postgresInitResult,
+                pools.initialization(),
                 StorageStatus.displayCapabilities(databaseType, prefix));
     }
 
@@ -349,54 +362,13 @@ public class StatusCommand {
         MemoryConfig mem = MemoryConfig.active();
 
         lines.add(StatusDetails.heading(name, versionTag));
-
         lines.add(StatusDetails.versions(UpdateCheckService.releaseStatus(), s.initialDbVersion()));
 
         // 1. Database backend & health
-        lines.add(Color.GREY + formatStatusLabel(Phrase.STATUS_LABEL_DB) + Color.WHITE + formatDatabaseDisplay(s));
-        PostgresSchema.InitializationResult pgInit = s.postgresInit();
-        DatabaseCapabilities caps = resolveCapabilities(s);
-        if (s.databaseType() == DatabaseType.POSTGRESQL && pgInit != null && pgInit.fellBackFromTimescale()) {
-            if (pgInit.fallbackReason() == PostgresSchema.FallbackReason.EXISTING_NATIVE_PARTITIONS) {
-                lines.add(Color.YELLOW + "⚠ " + Phrase.build(Phrase.STATUS_PG_FALLBACK_WARNING));
-            }
-            else if (pgInit.fallbackReason() == PostgresSchema.FallbackReason.TIMESCALEDB_UNAVAILABLE) {
-                lines.add(Color.YELLOW + "⚠ " + Phrase.build(Phrase.STATUS_PG_FALLBACK_MISSING_TS_WARNING));
-            }
-        }
-        boolean hasPgExtensionState = pgInit != null
-                || (s.databaseCapabilities() != null && s.databaseCapabilities().isPostgreSQL());
-        if (s.databaseType() == DatabaseType.POSTGRESQL_TIMESCALEDB
-                && hasPgExtensionState
-                && !resolvePgTrgmAvailable(s, caps)) {
-            lines.add(Color.YELLOW + "⚠ " + Phrase.build(Phrase.STATUS_PG_TRGM_MISSING_HINT));
-        }
+        appendDatabaseSection(lines, s);
 
         // 2. Write queue, watermark & spill
-        if (!s.consumerRunning()) {
-            lines.add(Color.GREY + formatStatusLabel(Phrase.STATUS_LABEL_QUEUE) + Color.RED + Phrase.build(Phrase.STATUS_NOT_RUNNING));
-        }
-        else {
-            String watermark = load == null ? formatWatermark(s.inMemoryQueueSize(), s.maxInMemoryCapacity(), nf)
-                    : formatWatermark(load.mainUsed(), load.capacity(), nf);
-            StringBuilder queue = new StringBuilder(Color.GREY).append(formatStatusLabel(Phrase.STATUS_LABEL_QUEUE))
-                    .append(Color.WHITE).append(Phrase.build(Phrase.STATUS_QUEUE_PENDING, nf.format(s.pendingQueueCount())))
-                    .append("  ").append(Color.GREY).append(Phrase.build(Phrase.STATUS_QUEUE_WATERMARK, Color.WHITE + watermark));
-            if (s.spilledQueueSize() > 0L) {
-                queue.append("  ").append(Color.YELLOW).append(Phrase.build(Phrase.STATUS_QUEUE_SPILLED, nf.format(s.spilledQueueSize())));
-            }
-            if (s.droppedMachineCount() > 0L) {
-                queue.append("  ").append(Color.RED).append(Phrase.build(Phrase.STATUS_QUEUE_DROPPED, nf.format(s.droppedMachineCount())));
-            }
-            lines.add(queue.toString());
-            if (load != null) {
-                if (load.retrying() > 0 || load.reserve() > 0) {
-                    lines.add(Color.YELLOW + MemoryDiagnostics.queue(load, nf));
-                }
-                String note = MemoryDiagnostics.restartNote(load.capacity(), mem);
-                if (!note.isEmpty()) lines.add(Color.YELLOW + note);
-            }
-        }
+        appendQueueSection(lines, s, load, mem, nf);
 
         // 3. Pools and JVM-visible resources
         String heapText = formatHeapBytes(s.usedHeapBytes()) + " / " + formatHeapBytes(s.maxHeapBytes()) + "G";
@@ -419,17 +391,97 @@ public class StatusCommand {
                 + MemoryDiagnostics.rollback(mem, s.maxHeapBytes(), s.usedHeapBytes()));
 
         // 5. Integrations: CraftEngine & WorldEdit
-        String ceText = formatCraftEngineStatus(s);
-        String weText = s.worldEditEnabled()
-                ? Color.GREEN + "✓"
-                : (s.worldEditInstalled()
-                        ? Color.YELLOW + Phrase.build(Phrase.STATUS_HOOK_DISABLED)
-                        : Color.GREY + Phrase.build(Phrase.STATUS_HOOK_NOT_INSTALLED));
-        lines.add(Color.GREY + formatStatusLabel(Phrase.STATUS_LABEL_HOOKS) + Color.WHITE + "CraftEngine " + ceText
-                + "    " + Color.WHITE + "WE " + weText);
+        lines.add(Color.GREY + formatStatusLabel(Phrase.STATUS_LABEL_HOOKS)
+                + Color.WHITE + "CraftEngine " + formatCraftEngineStatus(s)
+                + "    " + Color.WHITE + "WE " + formatWorldEditStatus(s));
 
         lines.add(StatusDetails.storageSummary(storage) + "    " + StatusDetails.navigation(s.commandLabel(), true));
         return lines;
+    }
+
+    private static void appendDatabaseSection(List<String> lines, StatusSnapshot s) {
+        lines.add(Color.GREY + formatStatusLabel(Phrase.STATUS_LABEL_DB) + Color.WHITE + formatDatabaseDisplay(s));
+        PostgresSchema.InitializationResult pgInit = s.postgresInit();
+        DatabaseCapabilities caps = resolveCapabilities(s);
+        appendPostgresFallbackWarning(lines, s.databaseType(), pgInit);
+        if (s.databaseType() == DatabaseType.POSTGRESQL_TIMESCALEDB
+                && hasPostgresExtensionState(s)
+                && !resolvePgTrgmAvailable(s, caps)) {
+            lines.add(Color.YELLOW + "⚠ " + Phrase.build(Phrase.STATUS_PG_TRGM_MISSING_HINT));
+        }
+    }
+
+    private static void appendPostgresFallbackWarning(
+            List<String> lines,
+            DatabaseType databaseType,
+            PostgresSchema.InitializationResult pgInit) {
+        if (databaseType != DatabaseType.POSTGRESQL || pgInit == null || !pgInit.fellBackFromTimescale()) {
+            return;
+        }
+        if (pgInit.fallbackReason() == PostgresSchema.FallbackReason.EXISTING_NATIVE_PARTITIONS) {
+            lines.add(Color.YELLOW + "⚠ " + Phrase.build(Phrase.STATUS_PG_FALLBACK_WARNING));
+        }
+        else if (pgInit.fallbackReason() == PostgresSchema.FallbackReason.TIMESCALEDB_UNAVAILABLE) {
+            lines.add(Color.YELLOW + "⚠ " + Phrase.build(Phrase.STATUS_PG_FALLBACK_MISSING_TS_WARNING));
+        }
+    }
+
+    private static boolean hasPostgresExtensionState(StatusSnapshot s) {
+        return s.postgresInit() != null
+                || (s.databaseCapabilities() != null && s.databaseCapabilities().isPostgreSQL());
+    }
+
+    private static void appendQueueSection(
+            List<String> lines,
+            StatusSnapshot s,
+            AuditIngestQueue.Load load,
+            MemoryConfig mem,
+            NumberFormat nf) {
+        if (!s.consumerRunning()) {
+            lines.add(Color.GREY + formatStatusLabel(Phrase.STATUS_LABEL_QUEUE) + Color.RED + Phrase.build(Phrase.STATUS_NOT_RUNNING));
+            return;
+        }
+        String watermark = load == null
+                ? formatWatermark(s.inMemoryQueueSize(), s.maxInMemoryCapacity(), nf)
+                : formatWatermark(load.mainUsed(), load.capacity(), nf);
+        StringBuilder queue = new StringBuilder(Color.GREY).append(formatStatusLabel(Phrase.STATUS_LABEL_QUEUE))
+                .append(Color.WHITE).append(Phrase.build(Phrase.STATUS_QUEUE_PENDING, nf.format(s.pendingQueueCount())))
+                .append("  ").append(Color.GREY).append(Phrase.build(Phrase.STATUS_QUEUE_WATERMARK, Color.WHITE + watermark));
+        if (s.spilledQueueSize() > 0L) {
+            queue.append("  ").append(Color.YELLOW).append(Phrase.build(Phrase.STATUS_QUEUE_SPILLED, nf.format(s.spilledQueueSize())));
+        }
+        if (s.droppedMachineCount() > 0L) {
+            queue.append("  ").append(Color.RED).append(Phrase.build(Phrase.STATUS_QUEUE_DROPPED, nf.format(s.droppedMachineCount())));
+        }
+        lines.add(queue.toString());
+        appendQueueLoadDiagnostics(lines, load, mem, nf);
+    }
+
+    private static void appendQueueLoadDiagnostics(
+            List<String> lines,
+            AuditIngestQueue.Load load,
+            MemoryConfig mem,
+            NumberFormat nf) {
+        if (load == null) {
+            return;
+        }
+        if (load.retrying() > 0 || load.reserve() > 0) {
+            lines.add(Color.YELLOW + MemoryDiagnostics.queue(load, nf));
+        }
+        String note = MemoryDiagnostics.restartNote(load.capacity(), mem);
+        if (!note.isEmpty()) {
+            lines.add(Color.YELLOW + note);
+        }
+    }
+
+    private static String formatWorldEditStatus(StatusSnapshot s) {
+        if (s.worldEditEnabled()) {
+            return Color.GREEN + "✓";
+        }
+        if (s.worldEditInstalled()) {
+            return Color.YELLOW + Phrase.build(Phrase.STATUS_HOOK_DISABLED);
+        }
+        return Color.GREY + Phrase.build(Phrase.STATUS_HOOK_NOT_INSTALLED);
     }
 
     private static String formatStatusLabel(Phrase labelPhrase) {
@@ -471,62 +523,86 @@ public class StatusCommand {
     }
 
     private static String formatDatabaseDisplay(StatusSnapshot s) {
-        String base;
-        PostgresSchema.InitializationResult pgInit = s.postgresInit();
-        DatabaseCapabilities caps = resolveCapabilities(s);
-        if (s.databaseType() != null) {
-            base = switch (s.databaseType()) {
-                case POSTGRESQL_TIMESCALEDB -> {
-                    String engineLabel = caps.isPostgreSQL() ? caps.engineDisplayName() : "PostgreSQL";
-                    String tsVer = caps.timescaleVersion() != null ? " " + caps.timescaleVersion()
-                            : (pgInit != null && !caps.timescaleAvailable() ? Color.YELLOW + " ✗" : "");
-                    boolean hasPgExtensionState = pgInit != null
-                            || (s.databaseCapabilities() != null && s.databaseCapabilities().isPostgreSQL());
-                    String trgmTag = !hasPgExtensionState ? ""
-                            : " " + Color.DARK_GREY + "[" + Color.GREY + "pg_trgm "
-                                    + (resolvePgTrgmAvailable(s, caps) ? Color.GREEN + "✓" : Color.YELLOW + "✗")
-                                    + Color.DARK_GREY + "]";
-                    yield engineLabel + " + TimescaleDB" + tsVer + trgmTag;
-                }
-                case POSTGRESQL -> {
-                    String engineLabel = caps.isPostgreSQL() ? caps.engineDisplayName() : "PostgreSQL";
-                    String nativeTag = (pgInit != null && pgInit.fellBackFromTimescale() ? Color.YELLOW : Color.GREY)
-                            + " (" + Phrase.build(Phrase.STATUS_DB_NATIVE_TAG) + ")";
-                    boolean hasPgExtensionState = pgInit != null
-                            || (s.databaseCapabilities() != null && s.databaseCapabilities().isPostgreSQL());
-                    boolean trgmAvailable = resolvePgTrgmAvailable(s, caps);
-                    String extTag;
-                    if (!hasPgExtensionState) {
-                        extTag = "";
-                    }
-                    else if (pgInit != null && pgInit.fellBackFromTimescale()) {
-                        extTag = " " + Color.DARK_GREY + "[" + Color.GREY + "timescaledb " + Color.YELLOW + "✗"
-                                + Color.DARK_GREY + " | " + Color.GREY + "pg_trgm "
-                                + (trgmAvailable ? Color.GREEN + "✓" : Color.YELLOW + "✗")
-                                + Color.DARK_GREY + "]";
-                    }
-                    else {
-                        extTag = " " + Color.DARK_GREY + "[" + Color.GREY + "pg_trgm "
-                                + (trgmAvailable ? Color.GREEN + "✓" : Color.GREY + "✗")
-                                + Color.DARK_GREY + "]";
-                    }
-                    yield engineLabel + nativeTag + extTag;
-                }
-                case MYSQL -> caps.vendor().isMySqlFamily() ? caps.engineDisplayName() : "MySQL";
-            };
+        return formatDatabaseBase(s) + "  " + formatDatabaseHealthSuffix(s);
+    }
+
+    private static String formatDatabaseHealthSuffix(StatusSnapshot s) {
+        if (s.persistenceHalted()) {
+            return Color.RED + Phrase.build(Phrase.STATUS_HEALTH_HALTED);
         }
-        else {
-            base = s.databaseOpen()
+        if (!s.databaseReachable()) {
+            return Color.RED + Phrase.build(Phrase.STATUS_HEALTH_UNREACHABLE);
+        }
+        return Color.GREEN + Phrase.build(Phrase.STATUS_HEALTH_OK);
+    }
+
+    private static String formatDatabaseBase(StatusSnapshot s) {
+        DatabaseType type = s.databaseType();
+        if (type == null) {
+            return s.databaseOpen()
                     ? Phrase.build(Phrase.STATUS_INITIALIZED)
                     : Phrase.build(Phrase.STATUS_NOT_INITIALIZED);
         }
-        if (s.persistenceHalted()) {
-            return base + "  " + Color.RED + Phrase.build(Phrase.STATUS_HEALTH_HALTED);
+        DatabaseCapabilities caps = resolveCapabilities(s);
+        return switch (type) {
+            case POSTGRESQL_TIMESCALEDB -> formatTimescaleDatabaseBase(s, caps);
+            case POSTGRESQL -> formatPlainPostgresDatabaseBase(s, caps);
+            case MYSQL -> caps.vendor().isMySqlFamily() ? caps.engineDisplayName() : "MySQL";
+        };
+    }
+
+    private static String formatTimescaleDatabaseBase(StatusSnapshot s, DatabaseCapabilities caps) {
+        String engineLabel = caps.isPostgreSQL() ? caps.engineDisplayName() : "PostgreSQL";
+        String tsVer = formatTimescaleVersionSuffix(s.postgresInit(), caps);
+        String trgmTag = !hasPostgresExtensionState(s)
+                ? ""
+                : formatPgTrgmTag(resolvePgTrgmAvailable(s, caps), Color.YELLOW);
+        return engineLabel + " + TimescaleDB" + tsVer + trgmTag;
+    }
+
+    private static String formatTimescaleVersionSuffix(
+            PostgresSchema.InitializationResult pgInit,
+            DatabaseCapabilities caps) {
+        if (caps.timescaleVersion() != null) {
+            return " " + caps.timescaleVersion();
         }
-        if (!s.databaseReachable()) {
-            return base + "  " + Color.RED + Phrase.build(Phrase.STATUS_HEALTH_UNREACHABLE);
+        if (pgInit != null && !caps.timescaleAvailable()) {
+            return Color.YELLOW + " ✗";
         }
-        return base + "  " + Color.GREEN + Phrase.build(Phrase.STATUS_HEALTH_OK);
+        return "";
+    }
+
+    private static String formatPlainPostgresDatabaseBase(StatusSnapshot s, DatabaseCapabilities caps) {
+        PostgresSchema.InitializationResult pgInit = s.postgresInit();
+        boolean fellBack = pgInit != null && pgInit.fellBackFromTimescale();
+        String engineLabel = caps.isPostgreSQL() ? caps.engineDisplayName() : "PostgreSQL";
+        String nativeTag = (fellBack ? Color.YELLOW : Color.GREY)
+                + " (" + Phrase.build(Phrase.STATUS_DB_NATIVE_TAG) + ")";
+        String extTag = formatPlainPostgresExtTag(s, caps, fellBack);
+        return engineLabel + nativeTag + extTag;
+    }
+
+    private static String formatPlainPostgresExtTag(
+            StatusSnapshot s,
+            DatabaseCapabilities caps,
+            boolean fellBackFromTimescale) {
+        if (!hasPostgresExtensionState(s)) {
+            return "";
+        }
+        boolean trgmAvailable = resolvePgTrgmAvailable(s, caps);
+        if (fellBackFromTimescale) {
+            return " " + Color.DARK_GREY + "[" + Color.GREY + "timescaledb " + Color.YELLOW + "✗"
+                    + Color.DARK_GREY + " | " + Color.GREY + "pg_trgm "
+                    + (trgmAvailable ? Color.GREEN + "✓" : Color.YELLOW + "✗")
+                    + Color.DARK_GREY + "]";
+        }
+        return formatPgTrgmTag(trgmAvailable, Color.GREY);
+    }
+
+    private static String formatPgTrgmTag(boolean trgmAvailable, String missingColor) {
+        return " " + Color.DARK_GREY + "[" + Color.GREY + "pg_trgm "
+                + (trgmAvailable ? Color.GREEN + "✓" : missingColor + "✗")
+                + Color.DARK_GREY + "]";
     }
 
     private static String formatWatermark(int inMemory, int maxCapacity, NumberFormat nf) {

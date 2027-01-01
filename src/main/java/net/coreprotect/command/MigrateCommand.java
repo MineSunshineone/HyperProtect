@@ -84,105 +84,153 @@ public final class MigrateCommand {
         }
     }
 
-    private static void handleStart(CommandSender sender, String root, String[] args) {
-        if (ConfigHandler.databaseType == null || !ConfigHandler.databaseType.isPostgreSQL()) {
-            Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- "
-                    + Phrase.build(Phrase.MIGRATE_REQUIRE_POSTGRES));
-            return;
-        }
-        if (ConfigHandler.hikariDataSource == null) {
-            Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- "
-                    + Phrase.build(Phrase.MIGRATE_POOL_NOT_READY));
-            return;
-        }
-        if (MysqlToPostgresMigrator.isRunning()) {
-            Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.YELLOW + "- "
-                    + Phrase.build(Phrase.MIGRATE_ALREADY_RUNNING_HINT, root));
-            return;
-        }
-        String mysqlHost = Config.getGlobal().MYSQL_HOST;
-        String mysqlDb = Config.getGlobal().MYSQL_DATABASE;
-        if (mysqlHost == null || mysqlHost.isBlank() || mysqlDb == null || mysqlDb.isBlank()) {
-            Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- "
-                    + Phrase.build(Phrase.MIGRATE_MISSING_MYSQL_CONFIG));
-            return;
-        }
+    private record MysqlSource(String host, String database) {}
 
+    private static final class StartArgsState {
         String sourcePrefix = "co_";
         long minEpochSeconds = 0L;
         FilterMode filterMode = FilterMode.CLEAN;
+    }
 
-        for (int i = 2; i < args.length; i++) {
-            String raw = args[i];
-            if (raw == null || raw.isBlank()) continue;
-            String lower = raw.toLowerCase(Locale.ROOT);
-            if (lower.startsWith("prefix:") || lower.startsWith("p:")) {
-                String val = raw.substring(raw.indexOf(':') + 1).trim();
-                try {
-                    sourcePrefix = TablePrefix.of(val).raw();
-                }
-                catch (IllegalArgumentException e) {
-                    Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- "
-                            + Phrase.build(Phrase.MIGRATE_INVALID_PREFIX, val));
-                    return;
-                }
-            }
-            else if (lower.startsWith("t:") || lower.startsWith("time:")) {
-                long[] range = TimeParser.parseTime(new String[] { "migrate", raw });
-                if (range == null || range.length == 0 || range[0] <= 0L) {
-                    Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- "
-                            + Phrase.build(Phrase.MIGRATE_INVALID_TIME, raw));
-                    return;
-                }
-                minEpochSeconds = range[0];
-            }
-            else if (lower.startsWith("filter:") || lower.startsWith("f:")) {
-                String mode = lower.substring(lower.indexOf(':') + 1).trim();
-                if ("none".equals(mode) || "all".equals(mode)) {
-                    filterMode = FilterMode.NONE;
-                }
-                else if ("clean".equals(mode)) {
-                    filterMode = FilterMode.CLEAN;
-                }
-                else {
-                    Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- "
-                            + Phrase.build(Phrase.MIGRATE_INVALID_FILTER));
-                    return;
-                }
-            }
-            else {
-                Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- "
-                        + Phrase.build(Phrase.MIGRATE_UNKNOWN_PARAM, raw));
-                sendUsage(sender, root);
-                return;
-            }
+    private static void handleStart(CommandSender sender, String root, String[] args) {
+        MysqlSource source = resolveValidatedMysqlSource(sender, root);
+        if (source == null) {
+            return;
         }
 
-        Options options = new Options(sourcePrefix, minEpochSeconds, filterMode, 5_000, checkpointFile());
+        StartArgsState parsedArgs = parseStartArgs(sender, root, args);
+        if (parsedArgs == null) {
+            return;
+        }
+
+        Options options = new Options(parsedArgs.sourcePrefix, parsedArgs.minEpochSeconds,
+                parsedArgs.filterMode, 5_000, checkpointFile());
         OperationTiming.AsyncTimer timing = OperationTiming.handoff(sender, "/hp migrate");
         boolean started = false;
         try {
             started = MysqlToPostgresMigrator.startRelativeWindowAsync(options, Chat::console, timing::finish);
         }
         finally {
-            if (!started) timing.finish();
+            if (!started) {
+                timing.finish();
+            }
         }
         if (!started) {
             Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.YELLOW + "- "
                     + Phrase.build(Phrase.MIGRATE_ALREADY_RUNNING));
             return;
         }
-        String rangeText = minEpochSeconds > 0L
-                ? Phrase.build(Phrase.MIGRATE_RANGE_SINCE, Long.toString(Math.max(0, System.currentTimeMillis() / 1000L - minEpochSeconds)))
+        sendStartedSummary(sender, root, source, parsedArgs);
+    }
+
+    private static MysqlSource resolveValidatedMysqlSource(CommandSender sender, String root) {
+        if (ConfigHandler.databaseType == null || !ConfigHandler.databaseType.isPostgreSQL()) {
+            Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- "
+                    + Phrase.build(Phrase.MIGRATE_REQUIRE_POSTGRES));
+            return null;
+        }
+        if (ConfigHandler.databaseSnapshot().write() == null) {
+            Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- "
+                    + Phrase.build(Phrase.MIGRATE_POOL_NOT_READY));
+            return null;
+        }
+        if (MysqlToPostgresMigrator.isRunning()) {
+            Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.YELLOW + "- "
+                    + Phrase.build(Phrase.MIGRATE_ALREADY_RUNNING_HINT, root));
+            return null;
+        }
+        String mysqlHost = Config.getGlobal().MYSQL_HOST;
+        String mysqlDb = Config.getGlobal().MYSQL_DATABASE;
+        if (mysqlHost == null || mysqlHost.isBlank() || mysqlDb == null || mysqlDb.isBlank()) {
+            Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- "
+                    + Phrase.build(Phrase.MIGRATE_MISSING_MYSQL_CONFIG));
+            return null;
+        }
+        return new MysqlSource(mysqlHost, mysqlDb);
+    }
+
+    private static StartArgsState parseStartArgs(CommandSender sender, String root, String[] args) {
+        StartArgsState state = new StartArgsState();
+        for (int i = 2; i < args.length; i++) {
+            String raw = args[i];
+            if (raw == null || raw.isBlank()) {
+                continue;
+            }
+            if (!applyStartArgument(sender, root, raw, state)) {
+                return null;
+            }
+        }
+        return state;
+    }
+
+    private static boolean applyStartArgument(CommandSender sender, String root, String raw, StartArgsState state) {
+        String lower = raw.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("prefix:") || lower.startsWith("p:")) {
+            return applyPrefixArg(sender, raw, state);
+        }
+        if (lower.startsWith("t:") || lower.startsWith("time:")) {
+            return applyTimeArg(sender, raw, state);
+        }
+        if (lower.startsWith("filter:") || lower.startsWith("f:")) {
+            return applyFilterArg(sender, lower, state);
+        }
+        Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- "
+                + Phrase.build(Phrase.MIGRATE_UNKNOWN_PARAM, raw));
+        sendUsage(sender, root);
+        return false;
+    }
+
+    private static boolean applyPrefixArg(CommandSender sender, String raw, StartArgsState state) {
+        String val = raw.substring(raw.indexOf(':') + 1).trim();
+        try {
+            state.sourcePrefix = TablePrefix.of(val).raw();
+            return true;
+        }
+        catch (IllegalArgumentException e) {
+            Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- "
+                    + Phrase.build(Phrase.MIGRATE_INVALID_PREFIX, val));
+            return false;
+        }
+    }
+
+    private static boolean applyTimeArg(CommandSender sender, String raw, StartArgsState state) {
+        long[] range = TimeParser.parseTime(new String[] { "migrate", raw });
+        if (range == null || range.length == 0 || range[0] <= 0L) {
+            Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- "
+                    + Phrase.build(Phrase.MIGRATE_INVALID_TIME, raw));
+            return false;
+        }
+        state.minEpochSeconds = range[0];
+        return true;
+    }
+
+    private static boolean applyFilterArg(CommandSender sender, String lower, StartArgsState state) {
+        String mode = lower.substring(lower.indexOf(':') + 1).trim();
+        if ("none".equals(mode) || "all".equals(mode)) {
+            state.filterMode = FilterMode.NONE;
+            return true;
+        }
+        if ("clean".equals(mode)) {
+            state.filterMode = FilterMode.CLEAN;
+            return true;
+        }
+        Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.RED + "- "
+                + Phrase.build(Phrase.MIGRATE_INVALID_FILTER));
+        return false;
+    }
+
+    private static void sendStartedSummary(CommandSender sender, String root, MysqlSource source, StartArgsState state) {
+        String rangeText = state.minEpochSeconds > 0L
+                ? Phrase.build(Phrase.MIGRATE_RANGE_SINCE, Long.toString(Math.max(0, System.currentTimeMillis() / 1000L - state.minEpochSeconds)))
                 : Phrase.build(Phrase.MIGRATE_RANGE_ALL);
-        String filterText = filterMode == FilterMode.CLEAN
+        String filterText = state.filterMode == FilterMode.CLEAN
                 ? Phrase.build(Phrase.MIGRATE_FILTER_CLEAN)
                 : Phrase.build(Phrase.MIGRATE_FILTER_NONE);
         Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.GREEN + "- "
                 + Phrase.build(Phrase.MIGRATE_STARTED));
         Chat.sendMessage(sender, Color.GREY + Phrase.build(Phrase.MIGRATE_STARTED_SOURCE,
-                Color.WHITE + mysqlHost + "/" + mysqlDb + Color.GREY,
-                Color.WHITE + sourcePrefix + Color.GREY,
+                Color.WHITE + source.host() + "/" + source.database() + Color.GREY,
+                Color.WHITE + state.sourcePrefix + Color.GREY,
                 Color.WHITE + rangeText));
         Chat.sendMessage(sender, Color.GREY + Phrase.build(Phrase.MIGRATE_STARTED_FILTER,
                 Color.WHITE + filterText + Color.GREY,
