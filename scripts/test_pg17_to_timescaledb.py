@@ -44,7 +44,8 @@ def exercise(db, dsn, owner):
     fails(PREP, '42P06')
     run('ALTER SCHEMA hp_pg17_backup RENAME TO existing_backup; ALTER TABLE hp_session RENAME TO old_session')
     fails(PREP, 'P0001')
-    run('ALTER TABLE old_session RENAME TO hp_session'); run(PREP)
+    run('ALTER TABLE old_session RENAME TO hp_session')
+    run(PREP)
     fails(CLEAN, 'P0001')
 
     run('CREATE FUNCTION test_now() RETURNS bigint LANGUAGE SQL STABLE AS $$ SELECT 11::bigint $$')
@@ -65,9 +66,11 @@ def exercise(db, dsn, owner):
         return run("SELECT scheduled FROM timescaledb_information.jobs WHERE proc_name='policy_compression' ORDER BY hypertable_name").fetchall()
 
     fails(COPY.replace("'hp_pg17_backup'", "'wrong_backup'"), '42P01')
-    run('ALTER TABLE hp_pg17_backup.hp_session RENAME TO other_session'); fails(COPY,'P0001')
+    run('ALTER TABLE hp_pg17_backup.hp_session RENAME TO other_session')
+    fails(COPY, 'P0001')
     run('ALTER TABLE hp_pg17_backup.other_session RENAME TO hp_session')
-    run('ALTER TABLE hp_pg17_backup.hp_chat ADD COLUMN source_only text'); fails(COPY,'P0001')
+    run('ALTER TABLE hp_pg17_backup.hp_chat ADD COLUMN source_only text')
+    fails(COPY, 'P0001')
     run('ALTER TABLE hp_pg17_backup.hp_chat DROP COLUMN source_only')
     assert schedules() == [(True,), (False,)]
     # FORCE applies even to the table owner. The directly-read leaf hides one real row.
@@ -81,11 +84,13 @@ def exercise(db, dsn, owner):
     run(f'ALTER TABLE {leaf} DISABLE ROW LEVEL SECURITY')
     assert one(f'SELECT count(*) FROM {leaf}') == 2
     run("INSERT INTO hp_chat VALUES (10,1,'\\xff'),(12,3,NULL)")  # same key, different payload + extra event
-    fails(COPY,'P0001'); assert schedules() == [(False,), (False,)]
+    fails(COPY, 'P0001')
+    assert schedules() == [(False,), (False,)]
     assert one('SELECT count(*) FROM hp_block') == 2  # preceding partition was committed
     fails(CLEAN,'P0001')
     # Retry while paused; abort recovery must still restore the original mixed state.
-    fails(COPY,'P0001'); run(COPY.replace("operation TEXT := 'copy'", "operation TEXT := 'restore_jobs'"))
+    fails(COPY, 'P0001')
+    run(COPY.replace("operation TEXT := 'copy'", "operation TEXT := 'restore_jobs'"))
     assert schedules() == [(True,), (False,)]
     fails(CLEAN,'P0001')
     run('DELETE FROM hp_chat WHERE rowid=1')
@@ -111,19 +116,25 @@ def exercise(db, dsn, owner):
     for t in TABLES:
         assert not one(f'SELECT EXISTS (SELECT * FROM hp_pg17_backup.hp_{t} EXCEPT SELECT * FROM hp_{t})')
     # Same target OID, but a row deleted or its payload changed since verification.
-    run('DELETE FROM hp_chat WHERE rowid=2'); fails(CLEAN, 'P0001', message='rowid=2')
+    run('DELETE FROM hp_chat WHERE rowid=2')
+    fails(CLEAN, 'P0001', message='rowid=2')
     assert one('SELECT count(*) FROM hp_pg17_backup.hp_block') == 2  # prior drops rolled back
-    run(COPY); run("UPDATE hp_chat SET payload='changed' WHERE rowid=2")
-    fails(CLEAN, 'P0001', message='rowid=2'); run('UPDATE hp_chat SET payload=NULL WHERE rowid=2')
+    run(COPY)
+    run("UPDATE hp_chat SET payload='changed' WHERE rowid=2")
+    fails(CLEAN, 'P0001', message='rowid=2')
+    run('UPDATE hp_chat SET payload=NULL WHERE rowid=2')
     # Rechecking the backup parent must not silently omit hidden rows either.
     run('ALTER TABLE hp_pg17_backup.hp_chat ENABLE ROW LEVEL SECURITY; ALTER TABLE hp_pg17_backup.hp_chat FORCE ROW LEVEL SECURITY')
-    fails(CLEAN, '42501'); run('ALTER TABLE hp_pg17_backup.hp_chat DISABLE ROW LEVEL SECURITY')
+    fails(CLEAN, '42501')
+    run('ALTER TABLE hp_pg17_backup.hp_chat DISABLE ROW LEVEL SECURITY')
     assert one('SHOW row_security') == 'on'
     with db.transaction():
         run('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
         fails(CLEAN, 'P0001', message='READ COMMITTED')  # context exit rolls back aborted transaction
-    run('CREATE VIEW outside_dependency AS SELECT * FROM hp_pg17_backup.hp_sign'); fails(CLEAN,'2BP01')
-    run('DROP VIEW outside_dependency; CREATE TABLE hp_pg17_backup.unrelated(n int)'); fails(CLEAN,'2BP01')
+    run('CREATE VIEW outside_dependency AS SELECT * FROM hp_pg17_backup.hp_sign')
+    fails(CLEAN, '2BP01')
+    run('DROP VIEW outside_dependency; CREATE TABLE hp_pg17_backup.unrelated(n int)')
+    fails(CLEAN, '2BP01')
     assert one('SELECT count(*) FROM hp_pg17_backup.migration_sources') == 9
     run('DROP TABLE hp_pg17_backup.unrelated')
     # Hold the last source so cleanup stops after verifying the first tables, then
