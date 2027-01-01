@@ -46,7 +46,6 @@ import net.coreprotect.model.BlockGroup;
 import net.coreprotect.model.action.EntityActionFilter;
 import net.coreprotect.model.action.LookupActions;
 import net.coreprotect.model.entity.EntitySpawnRecord;
-import net.coreprotect.model.item.InventorySources;
 import net.coreprotect.model.lookup.EntityLookupContext;
 import net.coreprotect.model.lookup.LookupRollbackState;
 import net.coreprotect.model.rollback.RollbackRowSnapshot;
@@ -62,6 +61,7 @@ import net.coreprotect.utility.WorldUtils;
 
 import top.minesunshineone.hyperprotect.rollback.ChunkRows;
 import top.minesunshineone.hyperprotect.rollback.RollbackReadBudget;
+import top.minesunshineone.hyperprotect.rollback.RollbackRows.Cursor;
 
 public class Rollback extends RollbackUtil {
 
@@ -247,18 +247,18 @@ public class Rollback extends RollbackUtil {
 
     private static EntityRollbackData collectAndLoadEntityData(RollbackSession session, List<Object[]> lookupList) throws Exception {
         EntityRollbackData data = new EntityRollbackData(session.actionList.contains(LookupActions.ITEM));
-        for (Object[] row : lookupList) {
-            classifyPrimaryEntityRow(row, data);
-        }
+        Cursor rows = new Cursor(lookupList);
+        while (rows.next()) classifyPrimaryEntityRow(rows, data);
         data.entitySpawnRecords = EntitySpawnStatement.loadRecords(session.statement.getConnection(), data.entitySpawnRowIds);
         if (data.entitySpawnRecords.size() != data.entitySpawnRowIds.size()) {
             warnMissingEntityRows("Skipping entity spawn rows with missing tracking data", data.entitySpawnRowIds, data.entitySpawnRecords.keySet());
         }
         data.entityKillRecords = EntitySpawnStatement.loadRecordsByKillRowIds(session.statement.getConnection(), data.entityKillRowIds);
         if (!data.entityKillRecords.isEmpty()) {
-            for (Object[] row : lookupList) {
-                if (!entityContainer(row) && trackedKill(row, data.entityKillRecords)) {
-                    data.trackedKillList.add(row);
+            Cursor kills = new Cursor(lookupList);
+            while (kills.next()) {
+                if (!kills.entityContainer() && trackedKill(kills, data.entityKillRecords)) {
+                    data.trackedKillList.add(kills.materialize());
                 }
             }
         }
@@ -266,22 +266,17 @@ public class Rollback extends RollbackUtil {
         return data;
     }
 
-    private static void classifyPrimaryEntityRow(Object[] row, EntityRollbackData data) {
-        if (row.length > 15 && entityContainer(row)) {
-            if (data.inventoryRollback) {
-                data.entityContainerInventoryList.add(row);
-            }
-            else {
-                data.entityContainerList.add(row);
-                data.entityContainerTrackingRowIds.add((Integer) row[15]);
-            }
+    private static void classifyPrimaryEntityRow(Cursor row, EntityRollbackData data) {
+        if (row.entityContainer()) {
+            if (data.inventoryRollback) data.entityContainerInventoryList.add(row.materialize());
+            else data.addContainer(row.materialize());
         }
-        else if ((Integer) row[8] == LookupActions.ENTITY_SPAWN) {
-            data.spawnList.add(row);
-            data.entitySpawnRowIds.add((Integer) row[7]);
+        else if (row.action() == LookupActions.ENTITY_SPAWN) {
+            data.spawnList.add(row.materialize());
+            data.entitySpawnRowIds.add(row.data());
         }
-        else if ((Integer) row[8] == LookupActions.ENTITY_KILL && (Integer) row[7] > 0) {
-            data.entityKillRowIds.add((Integer) row[7]);
+        else if (row.action() == LookupActions.ENTITY_KILL && row.data() > 0) {
+            data.entityKillRowIds.add(row.data());
         }
     }
 
@@ -311,11 +306,9 @@ public class Rollback extends RollbackUtil {
                 return null;
             }
             if (!entityData.inventoryRollback) {
-                for (Object[] row : itemList) {
-                    if (entityContainer(row)) {
-                        entityData.entityContainerList.add(row);
-                        entityData.entityContainerTrackingRowIds.add((Integer) row[15]);
-                    }
+                Cursor rows = new Cursor(itemList);
+                while (rows.next()) {
+                    if (rows.entityContainer()) entityData.addContainer(rows.materialize());
                 }
             }
         }
@@ -382,40 +375,40 @@ public class Rollback extends RollbackUtil {
     }
 
     private static void scanChunkRows(RollbackSession session, RollbackReadBudget budget, ChunkPartition partition, EntityRollbackData entityData, List<Object[]> scanList, Integer inventoryDispatchWorld, boolean itemPass) throws Exception {
-        for (int rowIndex = 0; rowIndex < scanList.size(); rowIndex++) {
-            Object[] result = scanList.get(rowIndex);
+        Cursor result = new Cursor(scanList);
+        while (result.next()) {
             if (shouldSkipPartitionRow(session, entityData, partition, result, itemPass)) {
                 continue;
             }
-            indexPartitionRow(session, budget, partition, entityData.inventoryRollback, scanList, rowIndex, result, inventoryDispatchWorld, itemPass);
+            indexPartitionRow(session, budget, partition, entityData.inventoryRollback, scanList, result, inventoryDispatchWorld, itemPass);
         }
     }
 
-    private static boolean shouldSkipPartitionRow(RollbackSession session, EntityRollbackData entityData, ChunkPartition partition, Object[] result, boolean itemPass) {
+    private static boolean shouldSkipPartitionRow(RollbackSession session, EntityRollbackData entityData, ChunkPartition partition, Cursor result, boolean itemPass) {
         if (itemPass) {
-            return !entityData.inventoryRollback && entityContainer(result);
+            return !entityData.inventoryRollback && result.entityContainer();
         }
-        if (entityContainer(result) || (Integer) result[8] == LookupActions.ENTITY_SPAWN || trackedKill(result, entityData.entityKillRecords)) {
+        if (result.entityContainer() || result.action() == LookupActions.ENTITY_SPAWN || trackedKill(result, entityData.entityKillRecords)) {
             return true;
         }
         if (isUnrolledLegacyEntityKill(session, result)) {
-            partition.legacyKillIds.add((Integer) result[7]);
+            partition.legacyKillIds.add(result.data());
         }
         return false;
     }
 
-    private static boolean isUnrolledLegacyEntityKill(RollbackSession session, Object[] result) {
+    private static boolean isUnrolledLegacyEntityKill(RollbackSession session, Cursor result) {
         if (session.rollbackType != 0 || session.preview != 0) {
             return false;
         }
-        return (Integer) result[8] == LookupActions.ENTITY_KILL && (Integer) result[7] > 0 && MaterialUtils.rolledBack((Integer) result[9], false) == 0;
+        return result.action() == LookupActions.ENTITY_KILL && result.data() > 0 && MaterialUtils.rolledBack(result.rolledBack(), false) == 0;
     }
 
-    private static void indexPartitionRow(RollbackSession session, RollbackReadBudget budget, ChunkPartition partition, boolean inventoryRollback, List<Object[]> scanList, int rowIndex, Object[] result, Integer inventoryDispatchWorld, boolean itemPass) throws Exception {
-        int userId = (Integer) result[2];
-        int rowX = (Integer) result[3];
-        int rowZ = (Integer) result[5];
-        int rowWorldId = (inventoryDispatchWorld != null && itemPass) ? inventoryDispatchWorld : (Integer) result[10];
+    private static void indexPartitionRow(RollbackSession session, RollbackReadBudget budget, ChunkPartition partition, boolean inventoryRollback, List<Object[]> scanList, Cursor result, Integer inventoryDispatchWorld, boolean itemPass) throws Exception {
+        int userId = result.userId();
+        int rowX = result.x();
+        int rowZ = result.z();
+        int rowWorldId = (inventoryDispatchWorld != null && itemPass) ? inventoryDispatchWorld : result.worldId();
         long chunkKey = inventoryRollback ? 0 : (((rowX >> 4) & 0xffffffffL) | (((rowZ >> 4) & 0xffffffffL) << 32));
 
         registerChunkDistanceIfAbsent(partition.chunkList, chunkKey, rowX, rowZ, session.location);
@@ -423,7 +416,7 @@ public class Rollback extends RollbackUtil {
 
         partition.worldList.add(rowWorldId);
         HashMap<Integer, HashMap<Long, ChunkRows>> targetMap = itemPass ? partition.itemDataList : partition.dataList;
-        appendChunkRowIndex(budget, targetMap, rowWorldId, chunkKey, scanList, rowIndex, session.rollbackType == 1);
+        appendChunkRowIndex(budget, targetMap, rowWorldId, chunkKey, scanList, result.index(), session.rollbackType == 1);
     }
 
     private static void registerChunkDistanceIfAbsent(TreeMap<Long, Integer> chunkList, long chunkKey, int rowX, int rowZ, Location location) {
@@ -521,7 +514,7 @@ public class Rollback extends RollbackUtil {
             sendAborted(session.user);
             return false;
         }
-        budget.verifyHeadroom();
+        budget.verifyHeadroom(session.captureBuilder != null && session.preview == 0);
         return session.admission == null || session.admission.getAsBoolean();
     }
 
@@ -622,6 +615,11 @@ public class Rollback extends RollbackUtil {
         private Map<Integer, EntitySpawnRecord> entitySpawnRecords;
         private Map<Integer, EntitySpawnRecord> entityKillRecords;
         private final Map<Integer, List<Object>> entityKillData = new HashMap<>();
+
+        private void addContainer(Object[] row) {
+            entityContainerList.add(row);
+            entityContainerTrackingRowIds.add((Integer) row[15]);
+        }
 
         private EntityRollbackData(boolean inventoryRollback) {
             this.inventoryRollback = inventoryRollback;
@@ -1271,12 +1269,8 @@ public class Rollback extends RollbackUtil {
         return rows == null ? Collections.emptyList() : rows;
     }
 
-    private static boolean entityContainer(Object[] row) {
-        return row[14] instanceof Integer source && source == InventorySources.ENTITY_CONTAINER;
-    }
-
-    private static boolean trackedKill(Object[] row, Map<Integer, EntitySpawnRecord> records) {
-        return (Integer) row[8] == LookupActions.ENTITY_KILL && records.containsKey((Integer) row[7]);
+    private static boolean trackedKill(Cursor row, Map<Integer, EntitySpawnRecord> records) {
+        return row.action() == LookupActions.ENTITY_KILL && records.containsKey(row.data());
     }
 
     private static boolean containsChunk(HashMap<Long, ChunkRows> data, long chunkKey) {

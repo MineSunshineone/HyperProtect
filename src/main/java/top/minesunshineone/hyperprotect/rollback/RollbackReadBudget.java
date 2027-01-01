@@ -13,6 +13,7 @@ import net.coreprotect.model.rollback.SignRollbackChange;
 public final class RollbackReadBudget implements AutoCloseable {
     private static final ThreadLocal<RollbackReadBudget> ACTIVE = new ThreadLocal<>();
     private static final long SAMPLE_BYTES = 4L * MemoryConfig.MIB;
+    private static final long UNDO_BYTES_PER_ROW = 72L;
     private static final Set<AtomicLong> ACTIVE_CHARGES = ConcurrentHashMap.newKeySet();
     private final AtomicLong sampledBytes = new AtomicLong();
     private final RollbackReadBudget previous;
@@ -22,6 +23,7 @@ public final class RollbackReadBudget implements AutoCloseable {
     private long remaining;
     private long untilSample;
     private long sampleWindow;
+    private long rows;
 
     private RollbackReadBudget(long bytes, boolean elastic, LongSupplier heapAllowance) {
         this.windowBytes = bytes;
@@ -86,7 +88,17 @@ public final class RollbackReadBudget implements AutoCloseable {
 
     /** Final check after grouping/metadata loads, before any region task is scheduled. */
     public void verifyHeadroom() {
-        sampleHeap(0);
+        verifyHeadroom(false);
+    }
+
+    public void verifyHeadroom(boolean captureUndo) {
+        // At 75% load a growing primitive ID/time map can use ~43 B/row, plus 24 B for
+        // sorted IDs and time pairs. Check live headroom before any world changes.
+        verifyWorkspace(captureUndo ? rows * UNDO_BYTES_PER_ROW : 0L);
+    }
+
+    void verifyWorkspace(long bytes) {
+        sampleHeap(bytes);
     }
 
     void charge(Object[] row) {
@@ -101,6 +113,7 @@ public final class RollbackReadBudget implements AutoCloseable {
             }
         }
         charge(cost);
+        rows++;
     }
 
     public void charge(long bytes) {

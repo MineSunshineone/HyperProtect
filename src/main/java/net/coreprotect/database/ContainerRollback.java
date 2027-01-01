@@ -108,7 +108,7 @@ public class ContainerRollback extends Rollback {
             sendAborted(req.user(), "Database persistence halted before container rollback updates could be queued.");
             return false;
         }
-        budget.verifyHeadroom();
+        budget.verifyHeadroom(req.captureBuilder() != null);
         if (!isLocationAndAdmissionValid(req.location(), req.admission())) {
             return false;
         }
