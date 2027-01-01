@@ -4,6 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/MineSunshineone/HyperProtect/actions/workflows/build.yml"><img src="https://github.com/MineSunshineone/HyperProtect/actions/workflows/build.yml/badge.svg" alt="CI" /></a>
+  <a href="https://www.codefactor.io/repository/github/minesunshineone/hyperprotect"><img src="https://www.codefactor.io/repository/github/minesunshineone/hyperprotect/badge" alt="CodeFactor" /></a>
   <a href="https://bstats.org/plugin/bukkit/HyperProtect/35912"><img src="https://img.shields.io/bstats/servers/35912?label=bStats%20Servers&color=3b82f6" alt="bStats Servers" /></a>
   <a href="https://github.com/MineSunshineone/HyperProtect/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Artistic--2.0-blue.svg" alt="Artistic License 2.0" /></a>
   <img src="https://img.shields.io/badge/Paper%20%2F%20Folia-1.21%E2%80%9326.4.1-orange" alt="Paper & Folia 1.21-26.4.1" />
@@ -39,7 +40,7 @@
 - **Paper 与 Folia 1.21–26.4.1 原生适配**：区域安全的异步查询、游标分页与直达跳页、6 ms 协作式 Folia 区域分片回滚。
 - **CraftEngine 与 WorldEdit 联动**：软依赖支持 CraftEngine 自定义方块、家具、物品与中文名，完整兼容 WorldEdit 与 FAWE。
 - **防刷屏默认配置与 `x9999` 合并**：默认关闭自然水流/岩浆流动与农场空载具环境销毁噪声（玩家倒桶、爆炸、命名/载客载具及非空容器载具仍完整记录）；红石机器高频容器传输自动合并至 `x9999`。
-- **在线迁移与中文体验**：`/hp migrate` 支持旧版 CoreProtect MySQL 断点续传迁移；内置 `zh-cn` / `zh-tw` / `en`、中文参数（如 `t:7天`、`a:容器`、`b:橡木楼梯`）、可点击分页与 Modrinth 更新检查。
+- **断点迁移与中文体验**：`/hp migrate` 支持旧版 CoreProtect MySQL 断点续传迁移；内置 `zh-cn` / `zh-tw` / `en`、中文参数（如 `t:7天`、`a:容器`、`b:橡木楼梯`）、可点击分页与 Modrinth 更新检查。
 
 ## 存储引擎对比与实测
 
@@ -71,7 +72,7 @@
   - **推荐**：**PostgreSQL 18.7+**（兼容 `17.12+`）+ **TimescaleDB `2.32.3+`**（支持 `2.17–2.32+`，PG 18 需 `>= 2.23`）+ `pg_trgm`
   - **同时支持**：原生 **PostgreSQL 18.7+ / 17 / 19**（`20` 待验证）；**MySQL 8.0 / 8.4 LTS / 9.7 LTS / 26.10**；**MariaDB 11.4 / 11.8 LTS**
 
-首次启动前需先在 PostgreSQL 宿主机安装 TimescaleDB 并重启数据库：
+仅使用 TimescaleDB 时，需在首次启动前于 PostgreSQL 宿主机安装 TimescaleDB 并重启数据库：
 
 - [Windows 安装文档](https://docs.timescaledb.cn/self-hosted/latest/install/installation-windows/)
 - [Linux 安装文档](https://docs.timescaledb.cn/self-hosted/latest/install/installation-linux/)
@@ -91,7 +92,7 @@ postgresql-username: hyperprotect
 postgresql-password: "" # 或通过 HYPERPROTECT_PG_PASSWORD 环境变量注入
 ```
 
-3. **自动启用扩展**：启动时插件会自动尝试启用 `timescaledb`（当目标库尚未建立原生分区表时）与 `pg_trgm`。若扩展未安装、无权限或库内已有原生分区表，会自动回退至原生 PostgreSQL 分区模式，并在日志和 `/hp status` 提示。使用非超级用户账号时，先由管理员执行一次：
+3. **自动启用扩展**：启动时插件会自动尝试启用 `timescaledb`（当目标库尚未建立原生分区表时）与 `pg_trgm`。若 `timescaledb` 不可用或库内已有原生分区表，会自动回退至原生 PostgreSQL 分区模式，并在日志和 `/hp status` 提示。使用非超级用户账号时，先由管理员执行一次：
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS timescaledb;
@@ -99,7 +100,7 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm;
 ```
 
    若打算直接使用原生 PostgreSQL，将 `database-type` 设为 `postgresql` 即可消除提醒。
-4. **数据迁移**：原生 PostgreSQL 可直接继续使用。如需转为 TimescaleDB，请参阅[停服迁移指南](scripts/README_CN.md)；导入旧版 CoreProtect MySQL 请使用 `/hp migrate`（而非 `/hp database optimize`）。
+4. **数据迁移**：原生 PostgreSQL 可直接继续使用。如需转为 TimescaleDB，请参阅[停服迁移指南](scripts/README_CN.md)；[旧版 CoreProtect MySQL 导入](docs/commands.md#hp-migrate)写入独立暂存表，默认 `clean` 会跳过聊天、命令、进退服和部分机器及自然事件。导入全部支持的历史请用 `/hp migrate start filter:none`。核验控制台输出的暂存前缀和数据、确认导入期间的新增记录已妥善处理，再停服切换 `table-prefix` 并重启。
 
 ## 升级说明
 

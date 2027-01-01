@@ -29,7 +29,8 @@ SELECT n.nspname AS schema, c.relname, c.relkind
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = current_schema() AND c.relname = 'hp_block';
 
--- 3) 确认是否为超表（正常返回 1 行 `hp_block`）
+-- 3) 仅在第 1 条查询返回 timescaledb 时执行，否则跳至第二步安装扩展。
+-- hp_block 已是超表时返回 1 行，原生分区表返回 0 行。
 SELECT hypertable_name FROM timescaledb_information.hypertables
 WHERE hypertable_schema = current_schema() AND hypertable_name = 'hp_block';
 ```

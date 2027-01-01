@@ -10,7 +10,7 @@ HyperProtect 仅支持外部数据库（不提供嵌入式 SQLite）。新安装
 
 | 数据库引擎 | 支持版本 | 说明 |
 | :--- | :--- | :--- |
-| `timescaledb`（默认） | PG `18.7+`（推荐）/ `17.12+`，TimescaleDB `2.17–2.32+`（PG 18 需 `>= 2.23`，推荐 `2.32.3+`） | 启动时尝试启用 `timescaledb` 和 `pg_trgm`；若扩展不可用或已存在原生分区表，自动回退至原生 PG 分区并在启动日志与 `/hp status` 提示。 |
+| `timescaledb`（默认） | PG `18.7+`（推荐）/ `17.12+`，TimescaleDB `2.17–2.32+`（PG 18 需 `>= 2.23`，推荐 `2.32.3+`） | 启动时尝试启用 `timescaledb` 和 `pg_trgm`；若 `timescaledb` 不可用或已存在原生分区表，自动回退至原生 PG 分区。仅缺少 `pg_trgm` 不会触发回退。 |
 | `postgresql` | PG `17 / 18.7+ / 19`（`20` 待验证） | 原生声明式分区。日后迁移至 TimescaleDB 见[迁移指南](../scripts/README_CN.md)。 |
 | `mysql` | MySQL `8.0 / 8.4 LTS / 9.7 LTS / 26.10`，MariaDB `11.4 / 11.8 LTS` | 单表关系存储。 |
 
@@ -113,7 +113,7 @@ timescaledb-cold-merge-max-mib: 4096   # 整组已记录压缩体积上限（1�
 
 在 `plugins/HyperProtect/` 下新建 `<世界文件夹名>.yml`（如 `world_nether.yml`）覆盖局部日志项，重启或 `/hp reload` 生效；省略项继承 `config.yml`。
 
-- 示例：在 `world_nether.yml` 仅写入 `rollback-entities: false`，即可单独关闭下界实体回滚。
+- 示例：在 `world_nether.yml` 中设置 `entity-kills: false`，可单独关闭下界的实体击杀日志。`rollback-entities` 读取全局配置，不支持按世界覆盖。
 
 ## 排除特定日志（`blacklist.txt`）
 

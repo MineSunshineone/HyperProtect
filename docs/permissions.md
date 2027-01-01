@@ -10,8 +10,8 @@ Permissions defined in `plugin.yml`.
 | `coreprotect.*` | `op` | All commands and lookup sub-permissions (except `coreprotect.give`) |
 | `coreprotect.inspect` | `op` | `/hp inspect` |
 | `coreprotect.lookup` | `op` | `/hp lookup` and all `coreprotect.lookup.*` child permissions |
-| `coreprotect.rollback` | `op` | `/hp rollback` (plus `apply`, `cancel`, `undo`) |
-| `coreprotect.restore` | `op` | `/hp restore` (plus `apply`, `cancel`, `undo`) |
+| `coreprotect.rollback` | `op` | `/hp rollback`, apply its preview, or undo a restore |
+| `coreprotect.restore` | `op` | `/hp restore`, apply its preview, or undo a rollback |
 | `coreprotect.teleport` | `op` | `/hp teleport` |
 | `coreprotect.help` | `op` | `/hp help` |
 | `coreprotect.purge` | `op` | `/hp purge` |
@@ -22,6 +22,8 @@ Permissions defined in `plugin.yml`.
 | `coreprotect.migrate` | `op` | `/hp migrate` |
 | `coreprotect.networking` | `op` | Networking API and `/hp network-debug` |
 | `coreprotect.give` | `false` | `/hp give` |
+
+Either rollback or restore permission allows `/hp cancel`. `/hp apply` checks the previewed action; `/hp undo` checks the reverse action.
 
 ## Lookup Child Permissions
 
@@ -47,6 +49,6 @@ All default to `op` (and are included in `coreprotect.lookup`). Negate individua
 
 | Permission | Default | Controls |
 | :--- | :--- | :--- |
-| `coreprotect.co` | `true` | Access to `/hp`, `/hyperprotect`, and `/co` |
-| `coreprotect.core` | `false` | Access to `/core` |
-| `coreprotect.coreprotect` | `false` | Access to `/coreprotect` |
+| `coreprotect.co` | `true` | Root command and all aliases, including `/core` and `/coreprotect` |
+| `coreprotect.core` | `false` | Fallback `/core` label for inspector links; does not grant command access |
+| `coreprotect.coreprotect` | `false` | Fallback `/coreprotect` label for inspector links; does not grant command access |

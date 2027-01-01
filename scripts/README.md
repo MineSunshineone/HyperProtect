@@ -29,7 +29,8 @@ SELECT n.nspname AS schema, c.relname, c.relkind
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = current_schema() AND c.relname = 'hp_block';
 
--- 3) Confirm hypertable (expected: 1 row `hp_block`)
+-- 3) Run only if query 1 returned timescaledb. Otherwise skip to Step 2.
+-- A migrated hp_block returns one row; native partitioning returns none.
 SELECT hypertable_name FROM timescaledb_information.hypertables
 WHERE hypertable_schema = current_schema() AND hypertable_name = 'hp_block';
 ```

@@ -8,7 +8,8 @@ All commands accept `/hp`, `/hyperprotect`, `/co`, `/core`, or `/coreprotect`. E
 | :--- | :--- | :--- |
 | `/hp help` | — | List commands in-game |
 | [`/hp inspect`](#hp-inspect) | `i`, `inspector` | Toggle the block/container inspector |
-| [`/hp lookup`](#hp-lookup) | `l`, `page` (`pg`) | Query recorded history |
+| [`/hp lookup`](#hp-lookup) | `l` | Query recorded history |
+| `/hp page <page>[:<lines>]` | `pg` | Navigate existing results; does not start a new lookup |
 | [`/hp rollback`](#hp-rollback--hp-restore) | `rb`, `ro` | Revert recorded changes |
 | [`/hp restore`](#hp-rollback--hp-restore) | `rs`, `re` | Reapply rolled-back changes |
 | `/hp apply` / `cancel` / `undo` | — | Confirm/cancel a `#preview` or reverse your last rollback/restore |
@@ -42,7 +43,10 @@ Nearly all parameters are optional; lookups search globally unless `r:` is set.
 
 ### `/hp rollback` & `/hp restore`
 
-Use the same parameters as `/hp lookup`. Without `r:`, a default radius of `10` applies (use `r:#global` for all worlds). Add `#preview` to test first, then run `/hp apply` or `/hp cancel`. Run `/hp undo` to reverse the last rollback or restore.
+For ordinary in-game block rollbacks and restores, omitting `r:` uses `default-radius` (10 blocks by default). Set `r:10` for an explicit limit or `r:#global` for all worlds. The console has no default radius. A numeric radius requires a center; without one the command is rejected. Lookup-only filters such as `count:` do not apply.
+
+- **Inventory**: `a:inventory` requires named, online players. Without `r:` it can affect transactions **across all worlds**, regardless of `default-radius`. Check the matching history with `/hp lookup` first.
+- **Preview**: Use `#preview` in-game, then `/hp apply` or `/hp cancel`. Container, inventory, and sign transactions do not support rollback/restore previews. `/hp undo` reverses the last rollback or restore.
 
 ### `/hp purge`
 
@@ -52,7 +56,7 @@ Deletes historical records (never world blocks or live entities). **Back up your
 /hp purge t:<time> [r:<world|radius>] [i:<include>] [e:<exclude>] [a:kill] [#preview] [#optimize]
 ```
 
-- **Minimum age**: `>30d` in-game; `>24h` from console. Example: `/hp purge t:30d` keeps the last 30 days.
+- **Minimum age**: `≥30d` in-game; `≥24h` from console. Example: `/hp purge t:30d` keeps the last 30 days.
 - **World filter**: `r:#world_nether` limits deletion to that world.
 - **Radius filter (in-game only)**: `r:50` or `r:50x10` (horizontal × vertical, capped by `max-radius`). Must be combined with `i:` or `a:kill`; applies to your current world only (cannot combine with `r:#world`).
 - **Blocks & entity kills**:
@@ -80,7 +84,10 @@ Requires `coreprotect.database` (OP by default). See [docs/config.md](config.md#
 
 ### `/hp migrate`
 
-Stream legacy CoreProtect MySQL history into PostgreSQL / TimescaleDB with checkpoint resume and optional noise filtering (`coreprotect.migrate`):
+With `coreprotect.migrate`, import legacy CoreProtect MySQL history into a separate PostgreSQL / TimescaleDB **staging prefix**. Configure the MySQL source and use a PostgreSQL-based target. `prefix:` names the **source** tables (default `co_`).
+
+- **Default `filter:clean`** skips chat, commands, sessions, and selected events from sources such as `#hopper` and `#water`. For all supported history, use `/hp migrate start prefix:co_ filter:none` without a time limit. Resume with the same source, time window, and filter.
+- **Cutover**: The import does not update or merge into the live tables. Verify the staging prefix printed in the console, account for any writes since the import began, then stop the server, change `table-prefix` to the verified prefix, and restart. Check old and new records before retiring the original data.
 
 | Command | Purpose |
 | :--- | :--- |
@@ -98,7 +105,7 @@ Stream legacy CoreProtect MySQL history into PostgreSQL / TimescaleDB with check
 | `u:<user>` | `u:Notch`, `u:Notch,Intelli`, `u:#fire,#tnt,#creeper,#explosion` | Single or comma-separated players / non-player actors. |
 | `t:<time>` | `t:2w,5d,7h,2m,10s`, `t:5d2h`, `t:1h-2h`, `t:2.50h` | Combines weeks, days, hours, minutes, seconds; supports ranges and decimals. |
 | `r:<radius>` | `r:10`, `r:#world_the_end`, `r:#global`, `r:#worldedit` (`r:#we`) | Numeric block radius around you, a specific world, all worlds, or a WorldEdit selection. |
-| `a:<action>` | `a:+block`, `a:container`, `a:kill` | Restrict to one action (see table below). |
+| `a:<action>` | `a:+block`, `a:container`, `a:kill` | Lookups can combine compatible actions, e.g. `a:block,kill`. Use one action for rollback/restore. |
 | `i:<include>` | `i:stone`, `i:stone,oak_wood,bedrock` | Include specific blocks, items, or entities. |
 | `e:<exclude>` | `e:tnt`, `e:villager` | Exclude specific blocks, items, entities, or users. |
 | `f:<filter>` | `a:command f:/ban,-/banlist`, `a:chat f:-hello`, `a:sign f:Shop` | Comma-separated prefixes for `a:chat`, `a:command`, `a:sign` (≥3 chars excluding `-`; exclusions can stand alone; spaces allowed; `*`, `%`, `_`, `~` are literal). |
@@ -108,12 +115,12 @@ Stream legacy CoreProtect MySQL history into PostgreSQL / TimescaleDB with check
 
 | Action | Matches |
 | :--- | :--- |
-| `block` / `+block` / `-block` | Blocks placed & broken / placed / broken |
+| `block` / `+block` / `-block` | Blocks placed & broken / placed / broken, including placements and removals of boats, minecarts, and cushions |
 | `container` / `+container` / `-container` | Container item changes / added / removed |
 | `inventory` / `+inventory` / `-inventory` | Player inventory changes / added / removed |
 | `item` / `+item` / `-item` | World item drops, pickups, throws, ender transfers / picked up or withdrawn / dropped, thrown, or deposited |
 | `click` | Player interactions |
-| `kill` / `spawn` | Entity kills / player-placed or spawned entities |
+| `kill` / `spawn` | Entity kills / spawns, excluding the placed entities covered by `block` |
 | `chat` / `command` / `sign` | Chat messages / commands / sign text |
 | `session` / `+session` / `-session` | Logins & logouts / logins / logouts |
 | `username` | Username changes |
@@ -132,14 +139,14 @@ Stream legacy CoreProtect MySQL history into PostgreSQL / TimescaleDB with check
 
 ## Examples
 
-### Rollbacks (default radius `10` unless `r:` is specified)
+### Rollbacks
 
-- `/hp rb Notch t:1h` — Roll back Notch's actions from the last hour within 10 blocks.
+- `/hp rb Notch t:1h r:10` — Roll back Notch's actions from the last hour within 10 blocks.
 - `/hp rb u:Notch,Intelli t:1h #preview` — Preview rolling back both users.
 - `/hp rb u:Notch t:1h i:stone a:-block` — Restore only stone broken by Notch.
 - `/hp rb u:Notch t:1h r:#global e:stone,dirt` — Global rollback excluding stone and dirt.
 - `/hp rb u:Notch t:1h r:#nether` — Roll back Notch only in the Nether.
-- `/hp rb u:Notch t:5m a:inventory` — Roll back Notch's inventory changes.
+- `/hp rb u:Notch t:5m a:inventory r:10` — Roll back inventory changes recorded within 10 blocks for online player Notch.
 - `/hp rb t:15m r:#worldedit` — Roll back everything in a WorldEdit selection.
 
 ### Lookups (global unless `r:` is specified)

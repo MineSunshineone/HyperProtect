@@ -4,6 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/MineSunshineone/HyperProtect/actions/workflows/build.yml"><img src="https://github.com/MineSunshineone/HyperProtect/actions/workflows/build.yml/badge.svg" alt="CI" /></a>
+  <a href="https://www.codefactor.io/repository/github/minesunshineone/hyperprotect"><img src="https://www.codefactor.io/repository/github/minesunshineone/hyperprotect/badge" alt="CodeFactor" /></a>
   <a href="https://bstats.org/plugin/bukkit/HyperProtect/35912"><img src="https://img.shields.io/bstats/servers/35912?label=bStats%20Servers&color=3b82f6" alt="bStats Servers" /></a>
   <a href="https://github.com/MineSunshineone/HyperProtect/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Artistic--2.0-blue.svg" alt="Artistic License 2.0" /></a>
   <img src="https://img.shields.io/badge/Paper%20%2F%20Folia-1.21%E2%80%9326.4.1-orange" alt="Paper & Folia 1.21-26.4.1" />
@@ -39,7 +40,7 @@
 - **Paper & Folia 1.21–26.4.1 native**: Region-safe async lookups, keyset pagination with direct page jumps, and cooperative 6 ms Folia region-scheduled rollbacks.
 - **CraftEngine & WorldEdit**: Soft-depend integration for CraftEngine custom blocks, furniture, items, and localized names, plus WorldEdit and FAWE logging.
 - **Quieter defaults & `x9999` coalescing**: Natural lava/water flow and environmental empty-vehicle farm spam are off by default (player buckets, explosions, named/occupied vehicles, and non-empty container vehicles stay logged); bulk machine-container transfers coalesce up to `x9999`.
-- **Online migration & localization**: `/hp migrate` streams legacy CoreProtect MySQL databases into PostgreSQL/TimescaleDB with checkpoint resume. Ships with `en`, `zh-cn`, and `zh-tw` locales, clickable pagination, and Modrinth update checks.
+- **Resumable import & localization**: `/hp migrate` streams legacy CoreProtect MySQL databases into PostgreSQL/TimescaleDB with checkpoint resume. Ships with `en`, `zh-cn`, and `zh-tw` locales, clickable pagination, and Modrinth update checks.
 
 ## Storage Backends & Benchmarks
 
@@ -71,7 +72,7 @@ Production benchmark on **5.5B rows (335 days of history)** comparing HyperProte
   - **Recommended**: **PostgreSQL 18.7+** (`17.12+` supported) + **TimescaleDB `2.32.3+`** (`2.17–2.32+` supported; `>= 2.23` required on PG 18) + `pg_trgm`
   - **Also supported**: Native **PostgreSQL 18.7+ / 17 / 19** (`20` unverified); **MySQL 8.0 / 8.4 LTS / 9.7 LTS / 26.10**; **MariaDB 11.4 / 11.8 LTS**
 
-Install TimescaleDB on your PostgreSQL host and restart PostgreSQL before first startup:
+For the TimescaleDB backend only, install TimescaleDB on your PostgreSQL host and restart PostgreSQL before first startup:
 
 - [Install on Windows](https://docs.timescaledb.cn/self-hosted/latest/install/installation-windows/)
 - [Install on Linux](https://docs.timescaledb.cn/self-hosted/latest/install/installation-linux/)
@@ -99,7 +100,7 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm;
 ```
 
    To use plain PostgreSQL without warnings, set `database-type: postgresql`.
-4. **Migration**: Native PostgreSQL installs can stay native. To switch native PostgreSQL to TimescaleDB, use the [offline migration guide](scripts/README.md). To import legacy CoreProtect MySQL data, run `/hp migrate` (not `/hp database optimize`).
+4. **Migration**: Native PostgreSQL installs can stay native. To switch native PostgreSQL to TimescaleDB, use the [offline migration guide](scripts/README.md). [MySQL imports](docs/commands.md#hp-migrate) use a staging prefix. The default `clean` filter skips chat, commands, sessions, and some machine/natural events. Use `/hp migrate start filter:none` for all supported history. Verify the import and stop the server before switching `table-prefix`.
 
 ## Upgrading
 

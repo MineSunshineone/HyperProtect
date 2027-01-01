@@ -10,7 +10,7 @@ HyperProtect requires an external database (no embedded SQLite). Start with an e
 
 | Backend | Supported Versions | Notes |
 | :--- | :--- | :--- |
-| `timescaledb` (default) | PG `18.7+` (recommended) / `17.12+`, TimescaleDB `2.17–2.32+` (`>= 2.23` on PG 18; `2.32.3+` recommended) | Auto-enables `timescaledb` and `pg_trgm` when permitted; falls back to native PG partitioning if unavailable or if native partitioned tables already exist (alerts in startup logs and `/hp status`). |
+| `timescaledb` (default) | PG `18.7+` (recommended) / `17.12+`, TimescaleDB `2.17–2.32+` (`>= 2.23` on PG 18; `2.32.3+` recommended) | Auto-enables `timescaledb` and `pg_trgm` when permitted; falls back to native PG partitioning if `timescaledb` is unavailable or native partitioned tables already exist. Missing `pg_trgm` alone does not change the storage engine. |
 | `postgresql` | PG `17 / 18.7+ / 19` (`20` unverified) | Native declarative partitioning. To move to TimescaleDB later, use [scripts/README.md](../scripts/README.md). |
 | `mysql` | MySQL `8.0 / 8.4 LTS / 9.7 LTS / 26.10`, MariaDB `11.4 / 11.8 LTS` | Single-table relational layout. |
 
@@ -113,7 +113,7 @@ Set `debug-timing: true` (default `false`) and run `/hp reload` to append elapse
 
 Copy `config.yml` (or create a partial override file) named `<world_folder>.yml` (e.g. `world_nether.yml`) in `plugins/HyperProtect/`, then restart or run `/hp reload`. Omitted keys inherit from `config.yml`.
 
-- Example: put `rollback-entities: false` in `world_nether.yml` to disable entity rollbacks only in the Nether.
+- Example: put `entity-kills: false` in `world_nether.yml` to disable kill logging in the Nether. `rollback-entities` is read from the global config, not per world.
 
 ## Disabling Logging (`blacklist.txt`)
 
