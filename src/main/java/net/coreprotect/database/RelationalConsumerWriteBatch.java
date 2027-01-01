@@ -19,7 +19,6 @@ import java.util.concurrent.atomic.AtomicReference;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.config.ConfigHandler.ActiveMappingTransaction;
 import net.coreprotect.config.ConfigHandler.StagedMappingEntry;
-import net.coreprotect.consumer.Consumer;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresRollbackState;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresSchema;
 import net.coreprotect.database.statement.EntitySpawnStatement;
@@ -153,89 +152,98 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
 
     @Override
     public boolean commit() throws Exception {
+        resetCommitState();
+        boolean transactionEnded = false;
+        try {
+            if (batchFailure != null) {
+                throw batchFailure;
+            }
+            if (Database.isTransactionRollbackOnly()) {
+                boolean acknowledged = Database.isRollbackOnlyTransactionAcknowledged();
+                transactionEnded = Database.rollbackTransaction(transactionStatement, databaseType);
+                if (acknowledged && transactionEnded) return true;
+                commitDefinitelyRejected = true;
+                commitFailure = new SQLException(transactionEnded
+                        ? "Database transaction marked rollback-only" : "Database rollback failed");
+                return false;
+            }
+            for (int index = 0; index < batchStatements.length; index++) flushPendingBatch(index);
+            long committedLeaseTime = prepareLeaseForCommit();
+            AtomicReference<Exception> failure = new AtomicReference<>();
+            if (!Database.commitTransactionChecked(transactionStatement, databaseType, () -> commitAttempted = true, failure)) {
+                commitFailure = failure.get() != null ? failure.get() : new SQLException("Database transaction commit failed");
+                commitDefinitelyRejected = !commitAttempted;
+                transactionEnded = Database.rollbackTransaction(transactionStatement, databaseType);
+                return false;
+            }
+            transactionEnded = true;
+            publishCommittedState(committedLeaseTime);
+            return true;
+        }
+        catch (Exception exception) {
+            transactionEnded = handleCommitException(exception);
+            return false;
+        }
+        finally {
+            finalizeCommitAttempt(transactionEnded);
+        }
+    }
+
+    private void resetCommitState() {
         clearProcessedEntityRemovals();
         commitAttempted = false;
         commitDefinitelyRejected = false;
         commitFailure = null;
         deferredFlushFailure = null;
         writesCommitted = false;
-        boolean transactionEnded = false;
-        try {
-            if (batchFailure != null) {
-                throw batchFailure;
-            }
-            boolean acknowledgedRollback = Database.isRollbackOnlyTransactionAcknowledged();
-            if (!Database.isTransactionRollbackOnly()) {
-                for (int index = 0; index < batchStatements.length; index++) {
-                    flushPendingBatch(index);
-                }
-            }
-            boolean rollbackOnly = Database.isTransactionRollbackOnly();
-            long committedLeaseTime = 0L;
-            if (relationalLock != null && relationalLock.isPooledConnection()) {
-                committedLeaseTime = relationalLock.prepareCommitRenewal(connection);
-            }
-            else if (relationalLock != null) {
-                relationalLock.requireCurrent();
-            }
-            AtomicReference<Exception> commitException = new AtomicReference<>();
-            boolean committed = Database.commitTransactionChecked(
-                    transactionStatement, databaseType, () -> commitAttempted = true, commitException);
-            if (!committed) {
-                commitFailure = commitException.get();
-                if (!commitAttempted) {
-                    commitDefinitelyRejected = true;
-                }
-                boolean rolledBack = !rollbackOnly && Database.rollbackTransaction(transactionStatement, databaseType);
-                transactionEnded = rollbackOnly || rolledBack;
-                boolean outcome = acknowledgedRollback && rolledBack;
-                if (!outcome && commitFailure == null) {
-                    commitFailure = new SQLException(rollbackOnly
-                            ? "Database transaction marked rollback-only"
-                            : "Database transaction commit failed");
-                }
-                return outcome;
-            }
-            transactionEnded = true;
-            if (acknowledgedRollback) {
-                return true;
-            }
-            writesCommitted = true;
-            if (committedLeaseTime > 0L) {
-                relationalLock.completeCommitRenewal(committedLeaseTime);
-            }
-            if (managesConfigHandlerCache) {
-                ConfigHandler.publishStagedReferences(stagedReferences, stagedMaxima);
-            }
-            mappingStaging.commit();
-            if (activeNamespace(tables, databaseType)) {
-                publishUserCacheUpdates();
-            }
-            return true;
+    }
+
+    private long prepareLeaseForCommit() throws SQLException {
+        if (relationalLock == null) {
+            return 0L;
         }
-        catch (Exception exception) {
-            if (exception instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
-            commitFailure = exception;
-            if (!commitAttempted) {
-                commitDefinitelyRejected = true;
-            }
-            Database.reportDatabaseFailure(exception);
-            boolean rolledBack = Database.rollbackTransaction(transactionStatement, databaseType);
-            transactionEnded = rolledBack;
-            return false;
+        if (relationalLock.isPooledConnection()) {
+            return relationalLock.prepareCommitRenewal(connection);
         }
-        finally {
-            inTransaction = false;
-            deferredFlushFailure = null;
-            clearMappingTransactionState(writesCommitted);
-            clearUserCacheUpdates();
-            if (!writesCommitted) {
-                clearPendingBatches();
-            }
-            closeLeaseScope(transactionEnded ? connection : null);
+        relationalLock.requireCurrent();
+        return 0L;
+    }
+
+    private void publishCommittedState(long committedLeaseTime) {
+        writesCommitted = true;
+        if (committedLeaseTime > 0L) {
+            relationalLock.completeCommitRenewal(committedLeaseTime);
         }
+        if (managesConfigHandlerCache) {
+            ConfigHandler.publishStagedReferences(stagedReferences, stagedMaxima);
+        }
+        mappingStaging.commit();
+        if (activeNamespace(tables, databaseType)) {
+            publishUserCacheUpdates();
+        }
+    }
+
+    private boolean handleCommitException(Exception exception) {
+        if (exception instanceof InterruptedException) {
+            Thread.currentThread().interrupt();
+        }
+        commitFailure = exception;
+        if (!commitAttempted) {
+            commitDefinitelyRejected = true;
+        }
+        Database.reportDatabaseFailure(exception);
+        return Database.rollbackTransaction(transactionStatement, databaseType);
+    }
+
+    private void finalizeCommitAttempt(boolean transactionEnded) {
+        inTransaction = false;
+        deferredFlushFailure = null;
+        clearMappingTransactionState(writesCommitted);
+        clearUserCacheUpdates();
+        if (!writesCommitted) {
+            clearPendingBatches();
+        }
+        closeLeaseScope(transactionEnded ? connection : null);
     }
 
     @Override
@@ -943,7 +951,7 @@ public final class RelationalConsumerWriteBatch implements ConsumerWriteBatch {
             String savepointName = "hp_rel_batch_" + index;
             boolean usedSavepoint = false;
             try {
-                if (inTransaction || Consumer.transacting) {
+                if (inTransaction || Database.isTransactionActive()) {
                     transactionStatement.execute("SAVEPOINT " + savepointName);
                     usedSavepoint = true;
                 }

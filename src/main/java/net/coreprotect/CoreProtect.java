@@ -77,8 +77,10 @@ public final class CoreProtect extends JavaPlugin {
         }
         try {
             ShutdownService.safeShutdown(this);
-            CommandExecutorPool.shutdown();
-            ErrorReporter.shutdownAndDrain(2_000L);
+            if (activeRuntime == CoreProtectRuntime.installed()) {
+                CommandExecutorPool.shutdown();
+                ErrorReporter.shutdownAndDrain(2_000L);
+            }
         }
         finally {
             if (activeRuntime != null) {

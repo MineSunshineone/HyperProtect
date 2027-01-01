@@ -44,47 +44,13 @@ public final class SpillCodec {
     public static byte[] encodeRecord(ConsumerRecord record) {
         try {
             ByteArrayOutputStream baos = new ByteArrayOutputStream(256);
-            DataOutputStream out = new DataOutputStream(new java.io.OutputStream() {
-                @Override public void write(int value) throws IOException {
-                    if (baos.size() >= MAX_FRAME) throw new IOException("Spill frame too large");
-                    baos.write(value);
-                }
-                @Override public void write(byte[] bytes, int offset, int length) throws IOException {
-                    if (length > MAX_FRAME - baos.size()) throw new IOException("Spill frame too large");
-                    baos.write(bytes, offset, length);
-                }
-            });
+            DataOutputStream out = newBoundedOutputStream(baos);
             out.writeLong(record.storageToken().getMostSignificantBits());
             out.writeLong(record.storageToken().getLeastSignificantBits());
             out.writeInt(record.id());
-
-            String[] user = record.user();
-            if (user == null) {
-                out.writeInt(-1);
-            }
-            else {
-                if (user.length > MAX_ELEMENTS) return null;
-                out.writeInt(user.length);
-                for (String u : user) {
-                    writeNullableString(out, u);
-                }
-            }
-
-            Object[] data = record.data();
-            if (data == null) {
-                out.writeInt(-1);
-            }
-            else {
-                if (data.getClass() != Object[].class || data.length > MAX_ELEMENTS) return null;
-                out.writeInt(data.length);
-                for (Object elem : data) {
-                    if (!writeValue(out, elem, 0)) {
-                        return null;
-                    }
-                }
-            }
-
-            if (!writeValue(out, record.object(), 0)) {
+            if (!writeUserArray(out, record.user())
+                    || !writeDataArray(out, record.data())
+                    || !writeValue(out, record.object(), 0)) {
                 return null;
             }
             out.flush();
@@ -93,6 +59,58 @@ public final class SpillCodec {
         catch (IOException e) {
             return null;
         }
+    }
+
+    private static DataOutputStream newBoundedOutputStream(ByteArrayOutputStream baos) {
+        return new DataOutputStream(new java.io.OutputStream() {
+            @Override
+            public void write(int value) throws IOException {
+                if (baos.size() >= MAX_FRAME) {
+                    throw new IOException("Spill frame too large");
+                }
+                baos.write(value);
+            }
+
+            @Override
+            public void write(byte[] bytes, int offset, int length) throws IOException {
+                if (length > MAX_FRAME - baos.size()) {
+                    throw new IOException("Spill frame too large");
+                }
+                baos.write(bytes, offset, length);
+            }
+        });
+    }
+
+    private static boolean writeUserArray(DataOutputStream out, String[] user) throws IOException {
+        if (user == null) {
+            out.writeInt(-1);
+            return true;
+        }
+        if (user.length > MAX_ELEMENTS) {
+            return false;
+        }
+        out.writeInt(user.length);
+        for (String u : user) {
+            writeNullableString(out, u);
+        }
+        return true;
+    }
+
+    private static boolean writeDataArray(DataOutputStream out, Object[] data) throws IOException {
+        if (data == null) {
+            out.writeInt(-1);
+            return true;
+        }
+        if (data.getClass() != Object[].class || data.length > MAX_ELEMENTS) {
+            return false;
+        }
+        out.writeInt(data.length);
+        for (Object elem : data) {
+            if (!writeValue(out, elem, 0)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public static ConsumerRecord decodeRecord(byte[] bytes) {
@@ -139,6 +157,13 @@ public final class SpillCodec {
             out.writeByte(TAG_NULL);
             return true;
         }
+        if (writeScalarValue(out, val)) {
+            return true;
+        }
+        return writeCompoundValue(out, val, depth);
+    }
+
+    private static boolean writeScalarValue(DataOutputStream out, Object val) throws IOException {
         if (val instanceof String s) {
             out.writeByte(TAG_STRING);
             writeLengthPrefixedString(out, s);
@@ -178,16 +203,17 @@ public final class SpillCodec {
             out.writeInt(loc.getBlockZ());
             return true;
         }
+        return false;
+    }
+
+    private static boolean writeCompoundValue(DataOutputStream out, Object val, int depth) throws IOException {
         if (val instanceof QueuePayload qp) {
             out.writeByte(TAG_PAYLOAD);
-            return writeValue(out, QueuePayload.primary(qp), depth + 1) && writeValue(out, QueuePayload.detail(qp), depth + 1);
+            return writeValue(out, QueuePayload.primary(qp), depth + 1)
+                    && writeValue(out, QueuePayload.detail(qp), depth + 1);
         }
         if (val instanceof ItemStack[] slots) {
-            if (slots.length > MAX_ELEMENTS) return false;
-            for (ItemStack slot : slots) if (slot != null) return false;
-            out.writeByte(TAG_EMPTY_INVENTORY);
-            out.writeInt(slots.length);
-            return true;
+            return writeEmptyInventory(out, slots);
         }
         if (val instanceof AuditPayload.Message message) {
             out.writeByte(TAG_MESSAGE);
@@ -200,27 +226,53 @@ public final class SpillCodec {
             return writeValue(out, kill.location(), depth + 1);
         }
         if (val instanceof AuditPayload.Sign sign) {
-            out.writeByte(TAG_SIGN);
-            out.writeInt(sign.secondaryColor());
-            out.writeInt(sign.flags());
-            out.writeBoolean(sign.waxed());
-            out.writeBoolean(sign.front());
-            for (String line : sign.lines()) writeNullableString(out, line);
+            writeSignPayload(out, sign);
             return true;
         }
         // Never erase the runtime array type. Unhandled typed arrays stay live.
         if (val instanceof Object[] arr && val.getClass() == Object[].class) {
-            if (arr.length > MAX_ELEMENTS) return false;
-            out.writeByte(TAG_OBJECT_ARRAY);
-            out.writeInt(arr.length);
-            for (Object e : arr) {
-                if (!writeValue(out, e, depth + 1)) {
-                    return false;
-                }
-            }
-            return true;
+            return writeObjectArray(out, arr, depth);
         }
         return false; // Live unserializable object -> keep in memory
+    }
+
+    private static boolean writeEmptyInventory(DataOutputStream out, ItemStack[] slots) throws IOException {
+        if (slots.length > MAX_ELEMENTS) {
+            return false;
+        }
+        for (ItemStack slot : slots) {
+            if (slot != null) {
+                return false;
+            }
+        }
+        out.writeByte(TAG_EMPTY_INVENTORY);
+        out.writeInt(slots.length);
+        return true;
+    }
+
+    private static void writeSignPayload(DataOutputStream out, AuditPayload.Sign sign) throws IOException {
+        out.writeByte(TAG_SIGN);
+        out.writeInt(sign.secondaryColor());
+        out.writeInt(sign.flags());
+        out.writeBoolean(sign.waxed());
+        out.writeBoolean(sign.front());
+        for (String line : sign.lines()) {
+            writeNullableString(out, line);
+        }
+    }
+
+    private static boolean writeObjectArray(DataOutputStream out, Object[] arr, int depth) throws IOException {
+        if (arr.length > MAX_ELEMENTS) {
+            return false;
+        }
+        out.writeByte(TAG_OBJECT_ARRAY);
+        out.writeInt(arr.length);
+        for (Object e : arr) {
+            if (!writeValue(out, e, depth + 1)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static Object readValue(DataInputStream in, int depth) throws IOException {

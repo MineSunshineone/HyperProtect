@@ -11,16 +11,11 @@ import java.sql.Statement;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.IdentityHashMap;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
-import java.util.Set;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntSupplier;
@@ -30,7 +25,6 @@ import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.inventory.ItemStack;
 
-import net.coreprotect.config.ColdChunkMergePolicy;
 import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.config.MemoryConfig;
@@ -46,16 +40,13 @@ import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.Color;
 import net.coreprotect.utility.ErrorReporter;
 import net.coreprotect.utility.ItemUtils;
-import net.coreprotect.utility.OperationTiming;
 import net.coreprotect.utility.Throwables;
 
 import top.minesunshineone.hyperprotect.config.ConnectionPoolSettings;
-import top.minesunshineone.hyperprotect.database.PurgeLease;
 import top.minesunshineone.hyperprotect.database.capability.DatabaseCatalogProbe;
 import top.minesunshineone.hyperprotect.database.mysql.MysqlSchema;
 import top.minesunshineone.hyperprotect.database.postgres.DeduplicationStore;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresAdvisoryLock;
-import top.minesunshineone.hyperprotect.database.postgres.PostgresColdChunkMerge;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresCopyWriteBatch;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresPurgeExecutor;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresRollbackState;
@@ -92,22 +83,17 @@ public class Database extends Queue {
     private static final int ROLLED_BACK_UPDATE_BATCH_SIZE = 1000;
 
     private static final Map<Integer, String> SQL_QUERIES = new HashMap<>();
-    private static final Set<Connection> ACTIVE_CONNECTIONS = Collections.newSetFromMap(new IdentityHashMap<>());
-    private static final ThreadLocal<Boolean> TRANSACTION_ROLLBACK_ONLY = ThreadLocal.withInitial(() -> false);
-    private static final ThreadLocal<Boolean> TRANSACTION_ROLLBACK_ACKNOWLEDGED = ThreadLocal.withInitial(() -> false);
-    private static final ThreadLocal<Connection> BOUND_LOCK_CONNECTION = new ThreadLocal<>();
-    private static final DatabaseMappingCache MAPPING_CACHE = new DatabaseMappingCache();
-    private static final DeduplicationStore DEDUP_STORE = new DeduplicationStore();
+
+    private static DatabaseResources resources() {
+        return DatabaseResources.active();
+    }
 
     public static void applyMemoryConfig(MemoryConfig memoryConfig) {
         if (memoryConfig != null) {
-            DEDUP_STORE.resize(memoryConfig.dedupCacheBytes());
+            deduplicationStore().resize(memoryConfig.dedupCacheBytes());
         }
     }
-    private static volatile RelationalDatabaseLock activeRelationalLock;
-    private static volatile PostgresAdvisoryLock activePostgresAdvisoryLock;
-    private static volatile boolean migrationLeaseActive;
-    private static final AtomicBoolean AUTO_PURGE_RUNNING = new AtomicBoolean(false);
+
     private static final Logger LOGGER = Logger.getLogger("HyperProtect");
 
     static {
@@ -130,9 +116,8 @@ public class Database extends Queue {
     }
 
     public static void beginTransaction(Statement statement, DatabaseType databaseType) throws SQLException {
-        Consumer.transacting = true;
-        TRANSACTION_ROLLBACK_ONLY.set(false);
-        TRANSACTION_ROLLBACK_ACKNOWLEDGED.set(false);
+        var transactions = resources().transactions;
+        transactions.begin();
         boolean started = false;
         try {
             statement.executeUpdate(DatabaseSqlDialect.beginTransactionSql(databaseType));
@@ -140,7 +125,7 @@ public class Database extends Queue {
         }
         finally {
             if (!started) {
-                clearTransactionState();
+                transactions.end();
             }
         }
     }
@@ -181,7 +166,8 @@ public class Database extends Queue {
         if (failureOut != null) {
             failureOut.set(null);
         }
-        if (TRANSACTION_ROLLBACK_ONLY.get()) {
+        var transactions = resources().transactions;
+        if (transactions.rollbackOnly()) {
             rollbackTransaction(statement, databaseType);
             return false;
         }
@@ -201,11 +187,12 @@ public class Database extends Queue {
             return false;
         }
         finally {
-            clearTransactionState();
+            transactions.end();
         }
     }
 
     public static boolean rollbackTransaction(Statement statement, DatabaseType databaseType) {
+        var transactions = resources().transactions;
         boolean rolledBack = false;
         try {
             statement.executeUpdate("ROLLBACK");
@@ -215,33 +202,29 @@ public class Database extends Queue {
             reportDatabaseFailure(e);
         }
         finally {
-            clearTransactionState();
+            transactions.end();
         }
         return rolledBack;
     }
 
-    private static void clearTransactionState() {
-        Consumer.transacting = false;
-        Consumer.interrupt = false;
-        TRANSACTION_ROLLBACK_ONLY.remove();
-        TRANSACTION_ROLLBACK_ACKNOWLEDGED.remove();
+    public static boolean isTransactionActive() {
+        return resources().transactions.active();
     }
 
     public static void acknowledgeRollbackOnlyTransaction() {
-        if (TRANSACTION_ROLLBACK_ONLY.get()) {
-            TRANSACTION_ROLLBACK_ACKNOWLEDGED.set(true);
-        }
+        resources().transactions.acknowledge();
     }
 
     static boolean isTransactionRollbackOnly() {
-        return TRANSACTION_ROLLBACK_ONLY.get();
+        return resources().transactions.rollbackOnly();
     }
 
     static boolean isRollbackOnlyTransactionAcknowledged() {
-        return TRANSACTION_ROLLBACK_ONLY.get() && TRANSACTION_ROLLBACK_ACKNOWLEDGED.get();
+        return resources().transactions.acknowledged();
     }
 
     public static void executeSavepoint(Statement statement, String name, SavepointOperation operation) throws Exception {
+        var transactions = resources().transactions;
         statement.execute("SAVEPOINT " + name);
         try {
             operation.execute();
@@ -252,14 +235,14 @@ public class Database extends Queue {
                 statement.execute("ROLLBACK TO SAVEPOINT " + name);
             }
             catch (Exception rollbackException) {
-                TRANSACTION_ROLLBACK_ONLY.set(true);
+                transactions.markRollbackOnly();
                 e.addSuppressed(rollbackException);
             }
             try {
                 statement.execute("RELEASE SAVEPOINT " + name);
             }
             catch (Exception releaseException) {
-                TRANSACTION_ROLLBACK_ONLY.set(true);
+                transactions.markRollbackOnly();
                 e.addSuppressed(releaseException);
             }
             throw e;
@@ -377,10 +360,12 @@ public class Database extends Queue {
         if (!databaseAccessAllowed(force)) {
             return null;
         }
+        DatabaseResources owner = resources();
         try {
-            return openRegisteredConnection(force, true);
+            return openRegisteredConnection(owner, force, true);
         }
         catch (Exception exception) {
+            if (owner != CoreProtectRuntime.installed().databaseResources()) return null;
             ConfigHandler.databaseReachable = false;
             DatabaseType databaseType = ConfigHandler.databaseType;
             if (databaseType != null && databaseType.isMySQL()) {
@@ -394,17 +379,17 @@ public class Database extends Queue {
         return null;
     }
 
-    private static boolean databaseAccessAllowed(boolean force) {
+    static boolean databaseAccessAllowed(boolean force) {
         return !Consumer.isDatabaseReloadBlocked() && (force || (!ConfigHandler.converterRunning && !ConfigHandler.purgeRunning));
     }
 
-    private static Connection openRegisteredConnection(boolean force, boolean publishReachability) throws Exception {
+    private static Connection openRegisteredConnection(DatabaseResources owner, boolean force, boolean publishReachability) throws Exception {
         Consumer.lockDatabaseAccess();
         try {
-            if (!databaseAccessAllowed(force)) {
+            if (owner != resources() || !databaseAccessAllowed(force)) {
                 return null;
             }
-            var dataSource = ConfigHandler.hikariDataSource;
+            var dataSource = owner.snapshot().write();
             if (dataSource == null) {
                 DatabaseType type = ConfigHandler.databaseType;
                 String name = type != null ? type.getDisplayName() : "database";
@@ -412,8 +397,12 @@ public class Database extends Queue {
             }
             Connection connection = dataSource.getConnection();
             if (connection != null) {
-                registerConnection(connection);
-                if (publishReachability) {
+                if (owner != resources() || owner.snapshot().write() != dataSource) {
+                    connection.close();
+                    return null;
+                }
+                owner.register(connection);
+                if (publishReachability && owner == CoreProtectRuntime.installed().databaseResources()) {
                     ConfigHandler.databaseReachable = true;
                 }
             }
@@ -425,59 +414,7 @@ public class Database extends Queue {
     }
 
     public static boolean awaitConnectionDrain(long timeoutMillis) throws InterruptedException {
-        long deadline = System.nanoTime() + timeoutMillis * 1_000_000L;
-        while (hasActiveConnections()) {
-            if (System.nanoTime() >= deadline) {
-                return false;
-            }
-            Thread.sleep(10L);
-        }
-        return true;
-    }
-
-    private static void registerConnection(Connection connection) {
-        synchronized (ACTIVE_CONNECTIONS) {
-            removeClosedConnections(false);
-            ACTIVE_CONNECTIONS.add(connection);
-        }
-    }
-
-    private static boolean hasActiveConnections() {
-        synchronized (ACTIVE_CONNECTIONS) {
-            removeClosedConnections(true);
-            return !ACTIVE_CONNECTIONS.isEmpty();
-        }
-    }
-
-    private static boolean hasActiveConnectionsForLock() {
-        synchronized (ACTIVE_CONNECTIONS) {
-            removeClosedConnections(false);
-            return !ACTIVE_CONNECTIONS.isEmpty();
-        }
-    }
-
-    private static void removeClosedConnections(boolean draining) {
-        Iterator<Connection> iterator = ACTIVE_CONNECTIONS.iterator();
-        while (iterator.hasNext()) {
-            Connection connection = iterator.next();
-            try {
-                if (connection.isClosed()) {
-                    iterator.remove();
-                }
-            }
-            catch (SQLException exception) {
-                if (draining) {
-                    try {
-                        connection.close();
-                    }
-                    catch (SQLException closeException) {
-                        exception.addSuppressed(closeException);
-                    }
-                    iterator.remove();
-                    reportDatabaseFailure(exception);
-                }
-            }
-        }
+        return resources().awaitDrain(timeoutMillis);
     }
 
     public static Connection getReadOnlyConnection() {
@@ -488,9 +425,11 @@ public class Database extends Queue {
         if (!databaseAccessAllowed(force)) {
             return null;
         }
+        var runtime = CoreProtectRuntime.active();
+        DatabaseResources owner = runtime.databaseResources();
         CoreProtectRuntime.DatabaseReadLease preLease = null;
         if (!force && CoreProtectRuntime.isReadGated()) {
-            preLease = CoreProtectRuntime.tryAcquireActiveReadLease();
+            preLease = runtime.tryAcquireDatabaseRead();
             if (preLease == null) {
                 return null;
             }
@@ -499,11 +438,11 @@ public class Database extends Queue {
         try {
             Consumer.lockDatabaseAccess();
             try {
-                if (!databaseAccessAllowed(force)) {
+                if (owner != resources() || !databaseAccessAllowed(force)) {
                     return null;
                 }
-                var readPool = ConfigHandler.readOnlyHikariDataSource;
-                var dataSource = (readPool != null && !readPool.isClosed()) ? readPool : ConfigHandler.hikariDataSource;
+                var pools = owner.snapshot();
+                var dataSource = pools.forRead();
                 if (dataSource == null) {
                     DatabaseType type = ConfigHandler.databaseType;
                     String name = type != null ? type.getDisplayName() : "database";
@@ -511,8 +450,13 @@ public class Database extends Queue {
                 }
                 Connection connection = dataSource.getConnection();
                 if (connection != null) {
-                    registerConnection(connection);
-                    ConfigHandler.databaseReachable = true;
+                    var live = owner.snapshot();
+                    if (owner != resources() || pools.write() != live.write() || pools.read() != live.read()) {
+                        connection.close();
+                        return null;
+                    }
+                    owner.register(connection);
+                    if (runtime == CoreProtectRuntime.installed()) ConfigHandler.databaseReachable = true;
                     if (preLease != null) {
                         wrapped = true;
                         return CoreProtectRuntime.wrapReadConnection(connection, preLease);
@@ -525,7 +469,7 @@ public class Database extends Queue {
             }
         }
         catch (Exception exception) {
-            ConfigHandler.databaseReachable = false;
+            if (runtime == CoreProtectRuntime.installed()) ConfigHandler.databaseReachable = false;
             ErrorReporter.report(exception);
             return null;
         }
@@ -537,21 +481,20 @@ public class Database extends Queue {
     }
 
     public static DeduplicationStore deduplicationStore() {
-        return DEDUP_STORE;
+        return resources().deduplication();
     }
 
     public static DatabaseMappingCache mappingCache() {
-        return MAPPING_CACHE;
+        return resources().mappings();
     }
 
     public static boolean isActiveDatabaseOpen() {
-        return ConfigHandler.hikariDataSource != null && !ConfigHandler.hikariDataSource.isClosed();
+        var write = resources().snapshot().write();
+        return write != null && !write.isClosed();
     }
 
     public static boolean hasConnection() {
-        return ConfigHandler.databaseType != null
-                && ConfigHandler.hikariDataSource != null
-                && !ConfigHandler.hikariDataSource.isClosed();
+        return ConfigHandler.databaseType != null && isActiveDatabaseOpen();
     }
 
     public static Connection openMaintenanceConnection() {
@@ -566,34 +509,32 @@ public class Database extends Queue {
      * On non-PostgreSQL backends, falls back cleanly to {@link #getConnection(boolean, int)}.
      */
     public static Connection openMaintenanceConnection(boolean force) {
-        if (!databaseAccessAllowed(force)) {
-            return null;
-        }
-        DatabaseType type = ConfigHandler.databaseType;
-        if (type == null || !type.isPostgreSQL()) {
-            return getConnection(force, 1000);
-        }
+        return openMaintenanceConnection(resources(), force);
+    }
+
+    static Connection openMaintenanceConnection(DatabaseResources owner, boolean force) {
+        if (!databaseAccessAllowed(force)) return null;
+        Consumer.lockDatabaseAccess();
         try {
-            Consumer.lockDatabaseAccess();
-            try {
-                if (!databaseAccessAllowed(force)) {
-                    return null;
-                }
-                Connection connection = openDirectPostgresMaintenanceConnection(type);
-                if (connection != null) {
-                    registerConnection(connection);
-                    ConfigHandler.databaseReachable = true;
-                }
-                return connection;
+            if (owner != CoreProtectRuntime.installed().databaseResources() || !databaseAccessAllowed(force)) return null;
+            DatabaseType type = ConfigHandler.databaseType;
+            if (type == null || !type.isPostgreSQL()) return openRegisteredConnection(owner, force, true);
+            Connection connection = openDirectPostgresMaintenanceConnection(type);
+            if (owner != CoreProtectRuntime.installed().databaseResources()) {
+                connection.close();
+                return null;
             }
-            finally {
-                Consumer.unlockDatabaseAccess();
-            }
+            owner.register(connection);
+            ConfigHandler.databaseReachable = true;
+            return connection;
         }
         catch (Exception exception) {
-            ConfigHandler.databaseReachable = false;
+            if (owner == CoreProtectRuntime.installed().databaseResources()) ConfigHandler.databaseReachable = false;
             ErrorReporter.report(exception);
             return null;
+        }
+        finally {
+            Consumer.unlockDatabaseAccess();
         }
     }
 
@@ -601,7 +542,12 @@ public class Database extends Queue {
         return DriverManager.getConnection(ConfigHandler.postgresJdbcUrl(), ConfigHandler.postgresMaintenanceProperties(type));
     }
 
-    private static Connection openDirectMySQLConnection(int socketTimeoutMs) throws SQLException {
+    static Connection openDirectMySQLConnection(int socketTimeoutMs) throws SQLException {
+        return mysqlConnectionFactory(socketTimeoutMs).open();
+    }
+
+    // Capture URL and options before the heartbeat starts. A reconnect must never follow a new global target.
+    private static RelationalDatabaseLock.ConnectionFactory mysqlConnectionFactory(int socketTimeoutMs) {
         boolean mariaDbDriver = ConnectionPoolSettings.isMariaDbDriverSelected();
         Properties properties = ConnectionPoolSettings.mysqlConnectionProperties(mariaDbDriver);
         if (ConfigHandler.username != null) {
@@ -616,7 +562,7 @@ public class Database extends Queue {
         properties.setProperty("sessionVariables", "innodb_lock_wait_timeout=4,lock_wait_timeout=4");
         String jdbcUrl = ConnectionPoolSettings.mysqlJdbcUrl(
                 ConfigHandler.host, ConfigHandler.port, ConfigHandler.database, mariaDbDriver);
-        return DriverManager.getConnection(jdbcUrl, properties);
+        return () -> DriverManager.getConnection(jdbcUrl, (Properties) properties.clone());
     }
 
     public static Connection openRelationalLockConnection() throws SQLException {
@@ -638,7 +584,10 @@ public class Database extends Queue {
         if (ConfigHandler.databaseType == null) {
             return null;
         }
-        releaseRelationalLock(retainedTime == null);
+        CoreProtectRuntime runtime = CoreProtectRuntime.active();
+        DatabaseResources owner = runtime.databaseResources();
+        owner.releaseLocks(retainedTime == null);
+        long leaseGeneration = owner.leaseGeneration();
 
         if (ConfigHandler.databaseType.isPostgreSQL()) {
             if (!enabled) {
@@ -651,20 +600,23 @@ public class Database extends Queue {
                     wait,
                     PostgresAdvisoryLock.DEFAULT_STARTUP_WAIT_MILLIS,
                     PostgresAdvisoryLock.DEFAULT_RETRY_MILLIS);
-            activePostgresAdvisoryLock = advisoryLock;
+            owner.installLocks(leaseGeneration, advisoryLock, null);
             return LockClaimOutcome.CLAIMED;
         }
 
         int configuredPoolSize = Math.max(1, ConfigHandler.maximumPoolSize);
-        boolean usePoolForClaim = (!enabled || configuredPoolSize <= 1) && ConfigHandler.hikariDataSource != null;
+        var write = owner.snapshot().write();
+        boolean usePoolForClaim = (!enabled || configuredPoolSize <= 1) && write != null;
         RelationalDatabaseLock.ConnectionFactory factory = usePoolForClaim
-                ? () -> ConfigHandler.hikariDataSource.getConnection()
-                : Database::openRelationalLockConnection;
+                ? write::getConnection
+                : mysqlConnectionFactory(5000);
         boolean pooledConnection = usePoolForClaim && enabled;
-        BooleanSupplier connectionBusyCheck = pooledConnection ? Database::hasActiveConnectionsForLock : null;
+        BooleanSupplier connectionBusyCheck = pooledConnection ? owner::busy : null;
 
         RelationalDatabaseLock lock = RelationalDatabaseLock.claim(
-                factory, ConfigHandler.prefix, enabled, retainedTime, wait, Consumer::haltPersistence,
+                factory, ConfigHandler.prefix, enabled, retainedTime, wait, () -> {
+                    if (owner.leaseGeneration() == leaseGeneration) Consumer.haltPersistence(runtime.consumerState());
+                },
                 pooledConnection, connectionBusyCheck, null);
         if (!enabled) {
             return LockClaimOutcome.DISABLED;
@@ -672,25 +624,27 @@ public class Database extends Queue {
         if (lock == null) {
             return null;
         }
-        activeRelationalLock = lock;
+        owner.installLocks(leaseGeneration, null, lock);
         return LockClaimOutcome.CLAIMED;
     }
 
     public static final class LockBinding implements AutoCloseable {
 
+        private final ThreadLocal<Connection> binding;
         private final Connection previous;
 
-        private LockBinding(Connection previous) {
+        private LockBinding(ThreadLocal<Connection> binding, Connection previous) {
+            this.binding = binding;
             this.previous = previous;
         }
 
         @Override
         public void close() {
             if (previous == null) {
-                BOUND_LOCK_CONNECTION.remove();
+                binding.remove();
             }
             else {
-                BOUND_LOCK_CONNECTION.set(previous);
+                binding.set(previous);
             }
         }
     }
@@ -699,13 +653,14 @@ public class Database extends Queue {
         if (connection == null) {
             return null;
         }
-        Connection previous = BOUND_LOCK_CONNECTION.get();
-        BOUND_LOCK_CONNECTION.set(connection);
-        return new LockBinding(previous);
+        var binding = resources().boundLockConnection;
+        Connection previous = binding.get();
+        binding.set(connection);
+        return new LockBinding(binding, previous);
     }
 
     public static RelationalDatabaseLock.LeaseScope beginInProcessLeaseWork() {
-        RelationalDatabaseLock lock = activeRelationalLock;
+        RelationalDatabaseLock lock = resources().relationalLock;
         if (lock == null || !lock.isPooledConnection()) {
             return null;
         }
@@ -713,30 +668,33 @@ public class Database extends Queue {
     }
 
     public static void renewRelationalLockOnConnection(Connection connection) {
-        RelationalDatabaseLock lock = activeRelationalLock;
+        RelationalDatabaseLock lock = resources().relationalLock;
         if (lock != null && lock.isPooledConnection()) {
             lock.renewOnConnection(connection);
         }
     }
 
     public static boolean hasActiveRelationalLock() {
-        return activeRelationalLock != null || activePostgresAdvisoryLock != null;
+        var owner = resources();
+        return owner.relationalLock != null || owner.postgresLock != null;
     }
 
     public static boolean isRelationalLockLost() {
         if (!Config.getGlobal().DATABASE_LOCK) {
             return false;
         }
-        PostgresAdvisoryLock pgLock = activePostgresAdvisoryLock;
+        var owner = resources();
+        PostgresAdvisoryLock pgLock = owner.postgresLock;
         if (pgLock != null) {
             return !pgLock.isHeld();
         }
-        RelationalDatabaseLock lock = activeRelationalLock;
+        RelationalDatabaseLock lock = owner.relationalLock;
         return lock != null && !lock.ensureCurrent();
     }
 
     public static void revalidateRelationalDatabaseLock() {
-        PostgresAdvisoryLock pgLock = activePostgresAdvisoryLock;
+        var owner = resources();
+        PostgresAdvisoryLock pgLock = owner.postgresLock;
         if (pgLock != null) {
             if (!pgLock.verifyAlive(3)) {
                 throw new RelationalDatabaseLock.DatabaseLockOwnershipException(
@@ -744,9 +702,9 @@ public class Database extends Queue {
             }
             return;
         }
-        RelationalDatabaseLock lock = activeRelationalLock;
+        RelationalDatabaseLock lock = owner.relationalLock;
         if (lock != null) {
-            Connection bound = BOUND_LOCK_CONNECTION.get();
+            Connection bound = owner.boundLockConnection.get();
             if (bound != null) {
                 lock.renewOnConnection(bound);
             }
@@ -771,11 +729,11 @@ public class Database extends Queue {
     }
 
     public static void setMigrationLeaseActive(boolean active) {
-        migrationLeaseActive = active;
+        resources().migrationLeaseActive = active;
     }
 
     public static boolean isMigrationLeaseActive() {
-        return migrationLeaseActive;
+        return resources().migrationLeaseActive;
     }
 
     public static boolean isLockOwnershipFailure(Throwable failure) {
@@ -783,62 +741,15 @@ public class Database extends Queue {
     }
 
     private static void releaseRelationalLock(boolean releaseOwnership) {
-        PostgresAdvisoryLock pgLock = activePostgresAdvisoryLock;
-        activePostgresAdvisoryLock = null;
-        if (pgLock != null) {
-            try {
-                pgLock.close();
-            }
-            catch (Exception e) {
-                reportDatabaseFailure(e);
-            }
-        }
-        RelationalDatabaseLock lock = activeRelationalLock;
-        activeRelationalLock = null;
-        if (lock != null) {
-            try {
-                lock.close(releaseOwnership);
-            }
-            catch (Exception e) {
-                reportDatabaseFailure(e);
-            }
-        }
+        resources().releaseLocks(releaseOwnership);
     }
 
     public static void closeConnection() {
-        releaseRelationalLock(true);
-        ConfigHandler.postgresInitResult = null;
-        ConfigHandler.databaseCapabilities = null;
-        top.minesunshineone.hyperprotect.status.StorageStatus.invalidateCache();
-        if (ConfigHandler.readOnlyHikariDataSource != null) {
-            try {
-                ConfigHandler.readOnlyHikariDataSource.close();
-            }
-            catch (Exception e) {
-                ErrorReporter.report(e);
-            }
-            finally {
-                ConfigHandler.readOnlyHikariDataSource = null;
-            }
-        }
-        if (ConfigHandler.hikariDataSource != null) {
-            try {
-                ConfigHandler.hikariDataSource.close();
-            }
-            catch (Exception e) {
-                ErrorReporter.report(e);
-            }
-            finally {
-                ConfigHandler.hikariDataSource = null;
-            }
-        }
-        MAPPING_CACHE.clear();
-        DEDUP_STORE.clearCaches();
-        PostgresCopyWriteBatch.sharedHiLo().reset();
+        CoreProtectRuntime.active().closeDatabaseResources();
     }
 
     public static boolean hasIncompleteMigrationMarker() throws SQLException {
-        try (Connection connection = openRegisteredConnection(true, false)) {
+        try (Connection connection = openRegisteredConnection(resources(), true, false)) {
             if (connection == null) {
                 throw new SQLException("Unable to open the database to inspect its migration marker");
             }
@@ -859,7 +770,7 @@ public class Database extends Queue {
         if (ConfigHandler.databaseType != null && ConfigHandler.databaseType.isPostgreSQL()) {
             return new PostgresCopyWriteBatch(connection, ConfigHandler.databaseType);
         }
-        return new RelationalConsumerWriteBatch(connection, ConfigHandler.databaseType, activeRelationalLock);
+        return new RelationalConsumerWriteBatch(connection, ConfigHandler.databaseType, resources().relationalLock);
     }
 
     public static void recordDatabaseVersion(Statement statement, String version) throws SQLException {
@@ -953,7 +864,13 @@ public class Database extends Queue {
         String sql = template.replace("%sprefix%", tables.raw()).replace("%user%", dialect.getUserColumn());
         // A listener can publish the same immutable reservation while the writer is staging it.
         // Only an identical mapping is idempotent; never silently remap an existing PG ID.
-        String column = switch (type) { case WORLD -> "world"; case MATERIAL -> "material"; case ART -> "art"; case ENTITY_MAP -> "entity"; default -> null; };
+        String column = switch (type) {
+            case WORLD -> "world";
+            case MATERIAL -> "material";
+            case ART -> "art";
+            case ENTITY_MAP -> "entity";
+            default -> null;
+        };
         if (column != null) {
             String table = tables.raw() + (type == WORLD ? "world" : column + "_map");
             if (dialect.isPostgreSQL()) {
@@ -1132,7 +1049,7 @@ public class Database extends Queue {
         if (!lockInitialized) {
             int unixtimestamp = (int) (System.currentTimeMillis() / 1000L);
             statement.executeUpdate("INSERT INTO " + prefix + "database_lock (rowid, status, time) VALUES (1, 0, " + unixtimestamp + ")");
-            Process.lastLockUpdate = 0;
+            CoreProtectRuntime.active().consumerState().recordLockUpdate(0);
         }
     }
 
@@ -1161,13 +1078,13 @@ public class Database extends Queue {
     public static void refreshAutoHotWindow() {
         Config config = Config.getGlobal();
         if (ConfigHandler.databaseType != DatabaseType.POSTGRESQL_TIMESCALEDB || config.TIMESCALE_HOT_WINDOW_SECONDS != 0) return;
-        var pool = ConfigHandler.hikariDataSource;
+        var pool = resources().snapshot().write();
         // Sample before borrowing, or a one-connection pool always looks saturated.
         int targetMiB = config.TIMESCALE_BLOCK_TARGET_MIB;
-        if (targetMiB > 0 && (manualMaintenance || indexWorkerRunning || maintenanceUnderPressure(pool))) targetMiB = 0;
+        if (targetMiB > 0 && resources().maintenance().shouldDeferSampling(pool)) targetMiB = 0;
         try (Connection connection = getConnection(false)) {
             if (connection != null && ConfigHandler.databaseType == DatabaseType.POSTGRESQL_TIMESCALEDB
-                    && pool == ConfigHandler.hikariDataSource && config == Config.getGlobal() && config.TIMESCALE_HOT_WINDOW_SECONDS == 0) {
+                    && pool == resources().snapshot().write() && config == Config.getGlobal() && config.TIMESCALE_HOT_WINDOW_SECONDS == 0) {
                 PostgresSchema.refreshAutoHotWindow(connection, ConfigHandler.prefix, targetMiB);
             }
         }
@@ -1203,64 +1120,7 @@ public class Database extends Queue {
      * Runs on a dedicated maintenance connection without pausing the Consumer write loop.
      */
     public static void runAutoPurgeIfEnabled() {
-        Config global = Config.getGlobal();
-        long retentionSeconds = global != null ? global.autoPurgeRetentionSeconds() : 0L;
-        DatabaseType dbType = ConfigHandler.databaseType;
-        if (manualMaintenance || retentionSeconds < Config.MIN_AUTO_PURGE_RETENTION_SECONDS
-                || dbType == null || !dbType.isPostgreSQL()
-                || !ConfigHandler.serverRunning
-                || ConfigHandler.purgeRunning
-                || ConfigHandler.converterRunning
-                || ConfigHandler.migrationRunning
-                || Consumer.isPersistenceHalted()
-                || Consumer.isDatabaseReloadBlocked()) {
-            return;
-        }
-        if (!AUTO_PURGE_RUNNING.compareAndSet(false, true)) {
-            return;
-        }
-        long now = System.currentTimeMillis() / 1000L;
-        PurgeFilter filter = new PurgeFilter(0, now - retentionSeconds, 0, null, List.of(), List.of(), List.of(), false);
-        try (PurgeLease lease = PurgeLease.acquire(dbType, filter)) {
-            if (!lease.acquired() || !lease.online() || dbType != ConfigHandler.databaseType
-                    || global != Config.getGlobal() || !ConfigHandler.serverRunning) return;
-            try (Connection connection = openMaintenanceConnection(false)) {
-                if (connection == null) {
-                    return;
-                }
-                long autoPurgeStart = System.nanoTime();
-                PostgresPurgeExecutor.PurgeSummary summary = runAutoPurge(
-                        connection,
-                        dbType,
-                        ConfigHandler.prefix,
-                        retentionSeconds,
-                        now,
-                        () -> {
-                            if (!ConfigHandler.serverRunning || Thread.currentThread().isInterrupted()) {
-                                throw new InterruptedException("Scheduled auto-purge interrupted");
-                            }
-                        });
-                if (summary != null) {
-                    long purged = summary.rowsDeleted() + summary.rollbackStateRowsDeleted() + summary.chunksOrPartitionsDropped();
-                    if (purged > 0L) {
-                        ConfigHandler.autoPurgeRowsPurged.addAndGet(purged);
-                        LOGGER.info("[HyperProtect] Auto-purge completed: dropped " + summary.chunksOrPartitionsDropped()
-                                + " expired slices, deleted " + summary.rowsDeleted()
-                                + " event/meta rows and " + summary.rollbackStateRowsDeleted() + " rollback_state rows.");
-                    }
-                    OperationTiming.reportConsole("auto-purge", autoPurgeStart);
-                }
-            }
-        }
-        catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-        }
-        catch (Exception e) {
-            ErrorReporter.report(e);
-        }
-        finally {
-            AUTO_PURGE_RUNNING.set(false);
-        }
+        resources().maintenance().runAutoPurgeIfEnabled();
     }
 
     public static PostgresPurgeExecutor.PurgeSummary runAutoPurge(
@@ -1294,8 +1154,7 @@ public class Database extends Queue {
             top.minesunshineone.hyperprotect.database.postgres.MysqlToPostgresMigrator.ensureImportComplete(connection, prefix);
             PostgresSchema.InitializationResult result = PostgresSchema.initialize(connection, prefix, databaseType, options, Config.getGlobal().TIMESCALE_HOT_WINDOW_SECONDS);
             if (forceConnection == null) {
-                ConfigHandler.postgresInitResult = result;
-                ConfigHandler.databaseCapabilities = result.capabilities();
+                resources().setProfile(result, result.capabilities());
             }
             if (result.effectiveMode() != databaseType && forceConnection == null) {
                 ConfigHandler.databaseType = result.effectiveMode();
@@ -1311,95 +1170,24 @@ public class Database extends Queue {
         }
     }
 
-    private record ColdMergeTarget(com.zaxxer.hikari.HikariDataSource pool, String schema, String prefix,
-            ColdChunkMergePolicy policy, long retention) {}
-    private static final AtomicLong LAST_COLD_MERGE_UTC_DAY = new AtomicLong(Long.MIN_VALUE);
-    private static final AtomicBoolean COLD_MERGE_RUNNING = new AtomicBoolean();
-
-    private static boolean coldMergeAllowed() {
-        return ConfigHandler.serverRunning && ConfigHandler.databaseType == DatabaseType.POSTGRESQL_TIMESCALEDB
-                && !ConfigHandler.purgeRunning && !AUTO_PURGE_RUNNING.get() && !ConfigHandler.converterRunning
-                && !ConfigHandler.migrationRunning && !isMigrationLeaseActive() && !indexWorkerRunning && !manualMaintenance
-                && !Consumer.isDatabaseReloadBlocked() && !Consumer.isPersistenceHalted();
-    }
-
-    /** Called by the expiry worker once a minute; database work is always asynchronous. */
     public static void dispatchColdMergeIfDue(long now, java.util.function.Consumer<Runnable> executor) {
-        Config global = Config.getGlobal();
-        ColdChunkMergePolicy policy = global == null ? null : global.TIMESCALE_COLD_MERGE;
-        long day = Math.floorDiv(now, 86400L);
-        long previousDay = LAST_COLD_MERGE_UTC_DAY.get();
-        if (policy == null || !policy.inWindow(now) || day <= previousDay || !coldMergeAllowed()
-                || ConfigHandler.hikariDataSource == null || !LAST_COLD_MERGE_UTC_DAY.compareAndSet(previousDay, day)) return;
-        ColdMergeTarget target = new ColdMergeTarget(ConfigHandler.hikariDataSource, ConfigHandler.postgresSchema,
-                ConfigHandler.prefix, policy, global.autoPurgeRetentionSeconds());
-        try {
-            executor.accept(() -> runColdMerge(target, day));
-        }
-        catch (RuntimeException e) {
-            LAST_COLD_MERGE_UTC_DAY.compareAndSet(day, previousDay);
-            throw e;
-        }
+        resources().maintenance().dispatchColdMergeIfDue(now, executor);
     }
 
-    private static void runColdMerge(ColdMergeTarget target, long scheduledDay) {
-        if (!COLD_MERGE_RUNNING.compareAndSet(false, true)) return;
-        try {
-            Connection connection;
-            Consumer.lockDatabaseAccess();
-            try {
-                Config global = Config.getGlobal();
-                long now = System.currentTimeMillis() / 1000L;
-                if (Math.floorDiv(now, 86400L) != scheduledDay || !coldMergeAllowed() || global == null || !target.policy().equals(global.TIMESCALE_COLD_MERGE)
-                        || global.autoPurgeRetentionSeconds() != target.retention() || ConfigHandler.hikariDataSource != target.pool()
-                        || !target.schema().equals(ConfigHandler.postgresSchema) || !target.prefix().equals(ConfigHandler.prefix)
-                        || !target.policy().inWindow(now)) return;
-                connection = openMaintenanceConnection(false);
-            }
-            finally { Consumer.unlockDatabaseAccess(); }
-            long mergeStart = System.nanoTime();
-            try (connection) {
-                if (connection != null) {
-                    LOGGER.info("TimescaleDB cold merge: " + PostgresColdChunkMerge.mergeOne(connection,
-                            target.schema(), target.prefix(), target.policy(), System.currentTimeMillis() / 1000L, target.retention()));
-                    OperationTiming.reportConsole("cold-merge", mergeStart);
-                }
-            }
-        }
-        catch (SQLException e) {
-            LOGGER.warning("TimescaleDB cold merge did not complete (SQLSTATE " + e.getSQLState() + "): " + e.getMessage());
-        }
-        finally { COLD_MERGE_RUNNING.set(false); }
-    }
-
-    private record IndexMaintenanceTarget(com.zaxxer.hikari.HikariDataSource pool, String prefix, DatabaseType type, boolean mysqlDdl) {}
-    private static final Object INDEX_WORKER_MONITOR = new Object();
-    private static IndexMaintenanceTarget requestedIndexMaintenance;
-    private static volatile boolean indexWorkerRunning;
-    private static volatile boolean manualMaintenance;
-
-    /** Reserve the same maintenance window as the automatic index worker, without queuing DDL. */
     public static boolean beginManualMaintenance() {
-        synchronized (INDEX_WORKER_MONITOR) {
-            if (manualMaintenance || indexWorkerRunning) return false;
-            manualMaintenance = true;
-            return true;
-        }
+        return resources().maintenance().beginManualMaintenance();
     }
 
     public static void endManualMaintenance() {
-        synchronized (INDEX_WORKER_MONITOR) {
-            manualMaintenance = false;
-        }
+        resources().maintenance().endManualMaintenance();
     }
 
     public static boolean isIndexMaintenanceRunning() {
-        return indexWorkerRunning;
+        return resources().maintenance().isIndexMaintenanceRunning();
     }
 
     public static boolean maintenanceReady() {
-        return ConfigHandler.serverRunning && databaseAccessAllowed(false) && !isMigrationLeaseActive()
-                && !Consumer.isBackgroundPurgeRunning() && !maintenanceUnderPressure(ConfigHandler.hikariDataSource);
+        return resources().maintenance().maintenanceReady();
     }
 
     /** A disposable registered session keeps timeouts out of both gameplay pools. */
@@ -1409,7 +1197,7 @@ public class Database extends Queue {
             if (!databaseAccessAllowed(false) || !isActiveDatabaseOpen()) return null;
             Connection c = ConfigHandler.databaseType.isMySQL() ? openDirectMySQLConnection(70000)
                     : openDirectPostgresMaintenanceConnection(ConfigHandler.databaseType);
-            registerConnection(c);
+            resources().register(c);
             return c;
         }
         finally {
@@ -1417,96 +1205,12 @@ public class Database extends Queue {
         }
     }
 
-    /** Re-inspect the activated target, not a process-global pending flag from a previous schema. */
     public static boolean scheduleDeferredIndexMaintenance() {
-        synchronized (INDEX_WORKER_MONITOR) {
-            if (manualMaintenance || !indexMaintenanceEnabled() || ConfigHandler.hikariDataSource == null) {
-                requestedIndexMaintenance = null;
-                return false;
-            }
-            requestedIndexMaintenance = new IndexMaintenanceTarget(ConfigHandler.hikariDataSource, ConfigHandler.prefix,
-                    ConfigHandler.databaseType, Config.getGlobal().MYSQL_INDEX_MAINTENANCE);
-            if (indexWorkerRunning) return true;
-            Thread worker = new Thread(Database::drainIndexMaintenanceRequests, "HyperProtect-SchemaUpgrade");
-            worker.setDaemon(true);
-            worker.start();
-            indexWorkerRunning = true;
-            return true;
-        }
+        return resources().maintenance().scheduleDeferredIndexMaintenance();
     }
 
-    private static boolean indexMaintenanceEnabled() {
-        Config global = Config.getGlobal();
-        return ConfigHandler.serverRunning && global != null && (ConfigHandler.databaseType == DatabaseType.MYSQL
-                || (ConfigHandler.databaseType == DatabaseType.POSTGRESQL_TIMESCALEDB && global.TIMESCALE_INDEX_MAINTENANCE));
-    }
-
-    // Never pause ingestion to make room for an optional maintenance pass. Check outside
-    // the lifecycle lock: reading Consumer counters may acquire the queue monitor.
     static boolean maintenanceUnderPressure(com.zaxxer.hikari.HikariDataSource pool) {
-        if (pool == null || pool.isClosed() || Consumer.isPersistenceHalted()
-                || Consumer.getSpilledQueueSize() > 0 || Consumer.getPendingRollbackUpdateCount() > 0
-                || Consumer.getPendingQueueSize() >= PostgresCopyWriteBatch.DEFAULT_FLUSH_THRESHOLD
-                || ConfigHandler.purgeRunning || ConfigHandler.migrationRunning || AUTO_PURGE_RUNNING.get()
-                || COLD_MERGE_RUNNING.get()) return true;
-        var metrics = pool.getHikariPoolMXBean();
-        return metrics != null && (metrics.getThreadsAwaitingConnection() > 0
-                || metrics.getActiveConnections() >= pool.getMaximumPoolSize());
-    }
-
-    private static void drainIndexMaintenanceRequests() {
-        while (true) {
-            IndexMaintenanceTarget target;
-            synchronized (INDEX_WORKER_MONITOR) {
-                target = requestedIndexMaintenance;
-                if (target == null) {
-                    indexWorkerRunning = false;
-                    return;
-                }
-                requestedIndexMaintenance = null;
-            }
-            try (Connection connection = openIndexMaintenanceConnection(target)) {
-                if (connection == null) continue;
-                if (target.type().isMySQL()) {
-                    ensureMySQLSpawnBlockIndex(target.prefix(), connection, target.mysqlDdl());
-                    continue;
-                }
-                LOGGER.info(Phrase.build(Phrase.UPGRADE_INDEX_STARTED));
-                long startNanos = System.nanoTime();
-                int executed = PostgresSchema.runDeferredCompressedUpgrades(connection, target.prefix(),
-                        DatabaseType.POSTGRESQL_TIMESCALEDB, PostgresSchema.SchemaOptions.defaults(true));
-                String seconds = String.format(java.util.Locale.ROOT, "%.1f", (System.nanoTime() - startNanos) / 1e9);
-                LOGGER.info(Phrase.build(Phrase.UPGRADE_INDEX_COMPLETED, Integer.toString(executed), seconds));
-            }
-            catch (Exception e) {
-                ErrorReporter.report(e);
-            }
-        }
-    }
-
-    private static Connection openIndexMaintenanceConnection(IndexMaintenanceTarget target) throws SQLException {
-        if ((!target.type().isMySQL() || target.mysqlDdl()) && maintenanceUnderPressure(target.pool())) {
-            LOGGER.warning("Index maintenance deferred due to database or consumer load; retry off-peak with /hp reload.");
-            return null;
-        }
-        // Protect target validation + borrowing as a unit. Once registered, reload must drain this
-        // connection before cutover. A queued request for a replaced pool must never open the new DB.
-        Consumer.lockDatabaseAccess();
-        try {
-            if (!indexMaintenanceEnabled() || ConfigHandler.hikariDataSource != target.pool()
-                    || !target.prefix().equals(ConfigHandler.prefix) || target.type() != ConfigHandler.databaseType) return null;
-            if (target.type().isMySQL()) {
-                if (!databaseAccessAllowed(false) || target.mysqlDdl() != Config.getGlobal().MYSQL_INDEX_MAINTENANCE) return null;
-                // Disposable session: timeout settings cannot leak to pooled audit writers.
-                Connection connection = openDirectMySQLConnection(70000);
-                registerConnection(connection);
-                return connection;
-            }
-            return openMaintenanceConnection(false);
-        }
-        finally {
-            Consumer.unlockDatabaseAccess();
-        }
+        return resources().maintenance().maintenanceUnderPressure(pool);
     }
 
     private static void createMySQLTables(String prefix, Connection forceConnection, boolean purge) {
@@ -1515,12 +1219,12 @@ public class Database extends Queue {
             if (connection == null) {
                 throw new SQLException("Unable to connect to MySQL while initializing the schema");
             }
-            boolean manageLock = forceConnection == null && !purge && activeRelationalLock != null;
+            boolean manageLock = forceConnection == null && !purge && resources().relationalLock != null;
             try (AutoCloseable boundLock = manageLock ? bindLockConnection(connection) : null;
                     RelationalDatabaseLock.LeaseScope leaseScope = manageLock ? beginInProcessLeaseWork() : null;
                     Statement statement = connection.createStatement()) {
-                if (forceConnection == null && ConfigHandler.databaseCapabilities == null) {
-                    ConfigHandler.databaseCapabilities = DatabaseCatalogProbe.probe(connection, DatabaseType.MYSQL);
+                if (forceConnection == null && resources().snapshot().capabilities() == null) {
+                    resources().setProfile(null, DatabaseCatalogProbe.probe(connection, DatabaseType.MYSQL));
                 }
                 createMySQLTableStructures(prefix, statement);
                 if (!purge && forceConnection == null) {

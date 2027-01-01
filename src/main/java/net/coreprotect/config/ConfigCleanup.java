@@ -27,59 +27,96 @@ public final class ConfigCleanup {
         }
 
         String rawContent = new String(Files.readAllBytes(configPath), StandardCharsets.UTF_8);
-        if (rawContent.isEmpty()) {
-            return;
-        }
-
         boolean hasBom = rawContent.startsWith("\uFEFF");
         String content = hasBom ? rawContent.substring(1) : rawContent;
         if (content.isEmpty()) {
             return;
         }
 
-        Set<String> normalizedAllowed = normalizeAllowedKeys(allowedKeys);
         String lineSeparator = detectLineSeparator(content);
         List<String> lines = readLines(content);
-
-        List<String> output = new ArrayList<>(lines.size());
-        List<String> pendingComments = new ArrayList<>();
-        boolean lastBlank = false;
-        boolean changed = false;
-        boolean keepingParentBlock = true;
-
+        CleanupState state = new CleanupState(normalizeAllowedKeys(allowedKeys), lines.size());
         for (String line : lines) {
+            state.processLine(line);
+        }
+        state.finish();
+
+        if (!state.changed && state.output.size() == lines.size()) {
+            return;
+        }
+
+        DatabaseConfigWriter.writeAtomically(
+                configPath,
+                formatRewrittenContent(state.output, hasBom, lineSeparator, content.length()));
+    }
+
+    private static byte[] formatRewrittenContent(List<String> output, boolean hasBom, String lineSeparator, int capacity) {
+        StringBuilder rewritten = new StringBuilder(capacity);
+        if (hasBom && !output.isEmpty()) {
+            rewritten.append('\uFEFF');
+        }
+        for (String line : output) {
+            rewritten.append(line).append(lineSeparator);
+        }
+        return rewritten.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static final class CleanupState {
+
+        private final Set<String> normalizedAllowed;
+        private final List<String> output;
+        private final List<String> pendingComments = new ArrayList<>();
+        private boolean lastBlank = false;
+        private boolean changed = false;
+        private boolean keepingParentBlock = true;
+
+        private CleanupState(Set<String> normalizedAllowed, int initialCapacity) {
+            this.normalizedAllowed = normalizedAllowed;
+            this.output = new ArrayList<>(initialCapacity);
+        }
+
+        private void processLine(String line) {
             String trimmed = line.trim();
             if (trimmed.isEmpty()) {
-                lastBlank = flushComments(pendingComments, output, lastBlank);
-                if (lastBlank) {
-                    changed = true;
-                }
-                else {
-                    output.add(line);
-                    lastBlank = true;
-                }
-                continue;
+                handleBlankLine(line);
+                return;
             }
-
             if (trimmed.startsWith("#")) {
                 pendingComments.add(line);
-                continue;
+                return;
             }
-
             int indent = leadingIndent(line);
             String key = parseKey(line);
             if (key == null) {
-                if (indent > 0 && !keepingParentBlock) {
-                    pendingComments.clear();
-                    changed = true;
-                    continue;
-                }
-                flushComments(pendingComments, output, lastBlank);
-                output.add(line);
-                lastBlank = false;
-                continue;
+                handleNonKeyLine(line, indent);
+                return;
             }
+            handleKeyLine(line, indent, key);
+        }
 
+        private void handleBlankLine(String line) {
+            lastBlank = flushComments(pendingComments, output, lastBlank);
+            if (lastBlank) {
+                changed = true;
+            }
+            else {
+                output.add(line);
+                lastBlank = true;
+            }
+        }
+
+        private void handleNonKeyLine(String line, int indent) {
+            if (indent > 0 && !keepingParentBlock) {
+                pendingComments.clear();
+                changed = true;
+                return;
+            }
+            flushComments(pendingComments, output, lastBlank);
+            output.add(line);
+            lastBlank = false;
+        }
+
+        private void handleKeyLine(String line, int indent, String key) {
             boolean keep;
             if (indent == 0) {
                 keep = normalizedAllowed.contains(key);
@@ -100,26 +137,13 @@ public final class ConfigCleanup {
             }
         }
 
-        flushComments(pendingComments, output, lastBlank);
-
-        while (!output.isEmpty() && isBlankLine(output.get(output.size() - 1))) {
-            output.remove(output.size() - 1);
-            changed = true;
+        private void finish() {
+            flushComments(pendingComments, output, lastBlank);
+            while (!output.isEmpty() && isBlankLine(output.get(output.size() - 1))) {
+                output.remove(output.size() - 1);
+                changed = true;
+            }
         }
-
-        if (!changed && output.size() == lines.size()) {
-            return;
-        }
-
-        StringBuilder rewritten = new StringBuilder(content.length());
-        if (hasBom && !output.isEmpty()) {
-            rewritten.append('\uFEFF');
-        }
-        for (String line : output) {
-            rewritten.append(line).append(lineSeparator);
-        }
-
-        DatabaseConfigWriter.writeAtomically(configPath, rewritten.toString().getBytes(StandardCharsets.UTF_8));
     }
 
     private static Set<String> normalizeAllowedKeys(Set<String> allowedKeys) {

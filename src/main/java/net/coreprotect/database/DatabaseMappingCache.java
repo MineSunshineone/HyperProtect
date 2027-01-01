@@ -423,57 +423,81 @@ public final class DatabaseMappingCache {
             DataKey dataKey = sha256Hex != null ? new DataKey(normalizedPrefix, table, sha256Hex) : null;
             synchronized (dataLock) {
                 if (dataKey != null) {
-                    Integer previousId = dataIds.put(dataKey, id);
-                    if (previousId != null && previousId.intValue() != id) {
-                        IdKey prevIdKey = new IdKey(normalizedPrefix, table, previousId.intValue());
-                        dataKeysById.remove(prevIdKey, dataKey);
-                        String prevIdValue = dataValues.get(prevIdKey);
-                        if (prevIdValue != null && (value == null || value.equals(prevIdValue))) {
-                            dataValues.remove(prevIdKey);
-                            dataValueIds.remove(new ValueKey(normalizedPrefix, table, prevIdValue), previousId);
-                        }
-                    }
-                    if (value == null) {
-                        DataKey currentKeyForId = dataKeysById.get(idKey);
-                        if (currentKeyForId == null || !currentKeyForId.equals(dataKey)) {
-                            String existingAtId = dataValues.get(idKey);
-                            if (existingAtId != null && !sha256Hex.equals(sha256Hex(existingAtId))) {
-                                dataValues.remove(idKey);
-                                dataValueIds.remove(new ValueKey(normalizedPrefix, table, existingAtId), Integer.valueOf(id));
-                            }
-                        }
-                    }
+                    putDataHashMappingLocked(normalizedPrefix, table, sha256Hex, id, value, idKey, dataKey);
                 }
                 if (value != null) {
-                    ValueKey valueKey = new ValueKey(normalizedPrefix, table, value);
-                    Integer prevIdForValue = dataValueIds.put(valueKey, id);
-                    if (prevIdForValue != null && prevIdForValue.intValue() != id) {
-                        IdKey prevValIdKey = new IdKey(normalizedPrefix, table, prevIdForValue.intValue());
-                        if (value.equals(dataValues.get(prevValIdKey))) {
-                            dataValues.remove(prevValIdKey);
-                        }
-                        DataKey staleDataKey = dataKeysById.remove(prevValIdKey);
-                        if (staleDataKey != null && !staleDataKey.equals(dataKey)) {
-                            dataIds.remove(staleDataKey, prevIdForValue);
-                        }
-                    }
-                    String previousValue = dataValues.put(idKey, value);
-                    if (previousValue != null && !previousValue.equals(value)) {
-                        dataValueIds.remove(new ValueKey(normalizedPrefix, table, previousValue), Integer.valueOf(id));
-                    }
+                    putDataValueMappingLocked(normalizedPrefix, table, id, value, idKey, dataKey);
                 }
-                if (dataKey != null) {
-                    DataKey prevKeyForId = dataKeysById.put(idKey, dataKey);
-                    if (prevKeyForId != null && !prevKeyForId.equals(dataKey)) {
-                        dataIds.remove(prevKeyForId, Integer.valueOf(id));
-                    }
+                reconcileDataKeyForIdLocked(id, value, idKey, dataKey);
+            }
+        }
+
+        private void putDataHashMappingLocked(String normalizedPrefix, String table, String sha256Hex,
+                int id, String value, IdKey idKey, DataKey dataKey) {
+            Integer previousId = dataIds.put(dataKey, id);
+            if (previousId != null && previousId.intValue() != id) {
+                evictPreviousDataIdLocked(normalizedPrefix, table, value, dataKey, previousId);
+            }
+            if (value == null) {
+                evictMismatchedValueAtIdLocked(normalizedPrefix, table, sha256Hex, id, idKey, dataKey);
+            }
+        }
+
+        private void evictPreviousDataIdLocked(String normalizedPrefix, String table, String value,
+                DataKey dataKey, Integer previousId) {
+            IdKey prevIdKey = new IdKey(normalizedPrefix, table, previousId.intValue());
+            dataKeysById.remove(prevIdKey, dataKey);
+            String prevIdValue = dataValues.get(prevIdKey);
+            if (prevIdValue != null && (value == null || value.equals(prevIdValue))) {
+                dataValues.remove(prevIdKey);
+                dataValueIds.remove(new ValueKey(normalizedPrefix, table, prevIdValue), previousId);
+            }
+        }
+
+        private void evictMismatchedValueAtIdLocked(String normalizedPrefix, String table, String sha256Hex,
+                int id, IdKey idKey, DataKey dataKey) {
+            DataKey currentKeyForId = dataKeysById.get(idKey);
+            if (currentKeyForId == null || !currentKeyForId.equals(dataKey)) {
+                String existingAtId = dataValues.get(idKey);
+                if (existingAtId != null && !sha256Hex.equals(sha256Hex(existingAtId))) {
+                    dataValues.remove(idKey);
+                    dataValueIds.remove(new ValueKey(normalizedPrefix, table, existingAtId), Integer.valueOf(id));
                 }
-                else if (value != null) {
-                    DataKey prevKeyForId = dataKeysById.get(idKey);
-                    if (prevKeyForId != null && !prevKeyForId.sha256Hex.equals(sha256Hex(value))) {
-                        dataIds.remove(prevKeyForId, Integer.valueOf(id));
-                        dataKeysById.remove(idKey, prevKeyForId);
-                    }
+            }
+        }
+
+        private void putDataValueMappingLocked(String normalizedPrefix, String table, int id,
+                String value, IdKey idKey, DataKey dataKey) {
+            ValueKey valueKey = new ValueKey(normalizedPrefix, table, value);
+            Integer prevIdForValue = dataValueIds.put(valueKey, id);
+            if (prevIdForValue != null && prevIdForValue.intValue() != id) {
+                IdKey prevValIdKey = new IdKey(normalizedPrefix, table, prevIdForValue.intValue());
+                if (value.equals(dataValues.get(prevValIdKey))) {
+                    dataValues.remove(prevValIdKey);
+                }
+                DataKey staleDataKey = dataKeysById.remove(prevValIdKey);
+                if (staleDataKey != null && !staleDataKey.equals(dataKey)) {
+                    dataIds.remove(staleDataKey, prevIdForValue);
+                }
+            }
+            String previousValue = dataValues.put(idKey, value);
+            if (previousValue != null && !previousValue.equals(value)) {
+                dataValueIds.remove(new ValueKey(normalizedPrefix, table, previousValue), Integer.valueOf(id));
+            }
+        }
+
+        private void reconcileDataKeyForIdLocked(int id, String value, IdKey idKey, DataKey dataKey) {
+            if (dataKey != null) {
+                DataKey prevKeyForId = dataKeysById.put(idKey, dataKey);
+                if (prevKeyForId != null && !prevKeyForId.equals(dataKey)) {
+                    dataIds.remove(prevKeyForId, Integer.valueOf(id));
+                }
+            }
+            else if (value != null) {
+                DataKey prevKeyForId = dataKeysById.get(idKey);
+                if (prevKeyForId != null && !prevKeyForId.sha256Hex.equals(sha256Hex(value))) {
+                    dataIds.remove(prevKeyForId, Integer.valueOf(id));
+                    dataKeysById.remove(idKey, prevKeyForId);
                 }
             }
         }

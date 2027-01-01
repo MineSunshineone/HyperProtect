@@ -11,37 +11,27 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.util.AbstractCollection;
-import java.util.AbstractSet;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
-import java.util.Deque;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.IdentityHashMap;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.BiConsumer;
-import java.util.function.BiFunction;
-import java.util.function.Function;
 import java.util.function.IntConsumer;
 import java.util.function.IntSupplier;
-import java.util.function.Predicate;
 import java.util.function.Supplier;
-import java.util.logging.Logger;
+
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
 
 import org.bukkit.Bukkit;
 import org.bukkit.World;
@@ -50,9 +40,6 @@ import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.PluginManager;
-
-import com.zaxxer.hikari.HikariConfig;
-import com.zaxxer.hikari.HikariDataSource;
 
 import net.coreprotect.CoreProtect;
 import net.coreprotect.bukkit.BukkitAdapter;
@@ -66,6 +53,7 @@ import net.coreprotect.consumer.process.Process;
 import net.coreprotect.database.ConsumerWriteBatch.ReferenceKind;
 import net.coreprotect.database.ConsumerWriteBatch;
 import net.coreprotect.database.Database;
+import net.coreprotect.database.DatabaseResources;
 import net.coreprotect.database.DatabaseMappingCache;
 import net.coreprotect.database.DatabaseType;
 import net.coreprotect.database.QueryGuard;
@@ -100,7 +88,6 @@ import top.minesunshineone.hyperprotect.config.MemoryDiagnostics;
 import top.minesunshineone.hyperprotect.database.capability.DatabaseCapabilities;
 import top.minesunshineone.hyperprotect.database.capability.DatabaseCatalogProbe;
 import top.minesunshineone.hyperprotect.database.capability.DatabaseVendor;
-import top.minesunshineone.hyperprotect.database.capability.MysqlDialectProfile;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresSchema;
 import top.minesunshineone.hyperprotect.database.postgres.PostgresTuningGenerator;
 import top.minesunshineone.hyperprotect.farm.FarmControlConfig;
@@ -207,13 +194,18 @@ public class ConfigHandler {
     public static final String BLACKLIST_FILTER_SEPARATOR = "@";
     public static final String BLACKLIST_FILENAME = "blacklist.txt";
 
-    public static HikariDataSource hikariDataSource = null;
-    public static HikariDataSource readOnlyHikariDataSource = null;
+    // Compatibility observations; internal readers take one immutable snapshot from the owning runtime.
+    public static volatile HikariDataSource hikariDataSource = null;
+    public static volatile HikariDataSource readOnlyHikariDataSource = null;
     public static volatile PostgresSchema.InitializationResult postgresInitResult = null;
     public static volatile DatabaseCapabilities databaseCapabilities = null;
 
+    public static DatabaseResources.Snapshot databaseSnapshot() {
+        return DatabaseResources.active().snapshot();
+    }
+
     public static DatabaseCapabilities getDatabaseCapabilities() {
-        DatabaseCapabilities current = databaseCapabilities;
+        DatabaseCapabilities current = databaseSnapshot().capabilities();
         return current != null ? current : DatabaseCapabilities.forFallback(databaseType);
     }
 
@@ -221,8 +213,9 @@ public class ConfigHandler {
     public static DatabaseCapabilities probeDatabaseCapabilities(Connection connection) {
         DatabaseType currentType = databaseType;
         if (connection == null || currentType == null) return getDatabaseCapabilities();
-        PostgresSchema.InitializationResult init = postgresInitResult;
-        DatabaseCapabilities previous = databaseCapabilities;
+        var snapshot = databaseSnapshot();
+        PostgresSchema.InitializationResult init = snapshot.initialization();
+        DatabaseCapabilities previous = snapshot.capabilities();
         if (currentType.isPostgreSQL()) {
             if (previous == null && init != null) previous = init.capabilities();
             DatabaseType requested = init != null && init.requestedMode() != null ? init.requestedMode() : currentType;
@@ -242,9 +235,9 @@ public class ConfigHandler {
     public static DatabaseCapabilities refreshDatabaseCapabilities(Connection connection) {
         DatabaseType currentType = databaseType;
         if (connection == null || currentType == null) return getDatabaseCapabilities();
-        PostgresSchema.InitializationResult prevInit = postgresInitResult;
+        var owner = DatabaseResources.active();
+        PostgresSchema.InitializationResult prevInit = owner.snapshot().initialization();
         DatabaseCapabilities probed = probeDatabaseCapabilities(connection);
-        ConfigHandler.databaseCapabilities = probed;
         if (prevInit != null && currentType.isPostgreSQL()) {
             PostgresSchema.TimescaleVersion tsVer = currentType.isTimescaleDB()
                     ? probed.timescaleVersion()
@@ -252,7 +245,7 @@ public class ConfigHandler {
             boolean tsAvail = currentType.isTimescaleDB()
                     ? probed.timescaleAvailable()
                     : prevInit.timescaleExtensionAvailable();
-            ConfigHandler.postgresInitResult = new PostgresSchema.InitializationResult(
+            prevInit = new PostgresSchema.InitializationResult(
                     prevInit.requestedMode(),
                     currentType,
                     tsAvail,
@@ -264,8 +257,10 @@ public class ConfigHandler {
                     prevInit.chunkSkippingEnabled(),
                     probed);
         }
+        owner.setProfile(prevInit, probed);
         return probed;
     }
+
     public static final boolean isSpigot = VersionUtils.isSpigot();
     public static final boolean isPaper = VersionUtils.isPaper();
     public static final boolean isFolia = VersionUtils.isFolia();
@@ -307,660 +302,6 @@ public class ConfigHandler {
 
     private static <K, V> Map<K, V> syncTrackedLruMap(int maxEntries) {
         return new ReverseIndexedLruMap<>(maxEntries);
-    }
-
-    private static final class ReverseIndexedLruMap<K, V> implements Map<K, V> {
-
-        private final LinkedHashMap<K, V> map;
-        private final Map<V, Set<K>> reverseIndex = new HashMap<>();
-        private transient Set<K> keySet;
-        private transient Collection<V> values;
-        private transient Set<Map.Entry<K, V>> entrySet;
-
-        private ReverseIndexedLruMap(int maxEntries) {
-            this.map = new LinkedHashMap<K, V>(16, 0.75f, true) {
-                private static final long serialVersionUID = 1L;
-
-                @Override
-                protected boolean removeEldestEntry(Map.Entry<K, V> eldest) {
-                    if (size() > maxEntries) {
-                        removeReverse(eldest.getValue(), eldest.getKey());
-                        return true;
-                    }
-                    return false;
-                }
-            };
-        }
-
-        private void addReverse(V value, K key) {
-            if (value != null) {
-                reverseIndex.computeIfAbsent(value, ignored -> new HashSet<>()).add(key);
-            }
-        }
-
-        private void removeReverse(Object value, Object key) {
-            if (value == null) {
-                return;
-            }
-            Set<K> keys = reverseIndex.get(value);
-            if (keys != null) {
-                keys.remove(key);
-                if (keys.isEmpty()) {
-                    reverseIndex.remove(value);
-                }
-            }
-        }
-
-        private synchronized List<K> keysForValue(V value) {
-            if (value == null) {
-                return Collections.emptyList();
-            }
-            Set<K> keys = reverseIndex.get(value);
-            if (keys == null || keys.isEmpty()) {
-                return Collections.emptyList();
-            }
-            return new ArrayList<>(keys);
-        }
-
-        @Override
-        public synchronized int size() {
-            return map.size();
-        }
-
-        @Override
-        public synchronized boolean isEmpty() {
-            return map.isEmpty();
-        }
-
-        @Override
-        public synchronized boolean containsKey(Object key) {
-            return map.containsKey(key);
-        }
-
-        @Override
-        public synchronized boolean containsValue(Object value) {
-            return map.containsValue(value);
-        }
-
-        @Override
-        public synchronized V get(Object key) {
-            return map.get(key);
-        }
-
-        @Override
-        public synchronized V getOrDefault(Object key, V defaultValue) {
-            return map.getOrDefault(key, defaultValue);
-        }
-
-        @Override
-        public synchronized V put(K key, V value) {
-            V previous = map.put(key, value);
-            if (!Objects.equals(previous, value)) {
-                removeReverse(previous, key);
-                addReverse(value, key);
-            }
-            return previous;
-        }
-
-        @Override
-        public synchronized V remove(Object key) {
-            V removed = map.remove(key);
-            if (removed != null) {
-                removeReverse(removed, key);
-            }
-            return removed;
-        }
-
-        @Override
-        public synchronized boolean remove(Object key, Object value) {
-            if (map.remove(key, value)) {
-                removeReverse(value, key);
-                return true;
-            }
-            return false;
-        }
-
-        @Override
-        public synchronized void putAll(Map<? extends K, ? extends V> other) {
-            for (Map.Entry<? extends K, ? extends V> entry : other.entrySet()) {
-                put(entry.getKey(), entry.getValue());
-            }
-        }
-
-        @Override
-        public synchronized void clear() {
-            map.clear();
-            reverseIndex.clear();
-        }
-
-        @Override
-        public synchronized V putIfAbsent(K key, V value) {
-            V current = map.get(key);
-            if (current == null && !map.containsKey(key)) {
-                return put(key, value);
-            }
-            return current;
-        }
-
-        @Override
-        public synchronized boolean replace(K key, V oldValue, V newValue) {
-            if (map.replace(key, oldValue, newValue)) {
-                if (!Objects.equals(oldValue, newValue)) {
-                    removeReverse(oldValue, key);
-                    addReverse(newValue, key);
-                }
-                return true;
-            }
-            return false;
-        }
-
-        @Override
-        public synchronized V replace(K key, V value) {
-            if (map.containsKey(key)) {
-                return put(key, value);
-            }
-            return null;
-        }
-
-        @Override
-        public synchronized V computeIfAbsent(K key, Function<? super K, ? extends V> mappingFunction) {
-            Objects.requireNonNull(mappingFunction);
-            V current = map.get(key);
-            if (current == null) {
-                V newValue = mappingFunction.apply(key);
-                if (newValue != null) {
-                    put(key, newValue);
-                    return newValue;
-                }
-            }
-            return current;
-        }
-
-        @Override
-        public synchronized V computeIfPresent(K key, BiFunction<? super K, ? super V, ? extends V> remappingFunction) {
-            Objects.requireNonNull(remappingFunction);
-            V oldValue = map.get(key);
-            if (oldValue != null) {
-                V newValue = remappingFunction.apply(key, oldValue);
-                if (newValue != null) {
-                    put(key, newValue);
-                    return newValue;
-                }
-                remove(key);
-                return null;
-            }
-            return null;
-        }
-
-        @Override
-        public synchronized V compute(K key, BiFunction<? super K, ? super V, ? extends V> remappingFunction) {
-            Objects.requireNonNull(remappingFunction);
-            V oldValue = map.get(key);
-            V newValue = remappingFunction.apply(key, oldValue);
-            if (newValue == null) {
-                if (oldValue != null || map.containsKey(key)) {
-                    remove(key);
-                }
-                return null;
-            }
-            put(key, newValue);
-            return newValue;
-        }
-
-        @Override
-        public synchronized V merge(K key, V value, BiFunction<? super V, ? super V, ? extends V> remappingFunction) {
-            Objects.requireNonNull(remappingFunction);
-            Objects.requireNonNull(value);
-            V oldValue = map.get(key);
-            V newValue = (oldValue == null) ? value : remappingFunction.apply(oldValue, value);
-            if (newValue == null) {
-                remove(key);
-            }
-            else {
-                put(key, newValue);
-            }
-            return newValue;
-        }
-
-        @Override
-        public synchronized void forEach(BiConsumer<? super K, ? super V> action) {
-            map.forEach(action);
-        }
-
-        @Override
-        public synchronized void replaceAll(BiFunction<? super K, ? super V, ? extends V> function) {
-            Objects.requireNonNull(function);
-            for (Map.Entry<K, V> entry : map.entrySet()) {
-                V oldValue = entry.getValue();
-                V newValue = function.apply(entry.getKey(), oldValue);
-                entry.setValue(newValue);
-                if (!Objects.equals(oldValue, newValue)) {
-                    removeReverse(oldValue, entry.getKey());
-                    addReverse(newValue, entry.getKey());
-                }
-            }
-        }
-
-        @Override
-        public synchronized Set<K> keySet() {
-            if (keySet == null) {
-                keySet = new KeySet();
-            }
-            return keySet;
-        }
-
-        @Override
-        public synchronized Collection<V> values() {
-            if (values == null) {
-                values = new Values();
-            }
-            return values;
-        }
-
-        @Override
-        public synchronized Set<Map.Entry<K, V>> entrySet() {
-            if (entrySet == null) {
-                entrySet = new EntrySet();
-            }
-            return entrySet;
-        }
-
-        @Override
-        public synchronized boolean equals(Object other) {
-            return other == this || map.equals(other);
-        }
-
-        @Override
-        public synchronized int hashCode() {
-            return map.hashCode();
-        }
-
-        @Override
-        public synchronized String toString() {
-            return map.toString();
-        }
-
-        private final class KeySet extends AbstractSet<K> {
-
-            @Override
-            public int size() {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return map.size();
-                }
-            }
-
-            @Override
-            public boolean isEmpty() {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return map.isEmpty();
-                }
-            }
-
-            @Override
-            public boolean contains(Object o) {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return map.containsKey(o);
-                }
-            }
-
-            @Override
-            public Iterator<K> iterator() {
-                Iterator<Map.Entry<K, V>> delegate = map.entrySet().iterator();
-                return new Iterator<K>() {
-                    private Map.Entry<K, V> last;
-
-                    @Override
-                    public boolean hasNext() {
-                        return delegate.hasNext();
-                    }
-
-                    @Override
-                    public K next() {
-                        last = delegate.next();
-                        return last.getKey();
-                    }
-
-                    @Override
-                    public void remove() {
-                        if (last == null) {
-                            throw new IllegalStateException();
-                        }
-                        synchronized (ReverseIndexedLruMap.this) {
-                            delegate.remove();
-                            removeReverse(last.getValue(), last.getKey());
-                            last = null;
-                        }
-                    }
-                };
-            }
-
-            @Override
-            public boolean remove(Object o) {
-                synchronized (ReverseIndexedLruMap.this) {
-                    if (map.containsKey(o)) {
-                        ReverseIndexedLruMap.this.remove(o);
-                        return true;
-                    }
-                    return false;
-                }
-            }
-
-            @Override
-            public void clear() {
-                ReverseIndexedLruMap.this.clear();
-            }
-
-            @Override
-            public Object[] toArray() {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return map.keySet().toArray();
-                }
-            }
-
-            @Override
-            public <T> T[] toArray(T[] a) {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return map.keySet().toArray(a);
-                }
-            }
-
-            @Override
-            public boolean removeIf(Predicate<? super K> filter) {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return super.removeIf(filter);
-                }
-            }
-
-            @Override
-            public boolean removeAll(Collection<?> c) {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return super.removeAll(c);
-                }
-            }
-
-            @Override
-            public boolean retainAll(Collection<?> c) {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return super.retainAll(c);
-                }
-            }
-
-            @Override
-            public boolean equals(Object o) {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return super.equals(o);
-                }
-            }
-
-            @Override
-            public int hashCode() {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return map.keySet().hashCode();
-                }
-            }
-        }
-
-        private final class Values extends AbstractCollection<V> {
-
-            @Override
-            public int size() {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return map.size();
-                }
-            }
-
-            @Override
-            public boolean isEmpty() {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return map.isEmpty();
-                }
-            }
-
-            @Override
-            public boolean contains(Object o) {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return map.containsValue(o);
-                }
-            }
-
-            @Override
-            public Iterator<V> iterator() {
-                Iterator<Map.Entry<K, V>> delegate = map.entrySet().iterator();
-                return new Iterator<V>() {
-                    private Map.Entry<K, V> last;
-
-                    @Override
-                    public boolean hasNext() {
-                        return delegate.hasNext();
-                    }
-
-                    @Override
-                    public V next() {
-                        last = delegate.next();
-                        return last.getValue();
-                    }
-
-                    @Override
-                    public void remove() {
-                        if (last == null) {
-                            throw new IllegalStateException();
-                        }
-                        synchronized (ReverseIndexedLruMap.this) {
-                            delegate.remove();
-                            removeReverse(last.getValue(), last.getKey());
-                            last = null;
-                        }
-                    }
-                };
-            }
-
-            @Override
-            public void clear() {
-                ReverseIndexedLruMap.this.clear();
-            }
-
-            @Override
-            public Object[] toArray() {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return map.values().toArray();
-                }
-            }
-
-            @Override
-            public <T> T[] toArray(T[] a) {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return map.values().toArray(a);
-                }
-            }
-
-            @Override
-            public boolean remove(Object o) {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return super.remove(o);
-                }
-            }
-
-            @Override
-            public boolean removeIf(Predicate<? super V> filter) {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return super.removeIf(filter);
-                }
-            }
-
-            @Override
-            public boolean removeAll(Collection<?> c) {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return super.removeAll(c);
-                }
-            }
-
-            @Override
-            public boolean retainAll(Collection<?> c) {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return super.retainAll(c);
-                }
-            }
-        }
-
-        private final class EntrySet extends AbstractSet<Map.Entry<K, V>> {
-
-            @Override
-            public int size() {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return map.size();
-                }
-            }
-
-            @Override
-            public boolean isEmpty() {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return map.isEmpty();
-                }
-            }
-
-            @Override
-            public boolean contains(Object o) {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return map.entrySet().contains(o);
-                }
-            }
-
-            @Override
-            public Iterator<Map.Entry<K, V>> iterator() {
-                Iterator<Map.Entry<K, V>> delegate = map.entrySet().iterator();
-                return new Iterator<Map.Entry<K, V>>() {
-                    private Map.Entry<K, V> last;
-
-                    @Override
-                    public boolean hasNext() {
-                        return delegate.hasNext();
-                    }
-
-                    @Override
-                    public Map.Entry<K, V> next() {
-                        Map.Entry<K, V> entry = delegate.next();
-                        last = entry;
-                        return new TrackedEntry(entry);
-                    }
-
-                    @Override
-                    public void remove() {
-                        if (last == null) {
-                            throw new IllegalStateException();
-                        }
-                        synchronized (ReverseIndexedLruMap.this) {
-                            delegate.remove();
-                            removeReverse(last.getValue(), last.getKey());
-                            last = null;
-                        }
-                    }
-                };
-            }
-
-            @Override
-            public boolean remove(Object o) {
-                synchronized (ReverseIndexedLruMap.this) {
-                    if (!(o instanceof Map.Entry<?, ?>)) {
-                        return false;
-                    }
-                    Map.Entry<?, ?> entry = (Map.Entry<?, ?>) o;
-                    Object key = entry.getKey();
-                    Object value = entry.getValue();
-                    if (map.remove(key, value)) {
-                        removeReverse(value, key);
-                        return true;
-                    }
-                    return false;
-                }
-            }
-
-            @Override
-            public void clear() {
-                ReverseIndexedLruMap.this.clear();
-            }
-
-            @Override
-            public boolean removeIf(Predicate<? super Map.Entry<K, V>> filter) {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return super.removeIf(filter);
-                }
-            }
-
-            @Override
-            public boolean removeAll(Collection<?> c) {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return super.removeAll(c);
-                }
-            }
-
-            @Override
-            public boolean retainAll(Collection<?> c) {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return super.retainAll(c);
-                }
-            }
-
-            @Override
-            public boolean equals(Object o) {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return super.equals(o);
-                }
-            }
-
-            @Override
-            public int hashCode() {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return map.entrySet().hashCode();
-                }
-            }
-        }
-
-        private final class TrackedEntry implements Map.Entry<K, V> {
-
-            private final Map.Entry<K, V> delegate;
-
-            private TrackedEntry(Map.Entry<K, V> delegate) {
-                this.delegate = delegate;
-            }
-
-            @Override
-            public K getKey() {
-                return delegate.getKey();
-            }
-
-            @Override
-            public V getValue() {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return delegate.getValue();
-                }
-            }
-
-            @Override
-            public V setValue(V newValue) {
-                synchronized (ReverseIndexedLruMap.this) {
-                    V oldValue = delegate.setValue(newValue);
-                    if (!Objects.equals(oldValue, newValue)) {
-                        removeReverse(oldValue, delegate.getKey());
-                        addReverse(newValue, delegate.getKey());
-                    }
-                    return oldValue;
-                }
-            }
-
-            @Override
-            public boolean equals(Object o) {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return delegate.equals(o);
-                }
-            }
-
-            @Override
-            public int hashCode() {
-                synchronized (ReverseIndexedLruMap.this) {
-                    return delegate.hashCode();
-                }
-            }
-        }
     }
 
     private static IdentifierCache loadIdentifierCache(Statement statement, String table, String valueColumn, boolean boundedLru) throws SQLException {
@@ -1139,10 +480,6 @@ public class ConfigHandler {
 
     }
 
-    private static final DatabaseMappingCache MAPPING_CACHE = Database.mappingCache();
-    private static final ThreadLocal<Deque<ActiveMappingTransaction>> ACTIVE_MAPPING_TRANSACTIONS = new ThreadLocal<>();
-    private static final Set<ActiveMappingTransaction> OPEN_MAPPING_TRANSACTIONS = Collections.newSetFromMap(new IdentityHashMap<>());
-
     public static volatile Map<String, Integer> worlds = syncMap();
     public static volatile Map<Integer, String> worldsReversed = syncMap();
     public static volatile Map<String, Integer> materials = syncMap();
@@ -1154,7 +491,7 @@ public class ConfigHandler {
     public static volatile Map<String, Integer> art = syncMap();
     public static volatile Map<Integer, String> artReversed = syncMap();
     private static final Map<ReferenceKind, IdentifierStore> IDENTIFIER_STORES = identifierStores();
-    public static Map<String, Boolean> inspecting = syncMap();
+    public static Map<String, Boolean> inspecting = CommandSessions.view(state -> state.inspecting);
     private static final Object BLACKLIST_LOCK = new Object();
     public static volatile Map<String, Boolean> blacklist = new ConcurrentHashMap<>();
     public static volatile Map<String, Boolean> objectBlacklist = new ConcurrentHashMap<>();
@@ -1176,22 +513,20 @@ public class ConfigHandler {
     public static ConcurrentHashMap<String, ConcurrentHashMap<String, Long>> dispenserNoChange = new ConcurrentHashMap<>();
     public static ConcurrentHashMap<String, Object[]> dispenserPending = new ConcurrentHashMap<>();
     public static Map<String, ContainerSnapshots> forceContainer = new ConcurrentHashMap<>();
-    public static Map<String, Integer> lookupType = syncMap();
-    public static Map<String, Object[]> lookupThrottle = syncMap();
-    public static Map<String, Integer> lookupPage = syncMap();
-    public static Map<String, String> lookupCommand = syncMap();
-    public static Map<String, LookupSession> lookupSessions = syncMap();
-    public static Map<String, Integer> lookupEntityContainer = syncMap();
-    public static Map<String, Integer> lookupEntityInteraction = syncMap();
-    private static LookupSessionStore lookupSessionStore = new LookupSessionStore();
-    private static InspectSessionStore inspectSessionStore = new InspectSessionStore();
+    public static Map<String, Integer> lookupType = CommandSessions.view(state -> state.lookupType);
+    public static Map<String, Object[]> lookupThrottle = CommandSessions.view(state -> state.lookupThrottle);
+    public static Map<String, Integer> lookupPage = CommandSessions.view(state -> state.lookupPage);
+    public static Map<String, String> lookupCommand = CommandSessions.view(state -> state.lookupCommand);
+    public static Map<String, LookupSession> lookupSessions = CommandSessions.view(state -> state.lookupSessions);
+    public static Map<String, Integer> lookupEntityContainer = CommandSessions.view(state -> state.lookupEntityContainer);
+    public static Map<String, Integer> lookupEntityInteraction = CommandSessions.view(state -> state.lookupEntityInteraction);
     public static Map<String, String> uuidCache = syncLruMap(MAX_USER_CACHE_ENTRIES);
     public static Map<String, String> uuidCacheReversed = syncLruMap(MAX_USER_CACHE_ENTRIES);
     public static Map<String, Integer> playerIdCache = syncLruMap(MAX_USER_CACHE_ENTRIES);
     public static Map<Integer, String> playerIdCacheReversed = syncLruMap(MAX_USER_CACHE_ENTRIES);
-    public static Map<String, List<Object>> lastRollback = syncMap();
-    private static SavedRollbackStore savedRollbackStore = new SavedRollbackStore();
-    public static Map<String, Boolean> activeRollbacks = syncMap();
+    public static Map<String, List<Object>> lastRollback = CommandSessions.view(state -> state.lastRollback);
+    public static Map<String, Boolean> activeRollbacks = CommandSessions.runtimeView(
+            () -> CoreProtectRuntime.active().consumerState().activeRollbacks());
     public static Map<String, Object[]> entityBlockMapper = new ConcurrentHashMap<>();
     public static ConcurrentHashMap<UUID, ConcurrentHashMap<Long, Long>> populatedChunks = new ConcurrentHashMap<>();
     public static ConcurrentHashMap<String, String> language = new ConcurrentHashMap<>();
@@ -1458,13 +793,27 @@ public class ConfigHandler {
         if (isExactOrFilteredBlacklisted(direct, filtered, normalizedUser, token)) {
             return true;
         }
+        int slashEnd = countLeadingSlashes(token);
+        if (slashEnd == token.length()) {
+            return false;
+        }
+        return isCommandVariantBlacklisted(direct, filtered, normalizedUser, token, slashEnd);
+    }
+
+    private static int countLeadingSlashes(String token) {
         int slashEnd = 0;
         while (slashEnd < token.length() && token.charAt(slashEnd) == '/') {
             slashEnd++;
         }
-        if (slashEnd == token.length()) {
-            return false;
-        }
+        return slashEnd;
+    }
+
+    private static boolean isCommandVariantBlacklisted(
+            Map<String, Boolean> direct,
+            Map<String, HashSet<String>> filtered,
+            String normalizedUser,
+            String token,
+            int slashEnd) {
         String bareWithNamespace = token.substring(slashEnd);
         if (slashEnd != 1 && isExactOrFilteredBlacklisted(direct, filtered, normalizedUser, "/" + bareWithNamespace)) {
             return true;
@@ -1472,20 +821,30 @@ public class ConfigHandler {
         if (slashEnd > 0 && isExactOrFilteredBlacklisted(direct, filtered, normalizedUser, bareWithNamespace)) {
             return true;
         }
-        if (slashEnd == 0 && isExactOrFilteredBlacklisted(direct, filtered, normalizedUser, "/" + bareWithNamespace)) {
+        return isNamespacedCommandBlacklisted(direct, filtered, normalizedUser, token, bareWithNamespace, slashEnd);
+    }
+
+    private static boolean isNamespacedCommandBlacklisted(
+            Map<String, Boolean> direct,
+            Map<String, HashSet<String>> filtered,
+            String normalizedUser,
+            String token,
+            String bareWithNamespace,
+            int slashEnd) {
+        int colon = bareWithNamespace.indexOf(':');
+        if (colon < 0 || colon + 1 >= bareWithNamespace.length()) {
+            return false;
+        }
+        String bareCommand = bareWithNamespace.substring(colon + 1);
+        if (isExactOrFilteredBlacklisted(direct, filtered, normalizedUser, "/" + bareCommand)
+                || isExactOrFilteredBlacklisted(direct, filtered, normalizedUser, bareCommand)) {
             return true;
         }
-        int colon = bareWithNamespace.indexOf(':');
-        if (colon >= 0 && colon + 1 < bareWithNamespace.length()) {
-            String bareCommand = bareWithNamespace.substring(colon + 1);
-            if (isExactOrFilteredBlacklisted(direct, filtered, normalizedUser, "/" + bareCommand)
-                    || isExactOrFilteredBlacklisted(direct, filtered, normalizedUser, bareCommand)
-                    || (slashEnd >= 2 && (isExactOrFilteredBlacklisted(direct, filtered, normalizedUser, "//" + bareCommand)
-                            || (slashEnd > 2 && isExactOrFilteredBlacklisted(direct, filtered, normalizedUser, token.substring(0, slashEnd) + bareCommand))))) {
-                return true;
-            }
+        if (slashEnd >= 2 && isExactOrFilteredBlacklisted(direct, filtered, normalizedUser, "//" + bareCommand)) {
+            return true;
         }
-        return false;
+        return slashEnd > 2
+                && isExactOrFilteredBlacklisted(direct, filtered, normalizedUser, token.substring(0, slashEnd) + bareCommand);
     }
 
     private static boolean isExactOrFilteredBlacklisted(Map<String, Boolean> direct, Map<String, HashSet<String>> filtered, String normalizedUser, String key) {
@@ -1508,34 +867,7 @@ public class ConfigHandler {
                 try (BufferedReader blfile = Files.newBufferedReader(file.toPath(), StandardCharsets.UTF_8)) {
                     String blLine;
                     while ((blLine = blfile.readLine()) != null) {
-                        int commentIndex = blLine.indexOf(BLACKLIST_COMMENT_SEPARATOR);
-                        if (commentIndex >= 0) {
-                            blLine = blLine.substring(0, commentIndex);
-                        }
-                        blLine = normalizeBlacklistKey(blLine);
-                        if (blLine.isEmpty()) {
-                            continue;
-                        }
-                        String[] blSplit = blLine.split(BLACKLIST_FILTER_SEPARATOR, 2);
-                        if (blSplit.length == 1) {
-                            if (blLine.startsWith("/")) {
-                                loadedBlacklist.put(blLine, true);
-                            }
-                            else {
-                                int colon = blLine.indexOf(':');
-                                if (colon >= 0) {
-                                    if (colon > 0 && colon + 1 < blLine.length()) {
-                                        loadedObjectBlacklist.put(blLine, true);
-                                    }
-                                }
-                                else {
-                                    loadedBlacklist.put(blLine, true);
-                                }
-                            }
-                        }
-                        else if (blSplit.length == 2 && !blSplit[0].isEmpty() && !blSplit[1].isEmpty()) {
-                            loadedFiltered.computeIfAbsent(blSplit[0], k -> new HashSet<>()).add(blSplit[1]);
-                        }
+                        parseBlacklistLine(blLine, loadedBlacklist, loadedObjectBlacklist, loadedFiltered);
                     }
                 }
             }
@@ -1548,6 +880,43 @@ public class ConfigHandler {
             blacklist = loadedBlacklist;
             objectBlacklist = loadedObjectBlacklist;
             FilteredBlacklist = loadedFiltered;
+        }
+    }
+
+    private static void parseBlacklistLine(
+            String rawLine,
+            Map<String, Boolean> loadedBlacklist,
+            Map<String, Boolean> loadedObjectBlacklist,
+            Map<String, HashSet<String>> loadedFiltered) {
+        int commentIndex = rawLine.indexOf(BLACKLIST_COMMENT_SEPARATOR);
+        String stripped = commentIndex >= 0 ? rawLine.substring(0, commentIndex) : rawLine;
+        String blLine = normalizeBlacklistKey(stripped);
+        if (blLine.isEmpty()) {
+            return;
+        }
+        String[] blSplit = blLine.split(BLACKLIST_FILTER_SEPARATOR, 2);
+        if (blSplit.length == 1) {
+            recordUnfilteredBlacklistEntry(blLine, loadedBlacklist, loadedObjectBlacklist);
+        }
+        else if (blSplit.length == 2 && !blSplit[0].isEmpty() && !blSplit[1].isEmpty()) {
+            loadedFiltered.computeIfAbsent(blSplit[0], ignored -> new HashSet<>()).add(blSplit[1]);
+        }
+    }
+
+    private static void recordUnfilteredBlacklistEntry(
+            String blLine,
+            Map<String, Boolean> loadedBlacklist,
+            Map<String, Boolean> loadedObjectBlacklist) {
+        if (blLine.startsWith("/")) {
+            loadedBlacklist.put(blLine, true);
+            return;
+        }
+        int colon = blLine.indexOf(':');
+        if (colon < 0) {
+            loadedBlacklist.put(blLine, true);
+        }
+        else if (colon > 0 && colon + 1 < blLine.length()) {
+            loadedObjectBlacklist.put(blLine, true);
         }
     }
 
@@ -1633,6 +1002,7 @@ public class ConfigHandler {
         ConfigHandler.postgresUsername = snapshot.postgresUsername();
         ConfigHandler.postgresPassword = snapshot.postgresPassword();
         ConfigHandler.postgresSslMode = snapshot.postgresSslMode();
+        ConfigHandler.postgresAsyncCommit = snapshot.postgresAsyncCommit();
         ConfigHandler.maximumPoolSize = snapshot.maximumPoolSize();
         ConfigHandler.prefixConfig = snapshot.tablePrefix();
         ConfigHandler.prefix = snapshot.tablePrefix();
@@ -1662,6 +1032,7 @@ public class ConfigHandler {
             global.POSTGRES_USERNAME = snapshot.postgresUsername();
             global.POSTGRES_PASSWORD = snapshot.postgresPassword();
             global.POSTGRES_SSL_MODE = snapshot.postgresSslMode();
+            global.POSTGRES_ASYNC_COMMIT = snapshot.postgresAsyncCommit();
             global.MAXIMUM_POOL_SIZE = snapshot.maximumPoolSize();
             global.PREFIX = snapshot.tablePrefix();
             global.DATABASE_LOCK = snapshot.databaseLockEnabled();
@@ -1691,7 +1062,7 @@ public class ConfigHandler {
         ConfigHandler.databaseReachable = false;
         Database.closeConnection();
         try {
-            if (!initializeDatabase(startup, createIndexes)) {
+            if (!DatabaseBootstrap.initialize(startup, createIndexes)) {
                 ConfigHandler.databaseReachable = false;
                 return false;
             }
@@ -1814,168 +1185,6 @@ public class ConfigHandler {
         return ConnectionPoolSettings.createPostgresReadOnlyHikariConfig(mode);
     }
 
-    private static boolean initializeDatabase(boolean startup) throws SQLException {
-        return initializeDatabase(startup, true);
-    }
-
-    private static boolean initializeDatabase(boolean startup, boolean createIndexes) throws SQLException {
-        QueryGuard.alignWithReadPoolSize(readPoolMaximumSize());
-        postgresInitResult = null;
-        databaseCapabilities = null;
-        StorageStatus.invalidateCache();
-        if (ConfigHandler.databaseType.isMySQL()) {
-            HikariConfig mysqlWriteConfig = createMysqlHikariConfig();
-            ConfigHandler.hikariDataSource = new HikariDataSource(mysqlWriteConfig);
-            DatabaseVendor detectedVendor = null;
-            try (Connection probeConnection = ConfigHandler.hikariDataSource.getConnection()) {
-                DatabaseCapabilities probed = DatabaseCatalogProbe.probe(probeConnection, ConfigHandler.databaseType);
-                ConfigHandler.databaseCapabilities = probed;
-                detectedVendor = probed.vendor();
-                logMysqlStartupAdvisories(probed, mysqlWriteConfig.getDriverClassName());
-            }
-            catch (SQLException | RuntimeException ignored) {
-                // Best-effort probe; fall back to configured vendor/capabilities.
-            }
-            ConfigHandler.readOnlyHikariDataSource = mysqlReadPoolSize() == 0
-                    ? null
-                    : new HikariDataSource(detectedVendor != null && detectedVendor.isMySqlFamily()
-                            ? createMysqlReadOnlyHikariConfig(detectedVendor)
-                            : createMysqlReadOnlyHikariConfig());
-            return initializeSchema(startup, createIndexes);
-        }
-        // DriverManager may have been initialized by the server before this plugin's shaded
-        // driver was visible. Hikari no longer loads it before the first direct connection.
-        if (!org.postgresql.Driver.isRegistered()) {
-            org.postgresql.Driver.register();
-        }
-        // PG advisory lock and schema initialization use dedicated connections. Build both pools
-        // once, after effectiveMode and the safety of chunk skipping are known.
-        if (!initializeSchema(startup, createIndexes)) {
-            return false;
-        }
-        HikariDataSource writePool = new HikariDataSource(createPostgresHikariConfig());
-        try {
-            ConfigHandler.readOnlyHikariDataSource = new HikariDataSource(createPostgresReadOnlyHikariConfig());
-        }
-        catch (RuntimeException | Error e) {
-            try {
-                writePool.close();
-            }
-            catch (Exception closeError) {
-                ErrorReporter.report(closeError);
-            }
-            throw e;
-        }
-        ConfigHandler.hikariDataSource = writePool;
-        return true;
-    }
-
-    private static void logMysqlStartupAdvisories(DatabaseCapabilities capabilities, String driverClassName) {
-        try {
-            Config global = Config.getGlobal();
-            boolean sslEnabled = global != null && global.ENABLE_SSL;
-            boolean allowPublicKeyRetrieval = global != null && global.MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL;
-            List<String> advisories = MysqlDialectProfile.buildAdvisoryWarnings(
-                    capabilities, sslEnabled, allowPublicKeyRetrieval, driverClassName);
-            if (!advisories.isEmpty()) {
-                Logger logger = Logger.getLogger("HyperProtect");
-                for (String warning : advisories) {
-                    if (warning != null && !warning.isBlank()) {
-                        logger.warning(warning);
-                    }
-                }
-            }
-        }
-        catch (RuntimeException ignored) {
-            // Startup advisories are purely diagnostic and must never fail initialization.
-        }
-    }
-
-    private static boolean initializeSchema(boolean startup) throws SQLException {
-        return initializeSchema(startup, true);
-    }
-
-    private static boolean initializeSchema(boolean startup, boolean createIndexes) throws SQLException {
-        boolean lockManagedByRelationalLease = !Database.isMigrationLeaseActive();
-        boolean needsPostSchemaClaim = false;
-        boolean lockEnabled = Config.getGlobal().DATABASE_LOCK;
-        boolean fallbackToLegacyCheck = false;
-
-        if (lockManagedByRelationalLease) {
-            try {
-                Database.LockClaimOutcome outcome = Database.claimRelationalDatabaseLock(lockEnabled, null, startup);
-                if (outcome == null) {
-                    fallbackToLegacyCheck = true;
-                }
-            }
-            catch (RelationalDatabaseLock.DatabaseMigrationIncompleteException incompleteException) {
-                throw incompleteException;
-            }
-            catch (RelationalDatabaseLock.DatabaseLockClaimException claimException) {
-                if (startup) {
-                    return false;
-                }
-                throw claimException;
-            }
-            catch (RelationalDatabaseLock.DatabaseLockMissingRowException missingRowException) {
-                needsPostSchemaClaim = lockEnabled;
-            }
-            catch (SQLException exception) {
-                if (isMissingDatabaseLockTable(exception)) {
-                    needsPostSchemaClaim = lockEnabled;
-                }
-                else if (startup) {
-                    ErrorReporter.report(exception);
-                    return false;
-                }
-                else {
-                    throw exception;
-                }
-            }
-        }
-
-        if (fallbackToLegacyCheck && startup && lockEnabled) {
-            try (Connection connection = ConfigHandler.databaseType.isPostgreSQL()
-                    ? Database.openMaintenanceConnection(true)
-                    : Database.getConnection(true, 0)) {
-                if (connection == null) {
-                    return false;
-                }
-                try (Statement statement = connection.createStatement()) {
-                    if (!checkDatabaseLock(statement, true)) {
-                        return false;
-                    }
-                }
-            }
-        }
-
-        if (createIndexes) {
-            Database.createDatabaseTables(ConfigHandler.prefix, false, null, ConfigHandler.databaseType, false);
-        }
-        else {
-            Database.createDatabaseTables(ConfigHandler.prefix, false, null, ConfigHandler.databaseType, false, false);
-        }
-        if (ConfigHandler.databaseCapabilities == null && ConfigHandler.postgresInitResult != null) {
-            ConfigHandler.databaseCapabilities = ConfigHandler.postgresInitResult.capabilities();
-        }
-
-        if (needsPostSchemaClaim && !Database.isMigrationLeaseActive()) {
-            try {
-                Database.claimRelationalDatabaseLock(true, null, startup);
-            }
-            catch (RelationalDatabaseLock.DatabaseLockClaimException claimException) {
-                if (startup) {
-                    return false;
-                }
-                throw claimException;
-            }
-        }
-        if (lockManagedByRelationalLease) {
-            Database.revalidateRelationalDatabaseLock();
-        }
-        return true;
-    }
-
     public static void acquireRelationalLockAfterMigration(Long retainedTime) throws SQLException {
         if (ConfigHandler.databaseType == null || !Config.getGlobal().DATABASE_LOCK) {
             return;
@@ -1987,7 +1196,7 @@ public class ConfigHandler {
         return Throwables.anyMatch(failure, RelationalDatabaseLock.DatabaseMigrationIncompleteException.class);
     }
 
-    private static boolean isMissingDatabaseLockTable(Throwable exception) {
+    static boolean isMissingDatabaseLockTable(Throwable exception) {
         return Throwables.anyMatch(exception, current -> {
             if (!(current instanceof SQLException)) {
                 return false;
@@ -2063,28 +1272,27 @@ public class ConfigHandler {
     }
 
     public static DatabaseMappingCache mappingCache() {
-        return MAPPING_CACHE;
+        return DatabaseResources.active().mappings();
     }
 
     public static DatabaseMappingCache.TransactionStaging beginMappingTransaction() {
-        return MAPPING_CACHE.beginTransaction();
+        return mappingCache().beginTransaction();
     }
 
     public static void clearMappingCache() {
-        MAPPING_CACHE.clear();
+        mappingCache().clear();
         BlockUtils.invalidateBlockDataCache();
     }
 
     public static void invalidateMappingCache(String targetPrefix) {
-        MAPPING_CACHE.invalidate(targetPrefix);
+        mappingCache().invalidate(targetPrefix);
         if (targetPrefix == null || Objects.equals(targetPrefix, ConfigHandler.prefix)) {
             BlockUtils.invalidateBlockDataCache();
         }
     }
 
     public static boolean isMappingTransactionActive() {
-        Deque<ActiveMappingTransaction> stack = ACTIVE_MAPPING_TRANSACTIONS.get();
-        return stack != null && !stack.isEmpty();
+        return currentMappingTransaction() != null;
     }
 
     public static boolean hasStagedBlockDataOrMaterialInActiveTransaction() {
@@ -2103,13 +1311,7 @@ public class ConfigHandler {
             List<StagedMappingEntry> stagedEntries,
             EnumMap<ReferenceKind, Integer> stagedMaxima) {
         ActiveMappingTransaction tx = new ActiveMappingTransaction(batch, staging, connection, txDatabaseType, stagedEntries, stagedMaxima);
-        Deque<ActiveMappingTransaction> stack = ACTIVE_MAPPING_TRANSACTIONS.get();
-        if (stack == null) {
-            stack = new ArrayDeque<>();
-            ACTIVE_MAPPING_TRANSACTIONS.set(stack);
-        }
-        stack.push(tx);
-        OPEN_MAPPING_TRANSACTIONS.add(tx);
+        tx.owner.push(tx);
         return tx;
     }
 
@@ -2118,28 +1320,14 @@ public class ConfigHandler {
     }
 
     public static synchronized void popMappingTransaction(ActiveMappingTransaction expected, boolean committed) {
-        Deque<ActiveMappingTransaction> stack = ACTIVE_MAPPING_TRANSACTIONS.get();
-        if (stack != null && !stack.isEmpty()) {
-            if (expected == null || stack.peek() == expected) {
-                stack.pop();
-            }
-            else {
-                stack.remove(expected);
-            }
-            if (stack.isEmpty()) {
-                ACTIVE_MAPPING_TRANSACTIONS.remove();
-            }
-        }
-        if (expected != null) {
-            OPEN_MAPPING_TRANSACTIONS.remove(expected);
-            if (!committed) {
-                for (Map.Entry<ReferenceKind, Integer> entry : expected.stagedMaxima.entrySet()) {
-                    Integer allocated = entry.getValue();
-                    if (allocated != null && allocated.intValue() > 0) {
-                        int floor = maxOpenStagedMaximum(entry.getKey());
-                        identifierStore(entry.getKey()).releaseTailReservation(allocated.intValue(), floor);
-                    }
-                }
+        MappingTransactions owner = expected == null ? mappingTransactions() : expected.owner;
+        ActiveMappingTransaction removed = owner.pop(expected);
+        if (removed == null || committed || owner != mappingTransactions()) return;
+        for (Map.Entry<ReferenceKind, Integer> entry : removed.stagedMaxima.entrySet()) {
+            Integer allocated = entry.getValue();
+            if (allocated != null && allocated.intValue() > 0) {
+                int floor = maxOpenStagedMaximum(entry.getKey());
+                identifierStore(entry.getKey()).releaseTailReservation(allocated.intValue(), floor);
             }
         }
     }
@@ -2148,7 +1336,7 @@ public class ConfigHandler {
             ActiveMappingTransaction tx,
             EnumMap<ReferenceKind, Integer> previousStagedMaxima,
             EnumMap<ReferenceKind, Integer> currentStagedMaxima) {
-        if (tx == null || currentStagedMaxima == null) {
+        if (tx == null || tx.owner != mappingTransactions() || currentStagedMaxima == null) {
             return;
         }
         tx.reservations.forEach((kind, byName) -> byName.entrySet().removeIf(entry ->
@@ -2174,7 +1362,7 @@ public class ConfigHandler {
 
     private static int maxOpenStagedMaximum(ReferenceKind kind) {
         int max = 0;
-        for (ActiveMappingTransaction tx : OPEN_MAPPING_TRANSACTIONS) {
+        for (ActiveMappingTransaction tx : mappingTransactions().open()) {
             Integer staged = tx.stagedMaxima.get(kind);
             if (staged != null && staged.intValue() > max) {
                 max = staged.intValue();
@@ -2183,9 +1371,12 @@ public class ConfigHandler {
         return max;
     }
 
+    private static MappingTransactions mappingTransactions() {
+        return DatabaseResources.active().mappingTransactions();
+    }
+
     private static ActiveMappingTransaction currentMappingTransaction() {
-        Deque<ActiveMappingTransaction> stack = ACTIVE_MAPPING_TRANSACTIONS.get();
-        return stack == null || stack.isEmpty() ? null : stack.peek();
+        return mappingTransactions().current();
     }
 
     public static synchronized void publishStagedReferences(List<StagedMappingEntry> stagedEntries, EnumMap<ReferenceKind, Integer> stagedMaxima) {
@@ -2223,61 +1414,22 @@ public class ConfigHandler {
         Map<Integer, String> identifiers = store.reversed.get();
         boolean ownsCache = store.ownsCache();
         String cachePrefix = ConfigHandler.prefix;
-        Integer cachedPrevId = null;
-        Integer cachedValuePrevId = null;
-        String cachedExistingValue = null;
-        if (ownsCache) {
-            String dataHash = DatabaseMappingCache.sha256Hex(value);
-            cachedPrevId = MAPPING_CACHE.dataId(cachePrefix, store.table, dataHash);
-            cachedValuePrevId = MAPPING_CACHE.dataValueId(cachePrefix, store.table, value);
-            cachedExistingValue = MAPPING_CACHE.dataValue(cachePrefix, store.table, id);
-        }
+        Integer cachedPrevId = ownsCache
+                ? mappingCache().dataId(cachePrefix, store.table, DatabaseMappingCache.sha256Hex(value))
+                : null;
+        Integer cachedValuePrevId = ownsCache ? mappingCache().dataValueId(cachePrefix, store.table, value) : null;
+        String cachedExistingValue = ownsCache ? mappingCache().dataValue(cachePrefix, store.table, id) : null;
 
-        boolean invalidateEncodedCache = reconciled;
         Integer existingId = names.get(value);
-        if ((existingId != null && existingId.intValue() != id)
-                || (cachedPrevId != null && cachedPrevId.intValue() != id)
-                || (cachedValuePrevId != null && cachedValuePrevId.intValue() != id)) {
-            invalidateEncodedCache = true;
-        }
+        boolean invalidateEncodedCache = reconciled
+                || hasMismatchedId(existingId, id)
+                || hasMismatchedId(cachedPrevId, id)
+                || hasMismatchedId(cachedValuePrevId, id);
         synchronized (identifiers) {
-            invalidateEncodedCache |= removeStaleReverseBlockData(identifiers, existingId, id, value);
-            invalidateEncodedCache |= removeStaleReverseBlockData(identifiers, cachedPrevId, id, value);
-            invalidateEncodedCache |= removeStaleReverseBlockData(identifiers, cachedValuePrevId, id, value);
-            if (identifiers instanceof ReverseIndexedLruMap) {
-                @SuppressWarnings("unchecked")
-                ReverseIndexedLruMap<Integer, String> trackedIdentifiers = (ReverseIndexedLruMap<Integer, String>) identifiers;
-                for (Integer staleId : trackedIdentifiers.keysForValue(value)) {
-                    invalidateEncodedCache |= removeStaleReverseBlockData(identifiers, staleId, id, value);
-                }
-            }
-
-            String existingValue = identifiers.get(id);
-            if (existingValue != null && !value.equals(existingValue)) {
-                invalidateEncodedCache = true;
-                if (Integer.valueOf(id).equals(names.get(existingValue))) {
-                    names.remove(existingValue);
-                }
-            }
-            if (cachedExistingValue != null && !value.equals(cachedExistingValue)) {
-                invalidateEncodedCache = true;
-                if (!cachedExistingValue.equals(existingValue) && Integer.valueOf(id).equals(names.get(cachedExistingValue))) {
-                    names.remove(cachedExistingValue);
-                }
-            }
-            if (names instanceof ReverseIndexedLruMap) {
-                @SuppressWarnings("unchecked")
-                ReverseIndexedLruMap<String, Integer> trackedNames = (ReverseIndexedLruMap<String, Integer>) names;
-                Integer boxedId = Integer.valueOf(id);
-                for (String staleValue : trackedNames.keysForValue(boxedId)) {
-                    if (!value.equals(staleValue)) {
-                        invalidateEncodedCache = true;
-                        if (boxedId.equals(names.get(staleValue))) {
-                            names.remove(staleValue);
-                        }
-                    }
-                }
-            }
+            invalidateEncodedCache |= purgeStaleReverseBlockData(
+                    identifiers, existingId, cachedPrevId, cachedValuePrevId, id, value);
+            invalidateEncodedCache |= purgeStaleForwardBlockData(
+                    names, identifiers.get(id), cachedExistingValue, id, value);
 
             names.put(value, id);
             identifiers.put(id, value);
@@ -2289,6 +1441,63 @@ public class ConfigHandler {
         if (invalidateEncodedCache) {
             BlockUtils.invalidateBlockDataCache();
         }
+    }
+
+    private static boolean hasMismatchedId(Integer candidateId, int expectedId) {
+        return candidateId != null && candidateId.intValue() != expectedId;
+    }
+
+    private static boolean purgeStaleReverseBlockData(
+            Map<Integer, String> identifiers,
+            Integer existingId,
+            Integer cachedPrevId,
+            Integer cachedValuePrevId,
+            int id,
+            String value) {
+        boolean invalidated = removeStaleReverseBlockData(identifiers, existingId, id, value);
+        invalidated |= removeStaleReverseBlockData(identifiers, cachedPrevId, id, value);
+        invalidated |= removeStaleReverseBlockData(identifiers, cachedValuePrevId, id, value);
+        if (identifiers instanceof ReverseIndexedLruMap) {
+            @SuppressWarnings("unchecked")
+            ReverseIndexedLruMap<Integer, String> trackedIdentifiers = (ReverseIndexedLruMap<Integer, String>) identifiers;
+            for (Integer staleId : trackedIdentifiers.keysForValue(value)) {
+                invalidated |= removeStaleReverseBlockData(identifiers, staleId, id, value);
+            }
+        }
+        return invalidated;
+    }
+
+    private static boolean purgeStaleForwardBlockData(
+            Map<String, Integer> names,
+            String existingValue,
+            String cachedExistingValue,
+            int id,
+            String value) {
+        boolean invalidated = evictConflictingBlockDataName(names, existingValue, id, value);
+        if (cachedExistingValue != null && !value.equals(cachedExistingValue)) {
+            invalidated = true;
+            if (!cachedExistingValue.equals(existingValue)) {
+                evictConflictingBlockDataName(names, cachedExistingValue, id, value);
+            }
+        }
+        if (names instanceof ReverseIndexedLruMap) {
+            @SuppressWarnings("unchecked")
+            ReverseIndexedLruMap<String, Integer> trackedNames = (ReverseIndexedLruMap<String, Integer>) names;
+            for (String staleValue : trackedNames.keysForValue(Integer.valueOf(id))) {
+                invalidated |= evictConflictingBlockDataName(names, staleValue, id, value);
+            }
+        }
+        return invalidated;
+    }
+
+    private static boolean evictConflictingBlockDataName(Map<String, Integer> names, String candidateValue, int id, String currentValue) {
+        if (candidateValue == null || currentValue.equals(candidateValue)) {
+            return false;
+        }
+        if (Integer.valueOf(id).equals(names.get(candidateValue))) {
+            names.remove(candidateValue);
+        }
+        return true;
     }
 
     private static boolean removeStaleReverseBlockData(Map<Integer, String> identifiers, Integer candidateId, int currentId, String value) {
@@ -2304,10 +1513,10 @@ public class ConfigHandler {
             return;
         }
         if (kind == ReferenceKind.BLOCK_DATA) {
-            MAPPING_CACHE.putData(ConfigHandler.prefix, table, id, value);
+            mappingCache().putData(ConfigHandler.prefix, table, id, value);
         }
         else {
-            MAPPING_CACHE.put(ConfigHandler.prefix, table, value, id);
+            mappingCache().put(ConfigHandler.prefix, table, value, id);
         }
     }
 
@@ -2317,16 +1526,16 @@ public class ConfigHandler {
         }
         if (store.kind == ReferenceKind.BLOCK_DATA) {
             String hash = DatabaseMappingCache.sha256Hex(value);
-            Integer id = MAPPING_CACHE.dataId(ConfigHandler.prefix, store.table, hash);
+            Integer id = mappingCache().dataId(ConfigHandler.prefix, store.table, hash);
             if (id != null) {
-                String cachedValue = MAPPING_CACHE.dataValue(ConfigHandler.prefix, store.table, id.intValue());
+                String cachedValue = mappingCache().dataValue(ConfigHandler.prefix, store.table, id.intValue());
                 if (cachedValue == null || value.equals(cachedValue)) {
                     return id;
                 }
             }
             return null;
         }
-        return MAPPING_CACHE.id(ConfigHandler.prefix, store.table, value);
+        return mappingCache().id(ConfigHandler.prefix, store.table, value);
     }
 
     private static String lookupMappingCacheValue(IdentifierStore store, int id) {
@@ -2334,9 +1543,9 @@ public class ConfigHandler {
             return null;
         }
         if (store.kind == ReferenceKind.BLOCK_DATA) {
-            return MAPPING_CACHE.dataValue(ConfigHandler.prefix, store.table, id);
+            return mappingCache().dataValue(ConfigHandler.prefix, store.table, id);
         }
-        return MAPPING_CACHE.name(ConfigHandler.prefix, store.table, id);
+        return mappingCache().name(ConfigHandler.prefix, store.table, id);
     }
 
     public static final class StagedMappingEntry {
@@ -2359,6 +1568,7 @@ public class ConfigHandler {
     }
 
     public static final class ActiveMappingTransaction {
+        private final MappingTransactions owner = mappingTransactions();
 
         // Allocation identities, not committed cache entries. Access under ConfigHandler.class only.
         private final EnumMap<ReferenceKind, Map<String, Integer>> reservations = new EnumMap<>(ReferenceKind.class);
@@ -2458,6 +1668,20 @@ public class ConfigHandler {
     public static int resolveIdentifierId(CacheType type, String value, boolean create) {
         IdentifierStore store = identifierStore(type.kind);
         ActiveMappingTransaction activeTx = currentMappingTransaction();
+        Integer existing = lookupStagedOrCachedIdentifierId(store, activeTx, value);
+        if (existing != null) {
+            return existing;
+        }
+        if (databaseType == null || (create && !canAllocateUnscopedIdentifier(activeTx))) {
+            return -1;
+        }
+        return resolveMissingIdentifierId(store, value, create);
+    }
+
+    private static Integer lookupStagedOrCachedIdentifierId(
+            IdentifierStore store,
+            ActiveMappingTransaction activeTx,
+            String value) {
         if (activeTx != null) {
             Integer staged = activeTx.stagedId(store, value);
             if (staged != null) {
@@ -2465,28 +1689,19 @@ public class ConfigHandler {
             }
         }
         Integer cached = store.values.get().get(value);
-        if (cached == null) {
-            cached = lookupMappingCacheId(store, value);
+        return cached != null ? cached : lookupMappingCacheId(store, value);
+    }
+
+    private static boolean canAllocateUnscopedIdentifier(ActiveMappingTransaction activeTx) {
+        if (activeTx != null || isScopedIdentifierWriteContext()) {
+            return true;
         }
-        if (cached != null) {
-            return cached;
+        if (CoreProtectRuntime.hasBoundActiveRuntime() && !CoreProtectRuntime.active().canAllocateInMemoryIdentifier()) {
+            return false;
         }
-        if (databaseType == null) {
-            return -1;
-        }
-        boolean scopedWrite = activeTx != null
-                || Process.isConsumerWriteFailurePropagationActive()
-                || Consumer.isConsumerThread()
-                || Consumer.isWriteLockedByCurrentThread();
-        if (create && !scopedWrite) {
-            if (CoreProtectRuntime.hasBoundActiveRuntime() && !CoreProtectRuntime.active().canAllocateInMemoryIdentifier()) {
-                return -1;
-            }
-            if (Consumer.isDatabaseReloadBlocked() || Consumer.isDatabaseReloadRunning() || Consumer.isDatabaseReloadPaused()) {
-                return -1;
-            }
-        }
-        return resolveMissingIdentifierId(store, value, create);
+        return !Consumer.isDatabaseReloadBlocked()
+                && !Consumer.isDatabaseReloadRunning()
+                && !Consumer.isDatabaseReloadPaused();
     }
 
     private static boolean isScopedIdentifierWriteContext() {
@@ -2580,7 +1795,7 @@ public class ConfigHandler {
     }
 
     private static Integer pendingNameId(IdentifierStore store, String value) {
-        for (ActiveMappingTransaction tx : OPEN_MAPPING_TRANSACTIONS) {
+        for (ActiveMappingTransaction tx : mappingTransactions().open()) {
             Map<String, Integer> byName = tx.reservations.get(store.kind);
             if (byName != null && byName.containsKey(value)) return byName.get(value);
         }
@@ -2591,78 +1806,19 @@ public class ConfigHandler {
         final int id;
         synchronized (ConfigHandler.class) {
             ActiveMappingTransaction activeTx = currentMappingTransaction();
-            if (activeTx != null) {
-                Integer staged = activeTx.stagedId(store, value);
-                if (staged != null) {
-                    return staged;
-                }
+            Integer existing = lookupStagedOrCachedIdentifierId(store, activeTx, value);
+            if (existing != null) {
+                return existing;
             }
-            Integer cached = store.values.get().get(value);
-            if (cached == null) {
-                cached = lookupMappingCacheId(store, value);
-            }
-            if (cached != null) {
-                return cached;
-            }
-
             if (databaseType == null) {
                 return -1;
             }
             if (activeTx != null) {
-                if (store.kind == ReferenceKind.BLOCK_DATA) {
-                    try {
-                        int resolvedId = Database.resolveOrInsertBlockDataId(
-                                activeTx.connection,
-                                activeTx.databaseType,
-                                ConfigHandler.prefix,
-                                value,
-                                create,
-                                () -> activeTx.nextId(store));
-                        if (resolvedId < 1) {
-                            return -1;
-                        }
-                        store.observeReservedId(resolvedId);
-                        activeTx.observeId(ReferenceKind.BLOCK_DATA, resolvedId);
-                        activeTx.stageData(store.table, DatabaseMappingCache.sha256Hex(value), resolvedId, value);
-                        return resolvedId;
-                    }
-                    catch (Exception exception) {
-                        throw new IllegalStateException("Unable to resolve staged blockdata identifier for " + value, exception);
-                    }
-                }
-                if (!create) {
-                    return -1;
-                }
-                Integer reserved = pendingNameId(store, value);
-                int stagedId = reserved == null ? activeTx.nextId(store) : reserved;
-                activeTx.observeId(store.kind, stagedId);
-                if (stagedId < 1 || !store.canStore(stagedId, value)) {
-                    return -1;
-                }
-                try {
-                    activeTx.batch.addReference(store.kind, 0, stagedId, value);
-                }
-                catch (Exception exception) {
-                    throw new IllegalStateException("Unable to stage " + store.kind.name().toLowerCase(Locale.ROOT) + " identifier for " + value, exception);
-                }
-                activeTx.reservations.computeIfAbsent(store.kind, unused -> new java.util.HashMap<>()).put(value, stagedId);
-                return stagedId;
+                return resolveStagedMissingIdentifierId(store, activeTx, value, create);
             }
-
-            if (store.kind == ReferenceKind.BLOCK_DATA && Database.hasConnection()) {
-                int existingId = findAndCacheRelationalBlockDataId(store, value);
-                if (existingId > 0) {
-                    return existingId;
-                }
-            }
-            else if (create && !Config.getGlobal().DATABASE_LOCK && reloadIdentifierCache(store.kind)) {
-                cached = store.values.get().get(value);
-                if (cached == null) {
-                    cached = lookupMappingCacheId(store, value);
-                }
-                if (cached != null) {
-                    return cached;
-                }
+            Integer reloaded = lookupDatabaseOrReloadedIdentifierId(store, value, create);
+            if (reloaded != null) {
+                return reloaded;
             }
             if (!create) {
                 return -1;
@@ -2670,13 +1826,79 @@ public class ConfigHandler {
 
             Integer reserved = pendingNameId(store, value);
             id = reserved == null ? store.currentAllocationBase() + 1 : reserved;
-            if (id == -1 || !store.canStore(id, value)) {
+            if (id == -1 || !store.canStore(id, value) || !queueIdentifier(store.kind, id, value)) {
                 return -1;
             }
-            if (!queueIdentifier(store.kind, id, value)) return -1;
             store.store(id, value);
         }
         return id;
+    }
+
+    private static int resolveStagedMissingIdentifierId(
+            IdentifierStore store,
+            ActiveMappingTransaction activeTx,
+            String value,
+            boolean create) {
+        if (store.kind == ReferenceKind.BLOCK_DATA) {
+            return resolveStagedBlockDataIdentifierId(store, activeTx, value, create);
+        }
+        if (!create) {
+            return -1;
+        }
+        Integer reserved = pendingNameId(store, value);
+        int stagedId = reserved == null ? activeTx.nextId(store) : reserved;
+        activeTx.observeId(store.kind, stagedId);
+        if (stagedId < 1 || !store.canStore(stagedId, value)) {
+            return -1;
+        }
+        try {
+            activeTx.batch.addReference(store.kind, 0, stagedId, value);
+        }
+        catch (Exception exception) {
+            throw new IllegalStateException("Unable to stage " + store.kind.name().toLowerCase(Locale.ROOT) + " identifier for " + value, exception);
+        }
+        activeTx.reservations.computeIfAbsent(store.kind, unused -> new HashMap<>()).put(value, stagedId);
+        return stagedId;
+    }
+
+    private static int resolveStagedBlockDataIdentifierId(
+            IdentifierStore store,
+            ActiveMappingTransaction activeTx,
+            String value,
+            boolean create) {
+        try {
+            int resolvedId = Database.resolveOrInsertBlockDataId(
+                    activeTx.connection,
+                    activeTx.databaseType,
+                    ConfigHandler.prefix,
+                    value,
+                    create,
+                    () -> activeTx.nextId(store));
+            if (resolvedId < 1) {
+                return -1;
+            }
+            store.observeReservedId(resolvedId);
+            activeTx.observeId(ReferenceKind.BLOCK_DATA, resolvedId);
+            activeTx.stageData(store.table, DatabaseMappingCache.sha256Hex(value), resolvedId, value);
+            return resolvedId;
+        }
+        catch (Exception exception) {
+            throw new IllegalStateException("Unable to resolve staged blockdata identifier for " + value, exception);
+        }
+    }
+
+    private static Integer lookupDatabaseOrReloadedIdentifierId(IdentifierStore store, String value, boolean create) {
+        if (store.kind == ReferenceKind.BLOCK_DATA && Database.hasConnection()) {
+            int existingId = findAndCacheRelationalBlockDataId(store, value);
+            if (existingId > 0) {
+                return existingId;
+            }
+        }
+        else if (create && !Config.getGlobal().DATABASE_LOCK && reloadIdentifierCache(store.kind)) {
+            Integer cached = store.values.get().get(value);
+            return cached != null ? cached : lookupMappingCacheId(store, value);
+        }
+        return null;
     }
 
     private static boolean queueIdentifier(ReferenceKind kind, int id, String value) {
@@ -2857,12 +2079,12 @@ public class ConfigHandler {
                 }
                 cache.maximumId = Math.max(cache.maximumId, store.maximum.getAsInt());
             }
-            MAPPING_CACHE.invalidate(ConfigHandler.prefix, store.table);
+            mappingCache().invalidate(ConfigHandler.prefix, store.table);
             if (boundedLru) {
                 synchronized (cache.reversed) {
                     cache.reversed.forEach((id, value) -> {
                         if (id != null && id.intValue() > 0 && value != null) {
-                            MAPPING_CACHE.putData(ConfigHandler.prefix, store.table, id.intValue(), value);
+                            mappingCache().putData(ConfigHandler.prefix, store.table, id.intValue(), value);
                         }
                     });
                 }
@@ -2871,7 +2093,7 @@ public class ConfigHandler {
             else {
                 cache.values.forEach((value, id) -> {
                     if (id != null && id.intValue() > 0 && value != null) {
-                        MAPPING_CACHE.put(ConfigHandler.prefix, store.table, value, id.intValue());
+                        mappingCache().put(ConfigHandler.prefix, store.table, value, id.intValue());
                     }
                 });
                 store.installMaps(syncMap(cache.values), syncMap(cache.reversed), cache.maximumId, preserveQueued);
@@ -2923,10 +2145,10 @@ public class ConfigHandler {
                     queuedWorlds.put(id, worldname);
                 }
             }
-            MAPPING_CACHE.invalidate(ConfigHandler.prefix, "world");
+            mappingCache().invalidate(ConfigHandler.prefix, "world");
             cache.values.forEach((value, id) -> {
                 if (id != null && id.intValue() > 0 && value != null) {
-                    MAPPING_CACHE.put(ConfigHandler.prefix, "world", value, id.intValue());
+                    mappingCache().put(ConfigHandler.prefix, "world", value, id.intValue());
                 }
             });
             identifierStore(ReferenceKind.WORLD).installMaps(syncMap(cache.values), syncMap(cache.reversed), cache.maximumId, false);
@@ -2952,7 +2174,7 @@ public class ConfigHandler {
         return checkDatabaseLock(statement, false);
     }
 
-    private static boolean checkDatabaseLock(Statement statement, boolean allowMissingMySQLTable) {
+    static boolean checkDatabaseLock(Statement statement, boolean allowMissingMySQLTable) {
         try {
             if (Config.getGlobal().DATABASE_LOCK) {
                 boolean locked = true;
@@ -3035,49 +2257,16 @@ public class ConfigHandler {
     private static boolean initializeStorage(boolean startup) {
         boolean databaseCutoverStarted = false;
         ServerStateSnapshot snapshot;
-        ReloadSnapshot preReloadSnapshot = (!startup) ? captureReloadSnapshot() : null;
+
         try {
             boolean automaticRecovery = !startup && CoreProtectRuntime.isAutomaticRecoveryInitializationActive();
-            if (automaticRecovery) {
-                applyReloadSnapshot(CoreProtectRuntime.automaticRecoverySnapshot());
-            }
-            else {
-                BukkitAdapter.loadAdapter();
-                PaperAdapter.loadAdapter();
-                BlockGroup.initialize();
-                prepareConfigForInitialization();
-            }
-
-            snapshot = captureServerStateSnapshotIfAvailable();
-
-            if (!automaticRecovery) {
-                applyLoadedConfig();
-            }
+            snapshot = loadConfigAndPrepareSnapshot(automaticRecovery);
 
             // C10: On /hp reload, if database connection/pool/prefix/engine settings are unchanged
             // and existing HikariCP pools + advisory lock are healthy, reuse pools and skip ~190-RTT
             // schema initialization.
-            boolean canReuseDatabase = !startup && !automaticRecovery
-                    && preReloadSnapshot != null
-                    && preReloadSnapshot.sameDatabaseConnection(captureReloadSnapshot())
-                    && canReuseHealthyDatabasePools();
-            if (canReuseDatabase) {
-                try (Connection connection = Database.getConnection(true, 0)) {
-                    if (connection == null) {
-                        if (databaseType.isTimescaleDB()) {
-                            throw new SQLException("Cannot reconcile TimescaleDB compression policy during reload");
-                        }
-                    }
-                    else {
-                        if (databaseType.isTimescaleDB()) {
-                            // Pool identity excludes compression policy. Reconcile idempotently even on retry
-                            // after a failed reload, when the in-memory config already has the new value.
-                            PostgresSchema.refreshHotWindow(connection, prefix, Config.getGlobal().TIMESCALE_HOT_WINDOW_SECONDS);
-                        }
-                        refreshDatabaseCapabilities(connection);
-                    }
-                }
-                StorageStatus.invalidateCache();
+            if (shouldReuseDatabaseOnReload(startup, automaticRecovery)) {
+                reconcileReusedDatabasePools();
             }
             else {
                 databaseCutoverStarted = true;
@@ -3095,19 +2284,68 @@ public class ConfigHandler {
             }
         }
         catch (CancellationException e) {
-            if (startup || databaseCutoverStarted) {
-                cleanupFailedInitialization(startup);
-            }
+            cleanupAfterCutoverFailure(startup, databaseCutoverStarted);
             throw e;
         }
         catch (Exception e) {
             ErrorReporter.report(e);
-            if (startup || databaseCutoverStarted) {
-                cleanupFailedInitialization(startup);
-            }
+            cleanupAfterCutoverFailure(startup, databaseCutoverStarted);
             return false;
         }
 
+        return completeDatabaseStartupAndPatch(startup, snapshot);
+    }
+
+    private static void cleanupAfterCutoverFailure(boolean startup, boolean databaseCutoverStarted) {
+        if (startup || databaseCutoverStarted) {
+            cleanupFailedInitialization(startup);
+        }
+    }
+
+    private static ServerStateSnapshot loadConfigAndPrepareSnapshot(boolean automaticRecovery) throws Exception {
+        if (automaticRecovery) {
+            applyReloadSnapshot(CoreProtectRuntime.automaticRecoverySnapshot());
+        }
+        else {
+            BukkitAdapter.loadAdapter();
+            PaperAdapter.loadAdapter();
+            BlockGroup.initialize();
+            prepareConfigForInitialization();
+        }
+
+        ServerStateSnapshot snapshot = captureServerStateSnapshotIfAvailable();
+        if (!automaticRecovery) {
+            applyLoadedConfig();
+        }
+        return snapshot;
+    }
+
+    private static boolean shouldReuseDatabaseOnReload(boolean startup, boolean automaticRecovery) {
+        return !startup && !automaticRecovery
+                && DatabaseResources.active().matchesInstalledConfig(captureReloadSnapshot())
+                && canReuseHealthyDatabasePools();
+    }
+
+    private static void reconcileReusedDatabasePools() throws SQLException {
+        try (Connection connection = Database.getConnection(true, 0)) {
+            if (connection == null) {
+                if (databaseType.isTimescaleDB()) {
+                    throw new SQLException("Cannot reconcile TimescaleDB compression policy during reload");
+                }
+            }
+            else {
+                if (databaseType.isTimescaleDB()) {
+                    // Pool identity excludes compression policy. Reconcile idempotently even on retry
+                    // after a failed reload, when the in-memory config already has the new value.
+                    PostgresSchema.refreshHotWindow(connection, prefix, Config.getGlobal().TIMESCALE_HOT_WINDOW_SECONDS);
+                }
+                refreshDatabaseCapabilities(connection);
+            }
+        }
+        StorageStatus.invalidateCache();
+    }
+
+    private static boolean completeDatabaseStartupAndPatch(boolean startup, ServerStateSnapshot snapshot) {
         boolean initialized = false;
         try {
             if (!prepareDatabaseInitialization(startup, snapshot)) {
@@ -3149,63 +2387,61 @@ public class ConfigHandler {
                 ConfigHandler.checkPlayers(connection, snapshot.onlinePlayers);
                 ConfigHandler.loadWorlds(statement, snapshot.worldNames); // Load world ID's into memory.
                 ConfigHandler.loadTypes(statement); // Load material ID's into memory.
-
-                // Initialize WorldEdit logging
-                if (Bukkit.getServer() != null
-                        && (startup || (!CoreProtectRuntime.isAutomaticRecoveryInitializationActive()
-                                && !Consumer.databaseReloadShutdownSignal().isDone()
-                                && !CoreProtectRuntime.active().isShuttingDown()))) {
-                    try {
-                        runOnPrimaryThread(() -> {
-                            if (VersionUtils.checkWorldEdit()) {
-                                PluginManager pluginManager = Bukkit.getServer().getPluginManager();
-                                Plugin worldEditPlugin = pluginManager.getPlugin("WorldEdit");
-                                if (worldEditPlugin != null && worldEditPlugin.isEnabled()) {
-                                    VersionUtils.loadWorldEdit();
-                                }
-                            }
-                            else if (ConfigHandler.worldeditEnabled) {
-                                VersionUtils.unloadWorldEdit();
-                            }
-                        });
-                    }
-                    catch (CancellationException e) {
-                        if (startup) {
-                            throw e;
-                        }
-                    }
-                }
-
+                initializeWorldEditLoggingIfEligible(startup);
                 return !startup || Database.hasActiveRelationalLock() || checkDatabaseLock(statement);
             }
         }
     }
 
-    public static LookupSessionStore lookupSessionStore() {
-        LookupSessionStore store = lookupSessionStore;
-        if (store == null) {
-            store = new LookupSessionStore();
-            lookupSessionStore = store;
+    private static void initializeWorldEditLoggingIfEligible(boolean startup) {
+        if (!shouldSyncWorldEditLogging(startup)) {
+            return;
         }
-        return store;
+        try {
+            runOnPrimaryThread(ConfigHandler::syncWorldEditIntegration);
+        }
+        catch (CancellationException e) {
+            if (startup) {
+                throw e;
+            }
+        }
+    }
+
+    private static boolean shouldSyncWorldEditLogging(boolean startup) {
+        if (Bukkit.getServer() == null) {
+            return false;
+        }
+        if (startup) {
+            return true;
+        }
+        return !CoreProtectRuntime.isAutomaticRecoveryInitializationActive()
+                && !Consumer.databaseReloadShutdownSignal().isDone()
+                && !CoreProtectRuntime.active().isShuttingDown();
+    }
+
+    private static void syncWorldEditIntegration() {
+        if (VersionUtils.checkWorldEdit()) {
+            PluginManager pluginManager = Bukkit.getServer().getPluginManager();
+            Plugin worldEditPlugin = pluginManager.getPlugin("WorldEdit");
+            if (worldEditPlugin != null && worldEditPlugin.isEnabled()) {
+                VersionUtils.loadWorldEdit();
+            }
+        }
+        else if (ConfigHandler.worldeditEnabled) {
+            VersionUtils.unloadWorldEdit();
+        }
+    }
+
+    public static LookupSessionStore lookupSessionStore() {
+        return CommandSessions.active().lookups();
     }
 
     public static InspectSessionStore inspectSessionStore() {
-        InspectSessionStore store = inspectSessionStore;
-        if (store == null) {
-            store = new InspectSessionStore();
-            inspectSessionStore = store;
-        }
-        return store;
+        return CommandSessions.active().inspections();
     }
 
     public static SavedRollbackStore savedRollbackStore() {
-        SavedRollbackStore store = savedRollbackStore;
-        if (store == null) {
-            store = new SavedRollbackStore();
-            savedRollbackStore = store;
-        }
-        return store;
+        return CommandSessions.active().rollbacks();
     }
 
     public static void clearRollbackSessions() {
@@ -3259,63 +2495,13 @@ public class ConfigHandler {
             }
             String history = lookupCommand != null ? lookupCommand.get(name) : null;
             int page = lookupPage != null ? lookupPage.getOrDefault(name, 1) : 1;
-            Integer entityId = null;
-            if (legacyType == 1 && lookupEntityContainer != null) {
-                entityId = lookupEntityContainer.get(name);
-            }
-            else if (legacyType == 9 && lookupEntityInteraction != null) {
-                entityId = lookupEntityInteraction.get(name);
-            }
-            int x = 0;
-            int y = 0;
-            int z = 0;
-            int worldId = 0;
-            int x2 = 0;
-            int y2 = 0;
-            int z2 = 0;
-            int rowsPerPage = 0;
-            if (history != null) {
-                String[] parts = history.split("\\.", -1);
-                if (parts.length >= 4) {
-                    x = parseLegacyInt(parts[0], 0);
-                    y = parseLegacyInt(parts[1], 0);
-                    z = parseLegacyInt(parts[2], 0);
-                    worldId = parseLegacyInt(parts[3], 0);
-                    if (legacyType == 1 && parts.length >= 8) {
-                        x2 = parseLegacyInt(parts[4], x);
-                        y2 = parseLegacyInt(parts[5], y);
-                        z2 = parseLegacyInt(parts[6], z);
-                        rowsPerPage = parseLegacyInt(parts[7], 0);
-                    }
-                    else if (parts.length >= 6) {
-                        x2 = x;
-                        y2 = y;
-                        z2 = z;
-                        rowsPerPage = parseLegacyInt(parts[5], 0);
-                        if (legacyType == 2 && entityId == null && parts.length > 6) {
-                            int parsedEntity = parseLegacyInt(parts[6], -1);
-                            if (parsedEntity >= 0) {
-                                entityId = parsedEntity;
-                            }
-                        }
-                    }
-                }
-            }
-            LookupSession legacyLookup = lookupSessions != null ? lookupSessions.get(name) : null;
-            long fallbackUpdatedAt = legacyLookup != null ? legacyLookup.updatedAt() : 1L;
-            return new InspectSessionStore.InspectSession(legacyType, x, y, z, worldId, x2, y2, z2, page, rowsPerPage, entityId, history, fallbackUpdatedAt);
-        }
-    }
-
-    private static int parseLegacyInt(String value, int fallback) {
-        if (value == null || value.isEmpty()) {
-            return fallback;
-        }
-        try {
-            return Integer.parseInt(value);
-        }
-        catch (NumberFormatException e) {
-            return fallback;
+            Integer entityId = switch (legacyType) {
+                case 1 -> lookupEntityContainer != null ? lookupEntityContainer.get(name) : null;
+                case 9 -> lookupEntityInteraction != null ? lookupEntityInteraction.get(name) : null;
+                default -> null;
+            };
+            LookupSession legacy = lookupSessions != null ? lookupSessions.get(name) : null;
+            return LegacyInspectHistory.toSession(history, legacyType, page, entityId, legacy != null ? legacy.updatedAt() : 1L);
         }
     }
 
@@ -3324,6 +2510,7 @@ public class ConfigHandler {
             return;
         }
         synchronized (lookupThrottle) {
+            CoreProtectRuntime.active().commandState().forgetLookup(playerName);
             lookupSessionStore().remove(playerName);
             inspectSessionStore().remove(playerName);
             inspecting.remove(playerName);
@@ -3341,6 +2528,7 @@ public class ConfigHandler {
 
     public static void clearLookupSessions() {
         synchronized (lookupThrottle) {
+            CoreProtectRuntime.active().commandState().clearLookups();
             lookupSessionStore().clear();
             inspectSessionStore().clear();
             lookupType.clear();
@@ -3452,29 +2640,39 @@ public class ConfigHandler {
         }
 
         public boolean sameDatabaseConnection(ReloadSnapshot other) {
-            if (other == null) {
-                return false;
-            }
+            return other != null
+                    && sameCommonPoolSettings(other)
+                    && sameMysqlSettings(other)
+                    && samePostgresSettings(other);
+        }
+
+        private boolean sameCommonPoolSettings(ReloadSnapshot other) {
             return databaseType == other.databaseType
-                    && mariaDbConfigured == other.mariaDbConfigured
+                    && maximumPoolSize == other.maximumPoolSize
+                    && Objects.equals(tablePrefix, other.tablePrefix)
+                    && databaseLockEnabled == other.databaseLockEnabled;
+        }
+
+        private boolean sameMysqlSettings(ReloadSnapshot other) {
+            return mariaDbConfigured == other.mariaDbConfigured
                     && Objects.equals(mysqlHost, other.mysqlHost)
                     && mysqlPort == other.mysqlPort
                     && Objects.equals(mysqlDatabase, other.mysqlDatabase)
                     && Objects.equals(mysqlUsername, other.mysqlUsername)
                     && Objects.equals(mysqlPassword, other.mysqlPassword)
                     && mysqlUseSsl == other.mysqlUseSsl
-                    && mysqlAllowPublicKeyRetrieval == other.mysqlAllowPublicKeyRetrieval
-                    && Objects.equals(postgresHost, other.postgresHost)
+                    && mysqlAllowPublicKeyRetrieval == other.mysqlAllowPublicKeyRetrieval;
+        }
+
+        private boolean samePostgresSettings(ReloadSnapshot other) {
+            return Objects.equals(postgresHost, other.postgresHost)
                     && postgresPort == other.postgresPort
                     && Objects.equals(postgresDatabase, other.postgresDatabase)
                     && Objects.equals(postgresSchema, other.postgresSchema)
                     && Objects.equals(postgresUsername, other.postgresUsername)
                     && Objects.equals(postgresPassword, other.postgresPassword)
                     && Objects.equals(postgresSslMode, other.postgresSslMode)
-                    && postgresAsyncCommit == other.postgresAsyncCommit
-                    && maximumPoolSize == other.maximumPoolSize
-                    && Objects.equals(tablePrefix, other.tablePrefix)
-                    && databaseLockEnabled == other.databaseLockEnabled;
+                    && postgresAsyncCommit == other.postgresAsyncCommit;
         }
 
         public DatabaseType databaseType() {
@@ -3537,6 +2735,10 @@ public class ConfigHandler {
             return postgresPassword;
         }
 
+        public boolean postgresAsyncCommit() {
+            return postgresAsyncCommit;
+        }
+
         public String postgresSslMode() {
             return postgresSslMode;
         }
@@ -3558,11 +2760,13 @@ public class ConfigHandler {
         if (!ConfigHandler.databaseReachable || ConfigHandler.databaseType == null) {
             return false;
         }
-        HikariDataSource writePool = ConfigHandler.hikariDataSource;
-        HikariDataSource readPool = ConfigHandler.readOnlyHikariDataSource;
-        if (writePool == null || writePool.isClosed() || readPool == null || readPool.isClosed()) {
-            return false;
-        }
+        var pools = databaseSnapshot();
+        HikariDataSource writePool = pools.write();
+        HikariDataSource readPool = pools.read();
+        if (writePool == null || writePool.isClosed()) return false;
+        // MySQL can intentionally share the write pool when the configured read size is zero.
+        boolean sharedMysqlPool = databaseType.isMySQL() && mysqlReadPoolSize() == 0;
+        if (readPool == null ? !sharedMysqlPool : readPool.isClosed()) return false;
         try {
             if (Database.hasIncompleteMigrationMarker() || Database.isRelationalLockLost()) {
                 return false;
@@ -3607,25 +2811,42 @@ public class ConfigHandler {
         if (previous.databaseType != null && next.databaseType != null && previous.databaseType != next.databaseType) {
             notes.add(Phrase.build(Phrase.RELOAD_NOTE_DATABASE_TYPE, previous.databaseType.getDisplayName(), next.databaseType.getDisplayName()));
         }
-        if (previous.databaseType != null && next.databaseType != null && previous.databaseType.isPostgreSQL() && next.databaseType.isPostgreSQL()
-                && (!Objects.equals(previous.postgresHost, next.postgresHost)
-                        || previous.postgresPort != next.postgresPort
-                        || !Objects.equals(previous.postgresDatabase, next.postgresDatabase)
-                        || !Objects.equals(previous.postgresSchema, next.postgresSchema)
-                        || !Objects.equals(previous.postgresSslMode, next.postgresSslMode))) {
+        if (hasPostgresEndpointChanged(previous, next)) {
             notes.add(Phrase.build(Phrase.RELOAD_NOTE_POSTGRES_ENDPOINT));
         }
         if (!Objects.equals(previous.tablePrefix, next.tablePrefix)) {
             notes.add(Phrase.build(Phrase.RELOAD_NOTE_TABLE_PREFIX, previous.tablePrefix, next.tablePrefix));
         }
-        if (Consumer.isRunning()) {
-            var queue = Consumer.getIngestQueue();
-            if (queue != null) {
-                String note = MemoryDiagnostics.restartNote(queue.maxInMemoryCapacity(), MemoryConfig.active());
-                if (!note.isEmpty()) notes.add(note);
-            }
-        }
+        appendQueueRestartNote(notes);
         return notes.isEmpty() ? Collections.emptyList() : Collections.unmodifiableList(notes);
+    }
+
+    private static boolean hasPostgresEndpointChanged(ReloadSnapshot previous, ReloadSnapshot next) {
+        if (previous.databaseType == null || next.databaseType == null) {
+            return false;
+        }
+        if (!previous.databaseType.isPostgreSQL() || !next.databaseType.isPostgreSQL()) {
+            return false;
+        }
+        return !Objects.equals(previous.postgresHost, next.postgresHost)
+                || previous.postgresPort != next.postgresPort
+                || !Objects.equals(previous.postgresDatabase, next.postgresDatabase)
+                || !Objects.equals(previous.postgresSchema, next.postgresSchema)
+                || !Objects.equals(previous.postgresSslMode, next.postgresSslMode);
+    }
+
+    private static void appendQueueRestartNote(List<String> notes) {
+        if (!Consumer.isRunning()) {
+            return;
+        }
+        var queue = Consumer.getIngestQueue();
+        if (queue == null) {
+            return;
+        }
+        String note = MemoryDiagnostics.restartNote(queue.maxInMemoryCapacity(), MemoryConfig.active());
+        if (!note.isEmpty()) {
+            notes.add(note);
+        }
     }
 
     public static void performDisable() {

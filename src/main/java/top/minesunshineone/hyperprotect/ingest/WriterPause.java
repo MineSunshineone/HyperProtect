@@ -7,6 +7,10 @@ public final class WriterPause {
     private Thread owner;
     private boolean maintenance;
 
+    public synchronized boolean isPaused() {
+        return maintenance || owner != null;
+    }
+
     public synchronized void reset() {
         owner = null;
         maintenance = false;

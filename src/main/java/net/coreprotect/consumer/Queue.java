@@ -217,39 +217,65 @@ public class Queue {
         queueBlockBreak(user, block, type, blockData, breakType, extraData, blockNumber, null);
     }
 
+    private record BlockBreakTarget(BlockState block, String blockData) {}
+
     private static void queueBlockBreak(String user, BlockState block, Material type, String blockData, Material breakType, int extraData, int blockNumber, String deferredArtName) {
-        boolean matchingMaterial = type != null && block != null && type == block.getType();
-        if (matchingMaterial && type == Material.SPAWNER && block instanceof CreatureSpawner) { // Mob spawner
-            CreatureSpawner mobSpawner = (CreatureSpawner) block;
-            EntityType spawnedType = mobSpawner.getSpawnedType();
-            extraData = spawnedType != null ? EntityUtils.getEntityId(spawnedType) : 0;
-        }
-        else if (matchingMaterial && BlockGroup.LOGGED_BY_LOWER_HALF.contains(type)) { // Double plant
-            if (block.getBlockData() instanceof Bisected) {
-                if (((Bisected) block.getBlockData()).getHalf().equals(Half.TOP)) {
-                    if (blockNumber == 5) {
-                        return;
-                    }
-
-                    if (block.getY() > BukkitAdapter.ADAPTER.getMinHeight(block.getWorld())) {
-                        block = block instanceof WorldEditBlockState ? ((WorldEditBlockState) block).getLowerHalf() : block.getWorld().getBlockAt(block.getX(), block.getY() - 1, block.getZ()).getState();
-                        if (block == null || type != block.getType()) {
-                            return;
-                        }
-
-                        blockData = block.getBlockData().getAsString();
-                    }
-                }
+        if (type != null && block != null && type == block.getType()) {
+            if (type == Material.SPAWNER && block instanceof CreatureSpawner) { // Mob spawner
+                extraData = resolveSpawnerEntityId((CreatureSpawner) block);
             }
-        }
-        else if (matchingMaterial && type.name().endsWith("_BED") && block.getBlockData() instanceof Bed) {
-            if (((Bed) block.getBlockData()).getPart().equals(Part.HEAD)) {
+            else if (BlockGroup.LOGGED_BY_LOWER_HALF.contains(type)) { // Double plant
+                BlockBreakTarget target = resolveLowerHalfBreakTarget(block, type, blockData, blockNumber);
+                if (target == null) {
+                    return;
+                }
+                block = target.block();
+                blockData = target.blockData();
+            }
+            else if (isBedHead(type, block)) {
                 return;
             }
         }
 
-        Object detail = (extraData < 0 && type == Material.PAINTING && deferredArtName != null && !deferredArtName.isEmpty()) ? deferredArtName : null;
+        Object detail = resolvePaintingDetail(type, extraData, deferredArtName);
         queueStandardData(new AuditEvent(Process.BLOCK_BREAK, type, extraData, breakType, 0, blockNumber, blockData), new String[] { user, null }, block, false, detail);
+    }
+
+    private static int resolveSpawnerEntityId(CreatureSpawner mobSpawner) {
+        EntityType spawnedType = mobSpawner.getSpawnedType();
+        return spawnedType != null ? EntityUtils.getEntityId(spawnedType) : 0;
+    }
+
+    private static BlockBreakTarget resolveLowerHalfBreakTarget(BlockState block, Material type, String blockData, int blockNumber) {
+        if (!(block.getBlockData() instanceof Bisected) || !((Bisected) block.getBlockData()).getHalf().equals(Half.TOP)) {
+            return new BlockBreakTarget(block, blockData);
+        }
+        if (blockNumber == 5) {
+            return null;
+        }
+        if (block.getY() <= BukkitAdapter.ADAPTER.getMinHeight(block.getWorld())) {
+            return new BlockBreakTarget(block, blockData);
+        }
+        BlockState lower = block instanceof WorldEditBlockState
+                ? ((WorldEditBlockState) block).getLowerHalf()
+                : block.getWorld().getBlockAt(block.getX(), block.getY() - 1, block.getZ()).getState();
+        if (lower == null || type != lower.getType()) {
+            return null;
+        }
+        return new BlockBreakTarget(lower, lower.getBlockData().getAsString());
+    }
+
+    private static boolean isBedHead(Material type, BlockState block) {
+        return type.name().endsWith("_BED")
+                && block.getBlockData() instanceof Bed
+                && ((Bed) block.getBlockData()).getPart().equals(Part.HEAD);
+    }
+
+    private static Object resolvePaintingDetail(Material type, int extraData, String deferredArtName) {
+        if (extraData < 0 && type == Material.PAINTING && deferredArtName != null && !deferredArtName.isEmpty()) {
+            return deferredArtName;
+        }
+        return null;
     }
 
     public static void queueBlockPlace(String user, BlockState blockLocation, Material blockType, BlockState blockReplaced, Material forceType, int forceD, int forceData, String blockData) {
@@ -263,26 +289,15 @@ public class Queue {
         Material replaceType = null;
         int replaceData = 0;
 
-        if (type == Material.SPAWNER && (forceType == null || forceType == type) && blockLocation instanceof CreatureSpawner && blockLocation.getType() == type) { // Mob spawner
-            CreatureSpawner mobSpawner = (CreatureSpawner) blockLocation;
-            EntityType spawnedType = mobSpawner.getSpawnedType();
-            data = spawnedType != null ? EntityUtils.getEntityId(spawnedType) : 0;
+        if (isMatchingPlacedSpawner(type, forceType, blockLocation)) { // Mob spawner
+            data = resolveSpawnerEntityId((CreatureSpawner) blockLocation);
             forceData = 1;
         }
 
         if (blockReplaced != null) {
             replaceType = blockReplaced.getType();
             replaceData = 0;
-
-            if (BlockGroup.LOGGED_BY_LOWER_HALF.contains(replaceType) && blockReplaced.getBlockData() instanceof Bisected
-                    && ((Bisected) blockReplaced.getBlockData()).getHalf() == Half.TOP
-                    && blockReplaced.getY() > BukkitAdapter.ADAPTER.getMinHeight(blockReplaced.getWorld())) {
-                BlockState blockBelow = blockReplaced.getWorld().getBlockAt(blockReplaced.getX(), blockReplaced.getY() - 1, blockReplaced.getZ()).getState();
-                if (blockBelow.getType() == replaceType && blockBelow.getBlockData() instanceof Bisected
-                        && ((Bisected) blockBelow.getBlockData()).getHalf() == Half.BOTTOM) {
-                    Queue.queueBlockBreak(user, blockBelow, replaceType, blockBelow.getBlockData().getAsString(), 0);
-                }
-            }
+            logReplacedLowerHalfIfNeeded(user, blockReplaced, replaceType);
         }
 
         if (forceType != null) {
@@ -307,6 +322,27 @@ public class Queue {
         }
 
         queueStandardData(new AuditEvent(Process.BLOCK_PLACE, type, data, replaceType, replaceData, forceData, blockData, replacedBlockData), new String[] { user, null }, blockLocation, false, detail);
+    }
+
+    private static boolean isMatchingPlacedSpawner(Material type, Material forceType, BlockState blockLocation) {
+        return type == Material.SPAWNER
+                && (forceType == null || forceType == type)
+                && blockLocation instanceof CreatureSpawner
+                && blockLocation.getType() == type;
+    }
+
+    private static void logReplacedLowerHalfIfNeeded(String user, BlockState blockReplaced, Material replaceType) {
+        if (!BlockGroup.LOGGED_BY_LOWER_HALF.contains(replaceType)
+                || !(blockReplaced.getBlockData() instanceof Bisected)
+                || ((Bisected) blockReplaced.getBlockData()).getHalf() != Half.TOP
+                || blockReplaced.getY() <= BukkitAdapter.ADAPTER.getMinHeight(blockReplaced.getWorld())) {
+            return;
+        }
+        BlockState blockBelow = blockReplaced.getWorld().getBlockAt(blockReplaced.getX(), blockReplaced.getY() - 1, blockReplaced.getZ()).getState();
+        if (blockBelow.getType() == replaceType && blockBelow.getBlockData() instanceof Bisected
+                && ((Bisected) blockBelow.getBlockData()).getHalf() == Half.BOTTOM) {
+            Queue.queueBlockBreak(user, blockBelow, replaceType, blockBelow.getBlockData().getAsString(), 0);
+        }
     }
 
     protected static void queueBlockPlaceDelayed(final String user, final Location placed, final Material type, final String blockData, final BlockState replaced, int ticks) {

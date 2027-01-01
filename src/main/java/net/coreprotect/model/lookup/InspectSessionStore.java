@@ -8,14 +8,15 @@ import org.bukkit.Location;
 
 public final class InspectSessionStore {
     private final ConcurrentHashMap<String, InspectSession> sessions = new ConcurrentHashMap<>();
-    private long generation;
+    // Generation tokens also cross runtime replacement; starting each store at zero would allow stale callbacks.
+    private long generation = LookupSession.nextTimestamp();
 
     public synchronized long generation() {
         return generation;
     }
 
     public synchronized void clear() {
-        generation++;
+        generation = LookupSession.nextTimestamp();
         sessions.clear();
     }
 

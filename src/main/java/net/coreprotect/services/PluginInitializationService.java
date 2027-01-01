@@ -168,68 +168,98 @@ public class PluginInitializationService {
             for (String line = reader.readLine(); line != null; line = reader.readLine()) {
                 if (firstLine) {
                     firstLine = false;
-                    if (!line.isEmpty() && line.charAt(0) == '\uFEFF') {
-                        line = line.substring(1);
-                    }
+                    line = stripLeadingBom(line);
                 }
-                if (line.isEmpty() || Character.isWhitespace(line.charAt(0))) {
-                    continue;
+                String rawValue = extractTopLevelLanguageRawValue(line);
+                if (rawValue != null) {
+                    return parseYamlScalarValue(rawValue);
                 }
-                String trimmed = line.strip();
-                if (trimmed.isEmpty() || trimmed.startsWith("#")) {
-                    continue;
-                }
-                int colon = line.indexOf(':');
-                if (colon <= 0) {
-                    continue;
-                }
-                String key = line.substring(0, colon).strip();
-                if (!"language".equalsIgnoreCase(key)) {
-                    continue;
-                }
-                String rawValue = line.substring(colon + 1);
-                int valueStart = 0;
-                while (valueStart < rawValue.length() && Character.isWhitespace(rawValue.charAt(valueStart))) {
-                    valueStart++;
-                }
-                int commentIdx = findYamlComment(rawValue, valueStart);
-                if (commentIdx >= 0) {
-                    rawValue = rawValue.substring(0, commentIdx);
-                }
-                String value = rawValue.strip();
-                if (value.length() >= 2 && ((value.startsWith("\"") && value.endsWith("\""))
-                        || (value.startsWith("'") && value.endsWith("'")))) {
-                    value = value.substring(1, value.length() - 1).strip();
-                }
-                return value.isEmpty() ? null : value;
             }
         }
         return null;
     }
 
+    private static String stripLeadingBom(String line) {
+        if (!line.isEmpty() && line.charAt(0) == '\uFEFF') {
+            return line.substring(1);
+        }
+        return line;
+    }
+
+    private static String extractTopLevelLanguageRawValue(String line) {
+        if (line.isEmpty() || Character.isWhitespace(line.charAt(0)) || line.startsWith("#")) {
+            return null;
+        }
+        int colon = line.indexOf(':');
+        if (colon <= 0) {
+            return null;
+        }
+        String key = line.substring(0, colon).strip();
+        return "language".equalsIgnoreCase(key) ? line.substring(colon + 1) : null;
+    }
+
+    private static String parseYamlScalarValue(String rawValue) {
+        int valueStart = skipLeadingWhitespace(rawValue);
+        int commentIdx = findYamlComment(rawValue, valueStart);
+        String uncommented = commentIdx >= 0 ? rawValue.substring(0, commentIdx) : rawValue;
+        String value = unquoteYamlScalar(uncommented.strip());
+        return value.isEmpty() ? null : value;
+    }
+
+    private static int skipLeadingWhitespace(String text) {
+        int index = 0;
+        while (index < text.length() && Character.isWhitespace(text.charAt(index))) {
+            index++;
+        }
+        return index;
+    }
+
+    private static String unquoteYamlScalar(String value) {
+        if (value.length() >= 2 && hasMatchingQuotes(value)) {
+            return value.substring(1, value.length() - 1).strip();
+        }
+        return value;
+    }
+
+    private static boolean hasMatchingQuotes(String value) {
+        return (value.startsWith("\"") && value.endsWith("\""))
+                || (value.startsWith("'") && value.endsWith("'"));
+    }
+
     private static int findYamlComment(String line, int start) {
-        char quote = start < line.length() ? line.charAt(start) : '\0';
-        boolean quoted = quote == '\'' || quote == '"';
-        for (int index = quoted ? start + 1 : start; index < line.length(); index++) {
-            char character = line.charAt(index);
-            if (quoted) {
-                if (quote == '"' && character == '\\') {
-                    index++;
-                }
-                else if (character == quote) {
-                    if (quote == '\'' && index + 1 < line.length() && line.charAt(index + 1) == quote) {
-                        index++;
-                    }
-                    else {
-                        quoted = false;
-                    }
-                }
-            }
-            else if (character == '#' && (index == start || Character.isWhitespace(line.charAt(index - 1)))) {
+        int scanStart = start;
+        if (start < line.length() && isYamlQuote(line.charAt(start))) {
+            scanStart = findClosingQuote(line, start) + 1;
+        }
+        for (int index = scanStart; index < line.length(); index++) {
+            if (line.charAt(index) == '#' && (index == start || Character.isWhitespace(line.charAt(index - 1)))) {
                 return index;
             }
         }
         return -1;
+    }
+
+    private static boolean isYamlQuote(char character) {
+        return character == '\'' || character == '"';
+    }
+
+    private static int findClosingQuote(String line, int quoteIndex) {
+        char quote = line.charAt(quoteIndex);
+        for (int index = quoteIndex + 1; index < line.length(); index++) {
+            char character = line.charAt(index);
+            if (quote == '"' && character == '\\') {
+                index++;
+            }
+            else if (character == quote) {
+                if (quote == '\'' && index + 1 < line.length() && line.charAt(index + 1) == quote) {
+                    index++;
+                }
+                else {
+                    return index;
+                }
+            }
+        }
+        return line.length();
     }
 
     private static void cleanupFailedStartup(CoreProtectRuntime runtime) {

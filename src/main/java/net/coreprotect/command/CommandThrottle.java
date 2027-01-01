@@ -14,6 +14,7 @@ import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 
 import net.coreprotect.config.ConfigHandler;
+import net.coreprotect.services.CoreProtectRuntime;
 
 public final class CommandThrottle {
     public static final long LOOKUP_MILLIS = 100L;
@@ -22,9 +23,22 @@ public final class CommandThrottle {
     public static final int PRUNE_THRESHOLD = 64;
     public static final long DEFAULT_MAX_IDLE_NANOS = TimeUnit.SECONDS.toNanos(60L);
 
-    private static final ConcurrentHashMap<Object, Entry> LOOKUP = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<Object, Entry> TELEPORT = new ConcurrentHashMap<>();
-    private static volatile LongSupplier nanoTimeSupplier = System::nanoTime;
+    /** State is runtime-owned; the public static methods below are compatibility entry points. */
+    public static final class State {
+        private final ConcurrentHashMap<Object, Entry> lookup = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<Object, Entry> teleport = new ConcurrentHashMap<>();
+        private volatile LongSupplier clock = System::nanoTime;
+
+        private void forget(Object key) {
+            lookup.remove(key);
+            lookup.remove(new StatusDetailKey(key));
+            teleport.remove(key);
+        }
+    }
+
+    private static State state() {
+        return CoreProtectRuntime.active().commandState().throttles();
+    }
 
     private CommandThrottle() {
     }
@@ -34,15 +48,18 @@ public final class CommandThrottle {
 
     static Claim tryAcquireStatus(CommandSender sender, boolean detail, long cooldownMillis) {
         Object identity = key(sender);
-        return tryAcquireInternal(LOOKUP, detail && identity != null ? new StatusDetailKey(identity) : identity, cooldownMillis);
+        State owner = state();
+        return tryAcquireInternal(owner.clock, owner.lookup, detail && identity != null ? new StatusDetailKey(identity) : identity, cooldownMillis);
     }
 
     public static Claim tryAcquire(CommandSender sender, long cooldownMillis) {
-        return tryAcquireInternal(LOOKUP, key(sender), cooldownMillis);
+        State owner = state();
+        return tryAcquireInternal(owner.clock, owner.lookup, key(sender), cooldownMillis);
     }
 
     public static Claim tryAcquire(String identity, long cooldownMillis) {
-        return tryAcquireInternal(LOOKUP, identity, cooldownMillis);
+        State owner = state();
+        return tryAcquireInternal(owner.clock, owner.lookup, identity, cooldownMillis);
     }
 
     public static Claim tryAcquireTeleport(CommandSender sender) {
@@ -50,7 +67,8 @@ public final class CommandThrottle {
     }
 
     public static Claim tryAcquireTeleport(CommandSender sender, long cooldownMillis) {
-        return tryAcquireInternal(TELEPORT, key(sender), cooldownMillis);
+        State owner = state();
+        return tryAcquireInternal(owner.clock, owner.teleport, key(sender), cooldownMillis);
     }
 
     public static Claim tryAcquire(Map<String, Object[]> throttleMap, String identity, long cooldownMillis) {
@@ -60,7 +78,8 @@ public final class CommandThrottle {
         long cooldownNanos = TimeUnit.MILLISECONDS.toNanos(clampedCooldownMillis);
         synchronized (throttleMap) {
             long nowMillis = System.currentTimeMillis();
-            long nowNanos = nanoTimeSupplier.getAsLong();
+            LongSupplier clock = state().clock;
+            long nowNanos = clock.getAsLong();
             if (throttleMap.size() >= PRUNE_THRESHOLD) {
                 pruneExpiredLegacy(throttleMap, nowMillis, nowNanos, DEFAULT_MAX_IDLE_NANOS);
             }
@@ -70,24 +89,28 @@ public final class CommandThrottle {
             }
             Object[] active = new Object[] { Boolean.TRUE, nowMillis, nowNanos, cooldownNanos };
             throttleMap.put(identity, active);
-            return new Claim(throttleMap, identity, active, cooldownNanos);
+            return new Claim(throttleMap, identity, active, cooldownNanos, clock);
         }
     }
 
     public static boolean isThrottled(CommandSender sender, long cooldownMillis) {
-        return isThrottledInternal(LOOKUP, key(sender), cooldownMillis);
+        State owner = state();
+        return isThrottledInternal(owner.clock, owner.lookup, key(sender), cooldownMillis);
     }
 
     public static boolean isThrottled(String identity, long cooldownMillis) {
-        return isThrottledInternal(LOOKUP, identity, cooldownMillis);
+        State owner = state();
+        return isThrottledInternal(owner.clock, owner.lookup, identity, cooldownMillis);
     }
 
     public static boolean isTeleportThrottled(CommandSender sender, long cooldownMillis) {
-        return isThrottledInternal(TELEPORT, key(sender), cooldownMillis);
+        State owner = state();
+        return isThrottledInternal(owner.clock, owner.teleport, key(sender), cooldownMillis);
     }
 
     public static boolean isTeleportThrottled(String identity, long cooldownMillis) {
-        return isThrottledInternal(TELEPORT, identity, cooldownMillis);
+        State owner = state();
+        return isThrottledInternal(owner.clock, owner.teleport, identity, cooldownMillis);
     }
 
     public static boolean isThrottled(Map<String, Object[]> throttleMap, String identity, long cooldownMillis) {
@@ -97,13 +120,14 @@ public final class CommandThrottle {
         long clampedCooldownMillis = Math.max(0L, cooldownMillis);
         long cooldownNanos = TimeUnit.MILLISECONDS.toNanos(clampedCooldownMillis);
         synchronized (throttleMap) {
-            Object[] state = throttleMap.get(identity);
-            return isEntryThrottled(state, clampedCooldownMillis, cooldownNanos, System.currentTimeMillis(), nanoTimeSupplier.getAsLong());
+            Object[] entry = throttleMap.get(identity);
+            return isEntryThrottled(entry, clampedCooldownMillis, cooldownNanos, System.currentTimeMillis(), state().clock.getAsLong());
         }
     }
 
     public static void recordTeleport(String identity) {
-        recordCompletionInternal(TELEPORT, identity, TimeUnit.MILLISECONDS.toNanos(TELEPORT_MILLIS));
+        State owner = state();
+        recordCompletionInternal(owner.clock, owner.teleport, identity, TimeUnit.MILLISECONDS.toNanos(TELEPORT_MILLIS));
     }
 
     public static void recordCompletion(Map<String, Object[]> throttleMap, String identity, long cooldownNanos) {
@@ -112,7 +136,7 @@ public final class CommandThrottle {
         }
         synchronized (throttleMap) {
             long nowMillis = System.currentTimeMillis();
-            long nowNanos = nanoTimeSupplier.getAsLong();
+            long nowNanos = state().clock.getAsLong();
             if (throttleMap.size() >= PRUNE_THRESHOLD) {
                 pruneExpiredLegacy(throttleMap, nowMillis, nowNanos, DEFAULT_MAX_IDLE_NANOS);
             }
@@ -125,9 +149,7 @@ public final class CommandThrottle {
             return;
         }
         ConnectionKey key = new ConnectionKey(player);
-        LOOKUP.remove(key);
-        LOOKUP.remove(new StatusDetailKey(key));
-        TELEPORT.remove(key);
+        state().forget(key);
     }
 
     public static void forgetSender(CommandSender sender) {
@@ -135,18 +157,14 @@ public final class CommandThrottle {
         if (key == null) {
             return;
         }
-        LOOKUP.remove(key);
-        LOOKUP.remove(new StatusDetailKey(key));
-        TELEPORT.remove(key);
+        state().forget(key);
     }
 
     public static void forgetPlayer(String identity) {
         if (identity == null) {
             return;
         }
-        LOOKUP.remove(identity);
-        LOOKUP.remove(new StatusDetailKey(identity));
-        TELEPORT.remove(identity);
+        state().forget(identity);
         Map<String, Object[]> lookupMap = ConfigHandler.lookupThrottle;
         if (lookupMap != null) {
             synchronized (lookupMap) {
@@ -157,9 +175,10 @@ public final class CommandThrottle {
 
     public static void pruneExpired(long idleThresholdNanos) {
         long clampedThreshold = Math.max(0L, idleThresholdNanos);
-        long nowNanos = nanoTimeSupplier.getAsLong();
-        pruneExpiredConcurrent(LOOKUP, nowNanos, clampedThreshold);
-        pruneExpiredConcurrent(TELEPORT, nowNanos, clampedThreshold);
+        State owner = state();
+        long nowNanos = owner.clock.getAsLong();
+        pruneExpiredConcurrent(owner.lookup, nowNanos, clampedThreshold);
+        pruneExpiredConcurrent(owner.teleport, nowNanos, clampedThreshold);
         pruneExpired(ConfigHandler.lookupThrottle, clampedThreshold);
     }
 
@@ -168,12 +187,12 @@ public final class CommandThrottle {
             return;
         }
         synchronized (throttleMap) {
-            pruneExpiredLegacy(throttleMap, System.currentTimeMillis(), nanoTimeSupplier.getAsLong(), Math.max(0L, idleThresholdNanos));
+            pruneExpiredLegacy(throttleMap, System.currentTimeMillis(), state().clock.getAsLong(), Math.max(0L, idleThresholdNanos));
         }
     }
 
     public static void clearLookup() {
-        LOOKUP.clear();
+        state().lookup.clear();
         Map<String, Object[]> lookupMap = ConfigHandler.lookupThrottle;
         if (lookupMap != null) {
             synchronized (lookupMap) {
@@ -183,8 +202,9 @@ public final class CommandThrottle {
     }
 
     public static void clear() {
-        LOOKUP.clear();
-        TELEPORT.clear();
+        State owner = state();
+        owner.lookup.clear();
+        owner.teleport.clear();
         Map<String, Object[]> lookupMap = ConfigHandler.lookupThrottle;
         if (lookupMap != null) {
             synchronized (lookupMap) {
@@ -194,43 +214,43 @@ public final class CommandThrottle {
     }
 
     public static void setNanoTimeSupplierForTesting(LongSupplier supplier) {
-        nanoTimeSupplier = supplier != null ? supplier : System::nanoTime;
+        state().clock = supplier != null ? supplier : System::nanoTime;
     }
 
     public static void resetNanoTimeSupplierForTesting() {
-        nanoTimeSupplier = System::nanoTime;
+        state().clock = System::nanoTime;
     }
 
     public static int lookupSizeForTesting() {
-        return LOOKUP.size();
+        return state().lookup.size();
     }
 
     public static int teleportSizeForTesting() {
-        return TELEPORT.size();
+        return state().teleport.size();
     }
 
     public static boolean isLookupActiveForTesting(CommandSender sender) {
-        return isActiveInternal(LOOKUP, key(sender));
+        return isActiveInternal(state().lookup, key(sender));
     }
 
     public static boolean isLookupActiveForTesting(String identity) {
-        return isActiveInternal(LOOKUP, identity);
+        return isActiveInternal(state().lookup, identity);
     }
 
     public static boolean hasLookupEntryForTesting(CommandSender sender) {
-        return hasEntryInternal(LOOKUP, key(sender));
+        return hasEntryInternal(state().lookup, key(sender));
     }
 
     public static boolean hasLookupEntryForTesting(String identity) {
-        return hasEntryInternal(LOOKUP, identity);
+        return hasEntryInternal(state().lookup, identity);
     }
 
     public static boolean hasTeleportEntryForTesting(CommandSender sender) {
-        return hasEntryInternal(TELEPORT, key(sender));
+        return hasEntryInternal(state().teleport, key(sender));
     }
 
     public static boolean hasTeleportEntryForTesting(String identity) {
-        return hasEntryInternal(TELEPORT, identity);
+        return hasEntryInternal(state().teleport, identity);
     }
 
     private static boolean isActiveInternal(ConcurrentHashMap<Object, Entry> entries, Object key) {
@@ -245,13 +265,13 @@ public final class CommandThrottle {
         return key != null && entries.containsKey(key);
     }
 
-    private static Claim tryAcquireInternal(ConcurrentHashMap<Object, Entry> entries, Object key, long cooldownMillis) {
+    private static Claim tryAcquireInternal(LongSupplier clock, ConcurrentHashMap<Object, Entry> entries, Object key, long cooldownMillis) {
         if (key == null) {
             return null;
         }
         long clampedCooldownMillis = Math.max(0L, cooldownMillis);
         long cooldownNanos = TimeUnit.MILLISECONDS.toNanos(clampedCooldownMillis);
-        long nowNanos = nanoTimeSupplier.getAsLong();
+        long nowNanos = clock.getAsLong();
         if (entries.size() >= PRUNE_THRESHOLD) {
             pruneExpiredConcurrent(entries, nowNanos, DEFAULT_MAX_IDLE_NANOS);
         }
@@ -267,24 +287,24 @@ public final class CommandThrottle {
         });
 
         Entry created = acquired.get();
-        return created == null ? null : new Claim(entries, key, created, cooldownNanos);
+        return created == null ? null : new Claim(entries, key, created, cooldownNanos, clock);
     }
 
-    private static boolean isThrottledInternal(ConcurrentHashMap<Object, Entry> entries, Object key, long cooldownMillis) {
+    private static boolean isThrottledInternal(LongSupplier clock, ConcurrentHashMap<Object, Entry> entries, Object key, long cooldownMillis) {
         if (key == null) {
             return false;
         }
         long clampedCooldownMillis = Math.max(0L, cooldownMillis);
         long cooldownNanos = TimeUnit.MILLISECONDS.toNanos(clampedCooldownMillis);
         Entry existing = entries.get(key);
-        return isEntryThrottled(existing, clampedCooldownMillis, cooldownNanos, nanoTimeSupplier.getAsLong());
+        return isEntryThrottled(existing, clampedCooldownMillis, cooldownNanos, clock.getAsLong());
     }
 
-    private static void recordCompletionInternal(ConcurrentHashMap<Object, Entry> entries, Object key, long cooldownNanos) {
+    private static void recordCompletionInternal(LongSupplier clock, ConcurrentHashMap<Object, Entry> entries, Object key, long cooldownNanos) {
         if (key == null) {
             return;
         }
-        long nowNanos = nanoTimeSupplier.getAsLong();
+        long nowNanos = clock.getAsLong();
         if (entries.size() >= PRUNE_THRESHOLD) {
             pruneExpiredConcurrent(entries, nowNanos, DEFAULT_MAX_IDLE_NANOS);
         }
@@ -453,8 +473,10 @@ public final class CommandThrottle {
         private final String identity;
         private final Object[] legacyEntry;
         private final long cooldownNanos;
+        private final LongSupplier clock;
 
-        private Claim(ConcurrentHashMap<Object, Entry> entries, Object key, Entry entry, long cooldownNanos) {
+        private Claim(ConcurrentHashMap<Object, Entry> entries, Object key, Entry entry, long cooldownNanos, LongSupplier clock) {
+            this.clock = clock;
             this.entries = entries;
             this.key = key;
             this.entry = entry;
@@ -464,7 +486,8 @@ public final class CommandThrottle {
             this.cooldownNanos = cooldownNanos;
         }
 
-        private Claim(Map<String, Object[]> throttleMap, String identity, Object[] legacyEntry, long cooldownNanos) {
+        private Claim(Map<String, Object[]> throttleMap, String identity, Object[] legacyEntry, long cooldownNanos, LongSupplier clock) {
+            this.clock = clock;
             this.entries = null;
             this.key = null;
             this.entry = null;
@@ -476,7 +499,8 @@ public final class CommandThrottle {
 
         public boolean isCurrent() {
             if (entries != null) {
-                return entries.get(key) == entry;
+                State current = state();
+                return (entries == current.lookup || entries == current.teleport) && entries.get(key) == entry;
             }
             synchronized (throttleMap) {
                 return throttleMap.get(identity) == legacyEntry;
@@ -498,7 +522,7 @@ public final class CommandThrottle {
         @Override
         public void close() {
             if (entries != null) {
-                long nowNanos = nanoTimeSupplier.getAsLong();
+                long nowNanos = clock.getAsLong();
                 entries.replace(key, entry, new Entry(false, nowNanos, cooldownNanos));
                 if (entries.size() >= PRUNE_THRESHOLD) {
                     pruneExpiredConcurrent(entries, nowNanos, DEFAULT_MAX_IDLE_NANOS);
@@ -508,7 +532,7 @@ public final class CommandThrottle {
             synchronized (throttleMap) {
                 if (throttleMap.get(identity) == legacyEntry && Boolean.TRUE.equals(legacyEntry[0])) {
                     long nowMillis = System.currentTimeMillis();
-                    long nowNanos = nanoTimeSupplier.getAsLong();
+                    long nowNanos = clock.getAsLong();
                     throttleMap.put(identity, new Object[] { Boolean.FALSE, nowMillis, nowNanos, cooldownNanos });
                     if (throttleMap.size() >= PRUNE_THRESHOLD) {
                         pruneExpiredLegacy(throttleMap, nowMillis, nowNanos, DEFAULT_MAX_IDLE_NANOS);

@@ -2,9 +2,7 @@ package net.coreprotect.services;
 
 import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -15,10 +13,8 @@ import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -27,20 +23,17 @@ import org.bukkit.Bukkit;
 import org.bukkit.command.CommandSender;
 
 import net.coreprotect.CoreProtect;
-import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.consumer.Consumer.OperationStartResult;
 import net.coreprotect.consumer.Consumer;
+import net.coreprotect.consumer.ConsumerState;
 import net.coreprotect.database.Database;
+import net.coreprotect.database.DatabaseResources;
 import net.coreprotect.database.DatabaseType;
 import net.coreprotect.language.Phrase;
-import net.coreprotect.thread.NetworkHandler;
 import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.Color;
-import net.coreprotect.utility.EntitySpawnTracking;
 import net.coreprotect.utility.ErrorReporter;
-import net.coreprotect.utility.Util;
-import net.coreprotect.utility.VersionUtils;
 
 import top.minesunshineone.hyperprotect.runtime.LeasedConnection;
 
@@ -57,19 +50,20 @@ public final class CoreProtectRuntime {
     private static final Logger FALLBACK_LOGGER = Logger.getLogger(CoreProtectRuntime.class.getName());
     private static final CoreProtectRuntime FALLBACK_RUNTIME = new CoreProtectRuntime(null, FALLBACK_LOGGER, true, true);
     private static final Object LEGACY_ROLLBACK_TOKEN = new Object();
-    private static final ThreadLocal<AutomaticRecoveryScope> AUTOMATIC_RECOVERY_SCOPE = new ThreadLocal<>();
     private static volatile CoreProtectRuntime activeRuntime;
 
     private final CoreProtect plugin;
     private final Logger logger;
     private final boolean syncLegacyGlobals;
     private final boolean fallbackRuntime;
+    private final DatabaseResources databaseResources;
+    private final ConsumerState consumerState;
 
     private final Object operationMonitor = new Object();
-    private final ReentrantLock reloadExecutionLock = new ReentrantLock();
-    private final AtomicBoolean reloadInProgress = new AtomicBoolean(false);
+    private final RuntimeReload reloads;
 
     private final OperationGate operationGate = new OperationGate();
+    private volatile RuntimeCommandState commandState = new RuntimeCommandState();
     private final CommandBusyState commandBusyState = new CommandBusyState();
     private final RuntimeFlags runtimeFlags = new RuntimeFlags();
     private final ShutdownCleanupState shutdownCleanupState = new ShutdownCleanupState();
@@ -83,7 +77,6 @@ public final class CoreProtectRuntime {
     private RetainedDatabaseLockTarget retainedDatabaseLockTarget;
     private boolean databaseReloadPaused;
     private volatile boolean databaseReloadRunning;
-    private volatile boolean reloadDatabaseCutoverStarted;
     private boolean databaseReloadBlockedForShutdown;
     private boolean operationPaused;
     private boolean maintenancePaused;
@@ -95,7 +88,6 @@ public final class CoreProtectRuntime {
 
     private volatile Object databaseHandle;
     private volatile ConfigHandler.ReloadSnapshot lastSnapshot;
-    private volatile ReloadBackend reloadBackend;
     private volatile Runnable shutdownCleanupAction;
 
     public CoreProtectRuntime() {
@@ -119,6 +111,9 @@ public final class CoreProtectRuntime {
         this.logger = logger != null ? logger : FALLBACK_LOGGER;
         this.syncLegacyGlobals = syncLegacyGlobals;
         this.fallbackRuntime = fallbackRuntime;
+        this.databaseResources = new DatabaseResources(syncLegacyGlobals, fallbackRuntime);
+        this.consumerState = new ConsumerState(this);
+        this.reloads = new RuntimeReload(this, this.logger, syncLegacyGlobals);
         if (fallbackRuntime) {
             this.enabled = true;
             this.shuttingDown = false;
@@ -136,7 +131,22 @@ public final class CoreProtectRuntime {
         }
     }
 
+    /** A draining writer must close its original resources even after another plugin instance is bound. */
+    private final class PersistenceWorker extends Thread {
+        PersistenceWorker(Runnable work, String name) { super(work, name); }
+        CoreProtectRuntime owner() { return CoreProtectRuntime.this; }
+    }
+
+    public Thread newPersistenceWorker(Runnable work, String name) {
+        return new PersistenceWorker(work, name);
+    }
+
     public static CoreProtectRuntime active() {
+        if (Thread.currentThread() instanceof PersistenceWorker worker) return worker.owner();
+        return installed();
+    }
+
+    public static CoreProtectRuntime installed() {
         CoreProtect instance = CoreProtect.getInstance();
         if (instance != null) {
             CoreProtectRuntime pluginRuntime = instance.getRuntime();
@@ -146,6 +156,10 @@ public final class CoreProtectRuntime {
         }
         CoreProtectRuntime bound = activeRuntime;
         return bound != null ? bound : FALLBACK_RUNTIME;
+    }
+
+    private boolean ownsLegacyGlobals() {
+        return syncLegacyGlobals && installed() == this;
     }
 
     public static CoreProtectRuntime fallback() {
@@ -273,6 +287,23 @@ public final class CoreProtectRuntime {
         return operationGate;
     }
 
+    public void closeDatabaseResources() {
+        databaseResources.close();
+        commandState.storageStatus().invalidate();
+    }
+
+    public ConsumerState consumerState() {
+        return consumerState;
+    }
+
+    public DatabaseResources databaseResources() {
+        return databaseResources;
+    }
+
+    public RuntimeCommandState commandState() {
+        return commandState;
+    }
+
     public CommandBusyState commandBusyState() {
         return commandBusyState;
     }
@@ -282,7 +313,7 @@ public final class CoreProtectRuntime {
     }
 
     public void setReloadBackend(ReloadBackend reloadBackend) {
-        this.reloadBackend = reloadBackend;
+        reloads.setBackend(reloadBackend);
     }
 
     public void setShutdownCleanupAction(Runnable shutdownCleanupAction) {
@@ -329,7 +360,7 @@ public final class CoreProtectRuntime {
 
     public boolean beginEnable() {
         synchronized (operationMonitor) {
-            if (!shutdownCleanupState.prepareForEnable(operationGate.hasActiveDatabaseOperation() || !reloadExecutionLockNotHeld())) {
+            if (!shutdownCleanupState.prepareForEnable(shutdownCleanupBlockedLocked())) {
                 return false;
             }
             shuttingDown = false;
@@ -355,10 +386,6 @@ public final class CoreProtectRuntime {
         }
     }
 
-    private boolean reloadExecutionLockNotHeld() {
-        return !reloadExecutionLock.isLocked();
-    }
-
     public void setInitialSnapshot(ConfigHandler.ReloadSnapshot snapshot) {
         synchronized (operationMonitor) {
             this.lastSnapshot = snapshot;
@@ -372,7 +399,7 @@ public final class CoreProtectRuntime {
             shuttingDown = false;
             operationGate.openAdmission();
             runtimeFlags.setServerRunning(true);
-            if (syncLegacyGlobals) {
+            if (ownsLegacyGlobals()) {
                 ConfigHandler.serverRunning = true;
             }
             if (lastSnapshot == null) {
@@ -387,12 +414,13 @@ public final class CoreProtectRuntime {
             enabled = false;
             shuttingDown = true;
             operationGate.closeAdmission();
+            commandState = new RuntimeCommandState();
             runtimeFlags.setServerRunning(false);
             runtimeFlags.setShutdownDrainRunning(false);
             closeDatabaseHandleQuietly();
             databaseHandle = null;
             retainedDatabaseLockTarget = null;
-            if (syncLegacyGlobals) {
+            if (ownsLegacyGlobals()) {
                 ConfigHandler.serverRunning = false;
                 ConfigHandler.shutdownDrainRunning = false;
             }
@@ -403,6 +431,7 @@ public final class CoreProtectRuntime {
 
     public void resetForTests() {
         synchronized (operationMonitor) {
+            commandState = new RuntimeCommandState();
             shutdownCleanupState.resetForTests();
             enabled = fallbackRuntime;
             everActivated = false;
@@ -470,6 +499,7 @@ public final class CoreProtectRuntime {
             return !plugin.isEnabled();
         }
         catch (RuntimeException ignored) {
+            // Ignore missing or unavailable Server instance in unit test environments
             return false;
         }
     }
@@ -512,7 +542,7 @@ public final class CoreProtectRuntime {
         if (activeClaim != null) {
             activeClaim.requestCancellation();
         }
-        if (syncLegacyGlobals) {
+        if (ownsLegacyGlobals()) {
             ConfigHandler.clearRollbackSessions();
         }
     }
@@ -592,9 +622,13 @@ public final class CoreProtectRuntime {
             if (action != null) {
                 action.run();
             }
+            else if (!skipLegacyShutdown && installed() != this) {
+                closeDatabaseHandleQuietly();
+                ShutdownService.closeRetired(this);
+            }
             else if (plugin != null && syncLegacyGlobals && !skipLegacyShutdown) {
                 ShutdownService.safeShutdown(plugin);
-                ErrorReporter.shutdownAndDrain(2_000L);
+                if (ownsLegacyGlobals()) ErrorReporter.shutdownAndDrain(2_000L);
             }
             else {
                 closeDatabaseHandleQuietly();
@@ -608,7 +642,7 @@ public final class CoreProtectRuntime {
                 retainedDatabaseLockTarget = null;
                 runtimeFlags.setServerRunning(false);
                 runtimeFlags.setShutdownDrainRunning(false);
-                if (syncLegacyGlobals) {
+                if (ownsLegacyGlobals()) {
                     ConfigHandler.serverRunning = false;
                     ConfigHandler.shutdownDrainRunning = false;
                 }
@@ -620,6 +654,7 @@ public final class CoreProtectRuntime {
                     Chat.console(Phrase.build(Phrase.DISABLE_SUCCESS, "HyperProtect v" + plugin.getDescription().getVersion()));
                 }
                 catch (RuntimeException ignored) {
+                    // Ignore missing plugin metadata during shutdown logging
                 }
             }
         }
@@ -638,7 +673,7 @@ public final class CoreProtectRuntime {
     }
 
     private boolean shutdownCleanupBlockedLocked() {
-        return operationGate.hasActiveDatabaseOperation() || reloadExecutionLock.isLocked();
+        return operationGate.hasActiveDatabaseOperation() || reloads.isExecuting();
     }
 
     private boolean shouldFinishDeferredShutdownLocked() {
@@ -650,7 +685,7 @@ public final class CoreProtectRuntime {
             if (deferredCleanupThread != null && deferredCleanupThread.isAlive()) {
                 return;
             }
-            Thread cleanupThread = new Thread(() -> runDeferredCleanup(() -> completeShutdownResourceCleanup(false)),
+            Thread cleanupThread = newPersistenceWorker(() -> runDeferredCleanup(() -> completeShutdownResourceCleanup(false)),
                     "HyperProtect-Shutdown-Cleanup");
             // Never use daemon threads for shutdown cleanup (M1-12 / M1-15a / M1-15b).
             cleanupThread.setDaemon(false);
@@ -717,28 +752,9 @@ public final class CoreProtectRuntime {
 
     public ClaimOutcome tryBeginRollbackOperation(String ownerKey, boolean requiresPersistence) {
         synchronized (operationMonitor) {
-            if (shuttingDown || operationGate.isAdmissionClosed() || operationGate.consumerCleanupPending) {
-                return new ClaimOutcome(null, OperationStartResult.INTERRUPTED);
-            }
-            if (requiresPersistence && isEffectivePersistenceHaltedLocked()) {
-                return new ClaimOutcome(null, OperationStartResult.PERSISTENCE_HALTED);
-            }
-            if (databaseReopenRequired || isEffectiveDatabaseReloadPausedLocked()
-                    || operationGate.activeMaintenanceKind == MaintenanceKind.RELOAD
-                    || operationGate.activeMaintenanceKind == MaintenanceKind.RECOVERY) {
-                return new ClaimOutcome(null, OperationStartResult.RELOAD_RUNNING);
-            }
-            if (isEffectivePurgeRunningLocked() || isBackgroundPurgeRunning()
-                    || operationGate.activeMaintenanceKind == MaintenanceKind.PURGE
-                    || operationGate.activeMaintenanceKind == MaintenanceKind.BACKGROUND_PURGE) {
-                return new ClaimOutcome(null, OperationStartResult.PURGE_RUNNING);
-            }
-            if (operationGate.maintenanceClaimed || operationGate.isMaintenanceDrainingLocked()) {
-                return new ClaimOutcome(null, OperationStartResult.RELOAD_RUNNING);
-            }
-            if (operationGate.activeRollbackOperations > 0 || operationGate.pendingRollbackPublications > 0
-                    || (syncLegacyGlobals && !ConfigHandler.activeRollbacks.isEmpty())) {
-                return new ClaimOutcome(null, OperationStartResult.ROLLBACK_RUNNING);
+            OperationStartResult rejection = rollbackContentionLocked(requiresPersistence);
+            if (rejection != null) {
+                return new ClaimOutcome(null, rejection);
             }
 
             OperationClaim claim = new OperationClaim(OperationKind.ROLLBACK, null, ownerKey);
@@ -747,11 +763,57 @@ public final class CoreProtectRuntime {
                 operationGate.activeRollbackOwners.add(ownerKey);
                 operationGate.activeRollbackOwnerTokens.put(ownerKey, claim);
                 if (syncLegacyGlobals) {
-                    ConfigHandler.activeRollbacks.put(ownerKey, true);
+                    consumerState.markRollback(ownerKey);
                 }
             }
             return new ClaimOutcome(claim, OperationStartResult.STARTED);
         }
+    }
+
+    private OperationStartResult rollbackContentionLocked(boolean requiresPersistence) {
+        if (shuttingDown || operationGate.isAdmissionClosed() || operationGate.consumerCleanupPending) {
+            return OperationStartResult.INTERRUPTED;
+        }
+        if (requiresPersistence && isEffectivePersistenceHaltedLocked()) {
+            return OperationStartResult.PERSISTENCE_HALTED;
+        }
+        if (isRollbackBlockedByReloadLocked()) {
+            return OperationStartResult.RELOAD_RUNNING;
+        }
+        if (isRollbackBlockedByPurgeLocked()) {
+            return OperationStartResult.PURGE_RUNNING;
+        }
+        if (operationGate.maintenanceClaimed || operationGate.isMaintenanceDrainingLocked()) {
+            return OperationStartResult.RELOAD_RUNNING;
+        }
+        if (hasActiveRollbackOrPublicationLocked()) {
+            return OperationStartResult.ROLLBACK_RUNNING;
+        }
+        return null;
+    }
+
+    private boolean isRollbackBlockedByReloadLocked() {
+        return databaseReopenRequired
+                || isEffectiveDatabaseReloadPausedLocked()
+                || isReloadOrRecoveryKind(operationGate.activeMaintenanceKind);
+    }
+
+    private boolean isRollbackBlockedByPurgeLocked() {
+        MaintenanceKind activeKind = operationGate.activeMaintenanceKind;
+        return isEffectivePurgeRunningLocked()
+                || isBackgroundPurgeRunning()
+                || activeKind == MaintenanceKind.PURGE
+                || activeKind == MaintenanceKind.BACKGROUND_PURGE;
+    }
+
+    private static boolean isReloadOrRecoveryKind(MaintenanceKind kind) {
+        return kind == MaintenanceKind.RELOAD || kind == MaintenanceKind.RECOVERY;
+    }
+
+    private boolean hasActiveRollbackOrPublicationLocked() {
+        return operationGate.activeRollbackOperations > 0
+                || operationGate.pendingRollbackPublications > 0
+                || (syncLegacyGlobals && !consumerState.activeRollbacks().isEmpty());
     }
 
     public ClaimOutcome tryBeginMaintenanceOperation(MaintenanceKind kind, boolean allowActiveRollbacks) {
@@ -790,33 +852,7 @@ public final class CoreProtectRuntime {
                     }
                 }
 
-                OperationClaim claim = new OperationClaim(OperationKind.MAINTENANCE, kind, null);
-                operationGate.maintenanceClaimed = true;
-                operationGate.activeMaintenanceKind = kind;
-                activeMaintenanceOperation = claim;
-                if (kind == MaintenanceKind.RELOAD || kind == MaintenanceKind.RECOVERY) {
-                    databaseReloadRunning = true;
-                    databaseReloadPaused = true;
-                }
-                else if (kind == MaintenanceKind.PURGE) {
-                    commandBusyState.setPurgeRunning(true);
-                    if (syncLegacyGlobals) {
-                        ConfigHandler.purgeRunning = true;
-                    }
-                }
-                else if (kind == MaintenanceKind.MIGRATION) {
-                    commandBusyState.setMigrationRunning(true);
-                    if (syncLegacyGlobals) {
-                        ConfigHandler.migrationRunning = true;
-                    }
-                }
-                else if (kind == MaintenanceKind.CONVERTER) {
-                    commandBusyState.setConverterRunning(true);
-                    if (syncLegacyGlobals) {
-                        ConfigHandler.converterRunning = true;
-                    }
-                }
-                operationMonitor.notifyAll();
+                OperationClaim claim = activateMaintenanceClaimLocked(kind);
                 return new ClaimOutcome(claim, OperationStartResult.STARTED);
             }
             finally {
@@ -830,8 +866,64 @@ public final class CoreProtectRuntime {
         }
     }
 
+    private OperationClaim activateMaintenanceClaimLocked(MaintenanceKind kind) {
+        OperationClaim claim = new OperationClaim(OperationKind.MAINTENANCE, kind, null);
+        operationGate.maintenanceClaimed = true;
+        operationGate.activeMaintenanceKind = kind;
+        activeMaintenanceOperation = claim;
+        setMaintenanceKindRunningLocked(kind, true);
+        operationMonitor.notifyAll();
+        return claim;
+    }
+
+    private void setMaintenanceKindRunningLocked(MaintenanceKind kind, boolean running) {
+        if (isReloadOrRecoveryKind(kind)) {
+            databaseReloadRunning = running;
+            if (running || !databaseReopenRequired) {
+                databaseReloadPaused = running;
+            }
+        }
+        else if (kind == MaintenanceKind.PURGE) {
+            setPurgeBusyLocked(running);
+        }
+        else if (kind == MaintenanceKind.MIGRATION) {
+            setMigrationBusyLocked(running);
+        }
+        else if (kind == MaintenanceKind.CONVERTER) {
+            setConverterBusyLocked(running);
+        }
+    }
+
+    private void setPurgeBusyLocked(boolean running) {
+        commandBusyState.setPurgeRunning(running);
+        if (ownsLegacyGlobals()) {
+            ConfigHandler.purgeRunning = running;
+        }
+    }
+
+    private void setMigrationBusyLocked(boolean running) {
+        commandBusyState.setMigrationRunning(running);
+        if (ownsLegacyGlobals()) {
+            ConfigHandler.migrationRunning = running;
+        }
+    }
+
+    private void setConverterBusyLocked(boolean running) {
+        commandBusyState.setConverterRunning(running);
+        if (ownsLegacyGlobals()) {
+            ConfigHandler.converterRunning = running;
+        }
+    }
+
+    private boolean isShutdownOrUnavailableForMaintenanceLocked() {
+        return shuttingDown
+                || operationGate.isAdmissionClosed()
+                || databaseReloadBlockedForShutdown
+                || operationGate.consumerCleanupPending;
+    }
+
     private OperationStartResult maintenanceContentionLocked(MaintenanceKind kind, boolean allowActiveRollbacks) {
-        if (shuttingDown || operationGate.isAdmissionClosed() || databaseReloadBlockedForShutdown || operationGate.consumerCleanupPending) {
+        if (isShutdownOrUnavailableForMaintenanceLocked()) {
             return OperationStartResult.INTERRUPTED;
         }
         if (isEffectivePersistenceHaltedLocked()) {
@@ -846,13 +938,10 @@ public final class CoreProtectRuntime {
         if (isEffectivePurgeRunningLocked() || isBackgroundPurgeRunning()) {
             return OperationStartResult.PURGE_RUNNING;
         }
-        if (kind != MaintenanceKind.RELOAD && kind != MaintenanceKind.RECOVERY
-                && (databaseReopenRequired || isEffectiveDatabaseReloadPausedLocked())) {
+        if (!isReloadOrRecoveryKind(kind) && (databaseReopenRequired || isEffectiveDatabaseReloadPausedLocked())) {
             return OperationStartResult.RELOAD_RUNNING;
         }
-        if (!allowActiveRollbacks && (operationGate.activeRollbackOperations > 0
-                || operationGate.pendingRollbackPublications > 0
-                || (syncLegacyGlobals && !ConfigHandler.activeRollbacks.isEmpty()))) {
+        if (!allowActiveRollbacks && hasActiveRollbackOrPublicationLocked()) {
             return OperationStartResult.ROLLBACK_RUNNING;
         }
         return null;
@@ -875,7 +964,7 @@ public final class CoreProtectRuntime {
                     operationGate.activeRollbackOperations--;
                 }
                 if (syncLegacyGlobals) {
-                    ConfigHandler.activeRollbacks.remove(ownerKey);
+                    consumerState.clearRollback(ownerKey);
                 }
                 finishDeferred = shouldFinishDeferredShutdownLocked();
                 operationMonitor.notifyAll();
@@ -915,14 +1004,11 @@ public final class CoreProtectRuntime {
 
     public boolean trySetManualPause(boolean paused) {
         synchronized (operationMonitor) {
-            if (databaseReopenRequired || isEffectiveDatabaseReloadPausedLocked() || isEffectivePersistenceHaltedLocked()
-                    || commandBusyState.isConverterRunning() || commandBusyState.isMigrationRunning() || isEffectivePurgeRunningLocked()
-                    || isBackgroundPurgeRunning()
-                    || (syncLegacyGlobals && (ConfigHandler.converterRunning || ConfigHandler.migrationRunning))) {
+            if (isConsumerPauseBlockedByMaintenanceLocked()) {
                 return false;
             }
             manualPause = paused;
-            if (syncLegacyGlobals) {
+            if (ownsLegacyGlobals()) {
                 ConfigHandler.pauseConsumer = paused;
             }
             return true;
@@ -934,10 +1020,7 @@ public final class CoreProtectRuntime {
             if (shuttingDown || operationGate.isAdmissionClosed() || !enabled) {
                 return ConsumerPauseResult.UNAVAILABLE;
             }
-            if (databaseReopenRequired || isEffectiveDatabaseReloadPausedLocked() || isEffectivePersistenceHaltedLocked()
-                    || commandBusyState.isConverterRunning() || commandBusyState.isMigrationRunning() || isEffectivePurgeRunningLocked()
-                    || isBackgroundPurgeRunning()
-                    || (syncLegacyGlobals && (ConfigHandler.converterRunning || ConfigHandler.migrationRunning))) {
+            if (isConsumerPauseBlockedByMaintenanceLocked()) {
                 return ConsumerPauseResult.BUSY;
             }
             boolean current = syncLegacyGlobals ? ConfigHandler.pauseConsumer : manualPause;
@@ -945,18 +1028,32 @@ public final class CoreProtectRuntime {
                 return ConsumerPauseResult.UNCHANGED;
             }
             manualPause = paused;
-            if (syncLegacyGlobals) {
+            if (ownsLegacyGlobals()) {
                 ConfigHandler.pauseConsumer = paused;
             }
             return ConsumerPauseResult.CHANGED;
         }
     }
 
+    private boolean isConsumerPauseBlockedByMaintenanceLocked() {
+        if (databaseReopenRequired || isEffectiveDatabaseReloadPausedLocked() || isEffectivePersistenceHaltedLocked()) {
+            return true;
+        }
+        return isUpgradeTaskRunning() || isEffectivePurgeRunningLocked() || isBackgroundPurgeRunning();
+    }
+
+    boolean isUpgradeTaskRunning() {
+        if (commandBusyState.isConverterRunning() || commandBusyState.isMigrationRunning()) {
+            return true;
+        }
+        return syncLegacyGlobals && (ConfigHandler.converterRunning || ConfigHandler.migrationRunning);
+    }
+
     public void haltPersistence() {
         synchronized (operationMonitor) {
             persistenceHalted = true;
             runtimeFlags.setDatabaseReachable(false);
-            if (syncLegacyGlobals) {
+            if (ownsLegacyGlobals()) {
                 ConfigHandler.databaseReachable = false;
             }
             operationMonitor.notifyAll();
@@ -1111,14 +1208,13 @@ public final class CoreProtectRuntime {
     }
 
     private OperationStartResult legacyPurgeContentionLocked() {
-        if (shuttingDown || operationGate.isAdmissionClosed() || databaseReloadBlockedForShutdown || operationGate.consumerCleanupPending) {
+        if (isShutdownOrUnavailableForMaintenanceLocked()) {
             return OperationStartResult.INTERRUPTED;
         }
         if (isEffectivePersistenceHaltedLocked()) {
             return OperationStartResult.PERSISTENCE_HALTED;
         }
-        if (databaseReopenRequired || commandBusyState.isConverterRunning() || commandBusyState.isMigrationRunning()
-                || (syncLegacyGlobals && (ConfigHandler.converterRunning || ConfigHandler.migrationRunning))) {
+        if (databaseReopenRequired || isUpgradeTaskRunning()) {
             return OperationStartResult.RELOAD_RUNNING;
         }
         if (operationGate.maintenanceClaimed) {
@@ -1208,17 +1304,15 @@ public final class CoreProtectRuntime {
     }
 
     public void markReloadDatabaseCutover() {
-        reloadDatabaseCutoverStarted = true;
+        reloads.markCutover();
     }
 
     public static boolean isAutomaticRecoveryInitializationActive() {
-        AutomaticRecoveryScope scope = AUTOMATIC_RECOVERY_SCOPE.get();
-        return scope != null && scope.active;
+        return active().reloads.recovering();
     }
 
     public static ConfigHandler.ReloadSnapshot automaticRecoverySnapshot() {
-        AutomaticRecoveryScope scope = AUTOMATIC_RECOVERY_SCOPE.get();
-        return scope != null ? scope.snapshot : null;
+        return active().reloads.recoverySnapshot();
     }
 
     public boolean isLegacyShutdownSignalDone() {
@@ -1314,14 +1408,14 @@ public final class CoreProtectRuntime {
         if (retainedTarget != null) {
             retainedDatabaseLockTarget = retainedTarget;
         }
-        if (syncLegacyGlobals) {
+        if (ownsLegacyGlobals()) {
             ConfigHandler.databaseReachable = false;
         }
         operationMonitor.notifyAll();
     }
 
     private void clearRollbackSessionsIfSyncLegacy() {
-        if (syncLegacyGlobals) {
+        if (ownsLegacyGlobals()) {
             ConfigHandler.clearRollbackSessions();
         }
     }
@@ -1379,84 +1473,55 @@ public final class CoreProtectRuntime {
     }
 
     public boolean isDatabaseReloadRunning() {
-        return reloadInProgress.get() || databaseReloadRunning;
+        return reloads.inProgress() || databaseReloadRunning;
     }
 
     public CompletableFuture<ReloadOutcome> reloadAsync() {
-        if (!reloadInProgress.compareAndSet(false, true)) {
-            return CompletableFuture.completedFuture(ReloadOutcome.busy(Phrase.RELOAD_IN_PROGRESS));
-        }
-        return CompletableFuture.supplyAsync(() -> {
-            try {
-                return executeReload(false, false, null);
-            }
-            finally {
-                reloadInProgress.set(false);
-            }
-        });
+        return reloads.reloadAsync();
     }
 
     public CompletableFuture<RecoveryReloadResult> reloadAfterDatabaseFailureAsync() {
-        synchronized (operationMonitor) {
-            if (shuttingDown || !enabled || operationGate.isAdmissionClosed() || databaseReloadBlockedForShutdown) {
-                return CompletableFuture.failedFuture(new CancellationException("Database recovery was cancelled during shutdown."));
-            }
-            if (isEffectivePersistenceHaltedLocked()) {
-                return CompletableFuture.failedFuture(new CancellationException("Database persistence is halted."));
-            }
-        }
-        if (!reloadInProgress.compareAndSet(false, true)) {
-            synchronized (operationMonitor) {
-                if (shuttingDown || !enabled || operationGate.isAdmissionClosed() || databaseReloadBlockedForShutdown) {
-                    return CompletableFuture.failedFuture(new CancellationException("Database recovery was cancelled during shutdown."));
-                }
-                if (isEffectivePersistenceHaltedLocked()) {
-                    return CompletableFuture.failedFuture(new CancellationException("Database persistence is halted."));
-                }
-            }
-            return CompletableFuture.completedFuture(RecoveryReloadResult.BUSY);
-        }
-        return CompletableFuture.supplyAsync(() -> {
-            try {
-                ReloadOutcome outcome = executeReload(true, true, null);
-                if (outcome.result() == ReloadResult.SUCCESS) {
-                    return RecoveryReloadResult.SUCCESS;
-                }
-                if (outcome.result() == ReloadResult.BUSY) {
-                    return RecoveryReloadResult.BUSY;
-                }
-                if (outcome.failure() != null) {
-                    throw new CompletionException(outcome.failure());
-                }
-                return RecoveryReloadResult.FAILED;
-            }
-            finally {
-                reloadInProgress.set(false);
-            }
-        });
+        return reloads.recoverAsync();
     }
 
     public ReloadOutcome reloadSync(boolean automaticRecovery, boolean allowAlreadyPaused) {
-        if (!reloadInProgress.compareAndSet(false, true)) {
-            return ReloadOutcome.busy(Phrase.RELOAD_IN_PROGRESS);
-        }
-        try {
-            return executeReload(automaticRecovery, allowAlreadyPaused, null);
-        }
-        finally {
-            reloadInProgress.set(false);
+        return reloads.reloadSync(automaticRecovery);
+    }
+
+    public boolean performLegacyReload(CommandSender sender) throws InterruptedException {
+        return performLegacyReload(sender, null);
+    }
+
+    public boolean performLegacyReload(CommandSender sender, Runnable beforeCompletionOutput) throws InterruptedException {
+        return reloads.performCommand(sender, beforeCompletionOutput);
+    }
+
+    RuntimeReload.Target reloadTarget() {
+        synchronized (operationMonitor) {
+            if (shuttingDown || !enabled) return null;
+            ConfigHandler.ReloadSnapshot previous = lastSnapshot != null ? lastSnapshot : captureCurrentSnapshotSafe();
+            return new RuntimeReload.Target(previous, databaseReopenRequired, databaseFenceGeneration);
         }
     }
 
-    private boolean abortLegacyReloadIfShuttingDown(OperationClaim claim) {
+    CancellationException checkRecoveryCancellation() {
+        synchronized (operationMonitor) {
+            if (shuttingDown || !enabled || operationGate.isAdmissionClosed() || databaseReloadBlockedForShutdown) {
+                return new CancellationException("Database recovery was cancelled during shutdown.");
+            }
+            if (isEffectivePersistenceHaltedLocked()) {
+                return new CancellationException("Database persistence is halted.");
+            }
+            return null;
+        }
+    }
+
+    boolean abortLegacyReloadIfShuttingDown(OperationClaim claim) {
         boolean aborted;
         synchronized (operationMonitor) {
-            aborted = shuttingDown || operationGate.isAdmissionClosed() || databaseReloadBlockedForShutdown
-                    || (claim != null && claim.isCancellationRequested());
+            aborted = legacyReloadStoppedLocked(claim);
             if (aborted) {
-                this.databaseHandle = null;
-                this.retainedDatabaseLockTarget = null;
-                applyDatabaseReopenFenceLocked(null);
+                discardLegacyHandleLocked();
             }
         }
         if (aborted) {
@@ -1466,7 +1531,7 @@ public final class CoreProtectRuntime {
         return aborted;
     }
 
-    private boolean shouldResumePersistenceOnPreInitFailure(boolean resumePersistenceAfterCancellation) {
+    boolean shouldResumePersistenceOnPreInitFailure(boolean resumePersistenceAfterCancellation) {
         synchronized (operationMonitor) {
             if (isEffectivePersistenceHaltedLocked() || databaseReopenRequired) {
                 return false;
@@ -1475,721 +1540,302 @@ public final class CoreProtectRuntime {
         }
     }
 
-    public boolean performLegacyReload(CommandSender sender) throws InterruptedException {
-        return performLegacyReload(sender, null);
-    }
-
-    public boolean performLegacyReload(CommandSender sender, Runnable beforeCompletionOutput) throws InterruptedException {
-        Util.SenderConnection connection = Util.captureSenderConnection(sender);
-        if (commandBusyState.isConverterRunning() || commandBusyState.isMigrationRunning()
-                || (syncLegacyGlobals && (ConfigHandler.converterRunning || ConfigHandler.migrationRunning))) {
-            sendConnectedMessage(connection, sender, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.UPGRADE_IN_PROGRESS));
-            return false;
-        }
-        final boolean reopenRequiredBeforeStart;
+    boolean commitLegacyReloadSnapshot(OperationClaim claim, ConfigHandler.ReloadSnapshot snapshot) {
         synchronized (operationMonitor) {
-            reopenRequiredBeforeStart = databaseReopenRequired;
-        }
-        final boolean resumePersistenceAfterCancellation = !Consumer.isDatabaseReloadPaused() && !reopenRequiredBeforeStart;
-        boolean resumePersistence = resumePersistenceAfterCancellation;
-        boolean endedReload = false;
-        OperationStartResult startResult = Consumer.beginDatabaseReload();
-        if (startResult != OperationStartResult.STARTED) {
-            Phrase phrase = mapStartResultPhrase(startResult);
-            sendConnectedMessage(connection, sender, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(phrase));
-            return false;
-        }
-        long deadline = System.nanoTime() + DEFAULT_CONNECTION_DRAIN_TIMEOUT_MILLIS * 1_000_000L;
-        reloadExecutionLock.lock();
-        try {
-            sendConnectedMessage(connection, sender, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.RELOAD_STARTED));
-            if (!awaitDatabaseReadDrain(remainingMillis(deadline))) {
-                resumePersistence = shouldResumePersistenceOnPreInitFailure(resumePersistenceAfterCancellation);
-                sendConnectedMessage(connection, sender, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.RELOAD_FAILED));
-                return false;
-            }
-            if (!Consumer.lockDatabaseReload(DEFAULT_CONNECTION_DRAIN_TIMEOUT_MILLIS)) {
-                resumePersistence = shouldResumePersistenceOnPreInitFailure(resumePersistenceAfterCancellation);
-                sendConnectedMessage(connection, sender, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.RELOAD_FAILED));
-                return false;
-            }
-            if (!Database.awaitConnectionDrain(remainingMillis(deadline))) {
-                resumePersistence = shouldResumePersistenceOnPreInitFailure(resumePersistenceAfterCancellation);
-                sendConnectedMessage(connection, sender, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.RELOAD_FAILED));
-                return false;
-            }
-            resumePersistence = false;
-            reloadDatabaseCutoverStarted = false;
-            ConfigHandler.ReloadSnapshot previousSnapshot = ConfigHandler.captureReloadSnapshot();
-            boolean initialized;
-            try {
-                initialized = ConfigHandler.performInitialization(false);
-            }
-            catch (CancellationException e) {
-                boolean abortFence;
-                synchronized (operationMonitor) {
-                    boolean cutoverOrUnsafe = databaseReopenRequired || reloadDatabaseCutoverStarted;
-                    abortFence = cutoverOrUnsafe
-                            && (shuttingDown || operationGate.isAdmissionClosed() || databaseReloadBlockedForShutdown
-                                    || databaseReopenRequired);
-                    if (abortFence) {
-                        this.databaseHandle = null;
-                        this.retainedDatabaseLockTarget = null;
-                        applyDatabaseReopenFenceLocked(null);
-                    }
-                }
-                if (abortFence) {
-                    clearRollbackSessionsIfSyncLegacy();
-                    Database.closeConnection();
-                    resumePersistence = false;
-                }
-                else {
-                    resumePersistence = resumePersistenceAfterCancellation;
-                }
-                sendConnectedMessage(connection, sender, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.RELOAD_FAILED));
-                return false;
-            }
-            if (!initialized) {
-                synchronized (operationMonitor) {
-                    this.databaseHandle = null;
-                    this.retainedDatabaseLockTarget = null;
-                    applyDatabaseReopenFenceLocked(null);
-                }
-                clearRollbackSessionsIfSyncLegacy();
-                Database.closeConnection();
-                sendConnectedMessage(connection, sender, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.RELOAD_FAILED));
-                return false;
-            }
-            if (abortLegacyReloadIfShuttingDown(null)) {
-                sendConnectedMessage(connection, sender, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.RELOAD_FAILED));
-                return false;
-            }
-            ConfigHandler.ReloadSnapshot nextSnapshot = ConfigHandler.captureReloadSnapshot();
-            List<String> notes = ConfigHandler.configNotes(previousSnapshot, nextSnapshot);
-            boolean abortedForShutdown = false;
-            synchronized (operationMonitor) {
-                if (shuttingDown || operationGate.isAdmissionClosed() || databaseReloadBlockedForShutdown) {
-                    this.databaseHandle = null;
-                    this.retainedDatabaseLockTarget = null;
-                    applyDatabaseReopenFenceLocked(null);
-                    abortedForShutdown = true;
-                }
-                else {
-                    lastSnapshot = nextSnapshot;
+            // A command can reopen a fenced database. A normal claimed reload cannot lift a newer fence.
+            boolean aborted = legacyReloadStoppedLocked(claim) || (claim != null && databaseReopenRequired);
+            if (!aborted) {
+                lastSnapshot = snapshot;
+                if (claim == null) {
                     databaseReopenRequired = false;
                     retainedDatabaseLockTarget = null;
-                    runtimeFlags.setDatabaseReachable(true);
-                    if (syncLegacyGlobals) {
-                        ConfigHandler.databaseReachable = true;
-                    }
                 }
+                else {
+                    databaseReloadPaused = false;
+                }
+                runtimeFlags.setDatabaseReachable(true);
+                if (ownsLegacyGlobals()) ConfigHandler.databaseReachable = true;
+                return true;
             }
-            if (abortedForShutdown) {
-                clearRollbackSessionsIfSyncLegacy();
-                Database.closeConnection();
-                sendConnectedMessage(connection, sender, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.RELOAD_FAILED));
-                return false;
+            discardLegacyHandleLocked();
+        }
+        clearRollbackSessionsIfSyncLegacy();
+        Database.closeConnection();
+        return false;
+    }
+
+    boolean canStartBackgroundNetwork() {
+        synchronized (operationMonitor) {
+            return !legacyReloadStoppedLocked(null);
+        }
+    }
+
+    void onLegacyReloadReleased() {
+        boolean scheduleDeferred;
+        synchronized (operationMonitor) {
+            scheduleDeferred = shouldFinishDeferredShutdownLocked();
+            operationMonitor.notifyAll();
+        }
+        if (scheduleDeferred) {
+            scheduleDeferredShutdownCleanup();
+        }
+    }
+
+    private void discardLegacyHandleLocked() {
+        databaseHandle = null;
+        retainedDatabaseLockTarget = null;
+        applyDatabaseReopenFenceLocked(null);
+    }
+
+    void fenceAndCloseLegacyDatabase() {
+        synchronized (operationMonitor) {
+            discardLegacyHandleLocked();
+        }
+        clearRollbackSessionsIfSyncLegacy();
+        Database.closeConnection();
+    }
+
+    boolean fenceLegacyReloadOnCancellation(boolean initAttempted, OperationClaim claim) {
+        boolean abortFence;
+        synchronized (operationMonitor) {
+            abortFence = initAttempted && (databaseReopenRequired || (reloads.cutoverStarted() && legacyReloadStoppedLocked(claim)));
+            if (abortFence) {
+                discardLegacyHandleLocked();
             }
-            if (syncLegacyGlobals) {
-                ConfigHandler.clearLookupSessions();
-                ConfigHandler.clearRollbackSessions();
+        }
+        if (abortFence) {
+            clearRollbackSessionsIfSyncLegacy();
+            Database.closeConnection();
+        }
+        return abortFence;
+    }
+
+    private boolean legacyReloadStoppedLocked(OperationClaim claim) {
+        return shuttingDown || operationGate.isAdmissionClosed() || databaseReloadBlockedForShutdown
+                || (claim != null && claim.isCancellationRequested());
+    }
+
+    // BackendReload performs slow I/O outside operationMonitor. These methods own the commit/fence checks.
+    boolean commitBackendReloadHandle(
+            OperationClaim claim,
+            Object previousHandle,
+            Object replacementHandle,
+            boolean previousDatabaseClosed,
+            ConfigHandler.ReloadSnapshot candidateSnapshot) {
+        Object preCommitAbortHandle = null;
+        boolean abortedPreCommit = false;
+        synchronized (operationMonitor) {
+            if (isBackendReloadAbortedLocked(claim)) {
+                if (shouldCloseBackendReplacementOnAbort(previousHandle, replacementHandle, previousDatabaseClosed)) {
+                    preCommitAbortHandle = replacementHandle;
+                    this.databaseHandle = null;
+                }
+                this.retainedDatabaseLockTarget = null;
+                applyDatabaseReopenFenceLocked(null);
+                abortedPreCommit = true;
             }
-            EntitySpawnTracking.invalidateDatabaseVerification();
-            NetworkHandler.stopThreads(2_000L);
-            if (abortLegacyReloadIfShuttingDown(null)) {
-                sendConnectedMessage(connection, sender, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.RELOAD_FAILED));
-                return false;
+            else {
+                this.databaseHandle = replacementHandle;
+                this.lastSnapshot = candidateSnapshot;
+                this.runtimeFlags.setDatabaseReachable(true);
             }
-            Consumer.notifyConfigReloaded();
-            if (abortLegacyReloadIfShuttingDown(null)) {
-                sendConnectedMessage(connection, sender, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.RELOAD_FAILED));
-                return false;
+        }
+        if (abortedPreCommit) {
+            clearRollbackSessionsIfSyncLegacy();
+            closeHandleQuietly(preCommitAbortHandle);
+            return false;
+        }
+        return true;
+    }
+
+    boolean verifyBackendReloadNotAbortedAfterApply(
+            OperationClaim claim,
+            Object previousHandle,
+            Object replacementHandle,
+            boolean previousDatabaseClosed) {
+        Object postApplyAbortHandle = null;
+        boolean abortedAfterApply = false;
+        synchronized (operationMonitor) {
+            if (isBackendReloadAbortedLocked(claim)) {
+                if (shouldCloseBackendReplacementOnAbort(previousHandle, replacementHandle, previousDatabaseClosed)) {
+                    postApplyAbortHandle = replacementHandle;
+                }
+                this.databaseHandle = null;
+                this.retainedDatabaseLockTarget = null;
+                applyDatabaseReopenFenceLocked(null);
+                abortedAfterApply = true;
             }
-            if (abortLegacyReloadIfShuttingDown(null)) {
-                sendConnectedMessage(connection, sender, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.RELOAD_FAILED));
-                return false;
-            }
-            resumePersistence = true;
-            Consumer.endDatabaseReload(true);
-            endedReload = true;
-            Database.scheduleDeferredIndexMaintenance();
-            if (beforeCompletionOutput != null) {
-                beforeCompletionOutput.run();
-            }
-            sendConnectedMessage(connection, sender, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.RELOAD_SUCCESS));
-            for (String note : notes) {
-                sendConnectedMessage(connection, sender, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + note);
-            }
-            boolean canStartBackgroundNetwork;
+        }
+        if (abortedAfterApply) {
+            clearRollbackSessionsIfSyncLegacy();
+            closeHandleQuietly(postApplyAbortHandle);
+            return false;
+        }
+        return true;
+    }
+
+    private boolean isBackendReloadAbortedLocked(OperationClaim claim) {
+        return shuttingDown || operationGate.isAdmissionClosed() || claim.isCancellationRequested();
+    }
+
+    private static boolean shouldCloseBackendReplacementOnAbort(
+            Object previousHandle,
+            Object replacementHandle,
+            boolean previousDatabaseClosed) {
+        return replacementHandle != null && (replacementHandle != previousHandle || !previousDatabaseClosed);
+    }
+
+    void clearLegacySessionsAfterBackendReload() {
+        if (ownsLegacyGlobals()) {
+            ConfigHandler.clearLookupSessions();
+            ConfigHandler.clearRollbackSessions();
+            Consumer.clearDatabaseReloadPause();
+        }
+    }
+
+    void handleBackendReloadFailure(Object previousHandle, Object replacementHandle, boolean previousDatabaseClosed) {
+        if (replacementHandle != null && replacementHandle != previousHandle) {
+            closeHandleQuietly(replacementHandle);
+        }
+        if (previousDatabaseClosed) {
             synchronized (operationMonitor) {
-                canStartBackgroundNetwork = !shuttingDown && !operationGate.isAdmissionClosed() && !databaseReloadBlockedForShutdown;
+                this.databaseHandle = null;
+                this.retainedDatabaseLockTarget = null;
+                applyDatabaseReopenFenceLocked(null);
             }
-            if (canStartBackgroundNetwork) {
-                UpdateCheckService.configure(Config.getGlobal().CHECK_UPDATES, VersionUtils.getPluginVersion());
-                NetworkHandler.startThread(new NetworkHandler(false, Config.getGlobal().CHECK_UPDATES));
+            clearRollbackSessionsIfSyncLegacy();
+        }
+    }
+
+    boolean commitBackendReopenAndReleaseFence(
+            OperationClaim claim,
+            Object replacementHandle,
+            ConfigHandler.ReloadSnapshot candidateSnapshot,
+            long expectedFenceGeneration) {
+        boolean fenceApplied = false;
+        boolean fenceReleased;
+        synchronized (operationMonitor) {
+            if (isBackendReloadAbortedLocked(claim)) {
+                this.databaseHandle = null;
+                this.retainedDatabaseLockTarget = null;
+                applyDatabaseReopenFenceLocked(null);
+                fenceApplied = true;
+                fenceReleased = false;
             }
+            else if (!canReleaseDatabaseFence(databaseReopenRequired, expectedFenceGeneration, databaseFenceGeneration)) {
+                this.databaseHandle = null;
+                this.retainedDatabaseLockTarget = null;
+                fenceReleased = false;
+            }
+            else {
+                this.databaseHandle = replacementHandle;
+                this.lastSnapshot = candidateSnapshot;
+                this.databaseReopenRequired = false;
+                this.databaseReloadPaused = false;
+                this.retainedDatabaseLockTarget = null;
+                this.runtimeFlags.setDatabaseReachable(true);
+                if (ownsLegacyGlobals()) {
+                    ConfigHandler.databaseReachable = true;
+                }
+                fenceReleased = true;
+            }
+        }
+        if (!fenceReleased) {
+            if (fenceApplied) {
+                clearRollbackSessionsIfSyncLegacy();
+            }
+            closeHandleQuietly(replacementHandle);
+            return false;
+        }
+        return true;
+    }
+
+    boolean abortBackendReopenIfCancelledAfterApply(OperationClaim claim, Object replacementHandle) {
+        boolean abortedAfterApply = false;
+        synchronized (operationMonitor) {
+            if (isBackendReloadAbortedLocked(claim)) {
+                this.databaseHandle = null;
+                this.retainedDatabaseLockTarget = null;
+                applyDatabaseReopenFenceLocked(null);
+                abortedAfterApply = true;
+            }
+        }
+        if (abortedAfterApply) {
+            clearRollbackSessionsIfSyncLegacy();
+            closeHandleQuietly(replacementHandle);
             return true;
         }
-        finally {
-            try {
-                if (!endedReload) {
-                    Consumer.endDatabaseReload(resumePersistence);
-                }
-            }
-            finally {
-                reloadExecutionLock.unlock();
-                boolean scheduleDeferred;
-                synchronized (operationMonitor) {
-                    scheduleDeferred = shouldFinishDeferredShutdownLocked();
-                    operationMonitor.notifyAll();
-                }
-                if (scheduleDeferred) {
-                    scheduleDeferredShutdownCleanup();
-                }
-            }
-        }
+        return false;
     }
 
-    private static void sendConnectedMessage(Util.SenderConnection connection, CommandSender sender, String message) {
-        connection.runIfConnected(() -> Chat.sendMessage(sender, message));
-    }
-
-    private ReloadOutcome executeReload(boolean automaticRecovery, boolean allowAlreadyPaused, CommandSender sender) {
-        MaintenanceKind kind = automaticRecovery ? MaintenanceKind.RECOVERY : MaintenanceKind.RELOAD;
-        ClaimOutcome claimOutcome = awaitBeginMaintenanceOperation(kind, DEFAULT_CONNECTION_DRAIN_TIMEOUT_MILLIS, automaticRecovery);
-        if (!claimOutcome.isStarted()) {
-            OperationStartResult startResult = claimOutcome.result();
-            if (startResult == OperationStartResult.PERSISTENCE_HALTED) {
-                return ReloadOutcome.failure(Phrase.DATABASE_PERSISTENCE_HALTED,
-                        new CancellationException("Database persistence is halted."));
-            }
-            if (startResult == OperationStartResult.INTERRUPTED) {
-                return ReloadOutcome.failure(Phrase.RELOAD_FAILED,
-                        new CancellationException("Database reload was cancelled during shutdown."));
-            }
-            return ReloadOutcome.busy(mapStartResultPhrase(startResult));
-        }
-
-        ReloadOutcome outcome;
-        try (OperationClaim claim = claimOutcome.claim()) {
-            reloadExecutionLock.lock();
-            try {
-                boolean forceReopen;
-                long expectedFenceGeneration;
-                ConfigHandler.ReloadSnapshot previousSnapshot;
-                synchronized (operationMonitor) {
-                    if (shuttingDown || !enabled) {
-                        return ReloadOutcome.failure(Phrase.CORE_NOT_READY,
-                                new CancellationException("Database reload was cancelled because HyperProtect is not enabled."));
-                    }
-                    forceReopen = databaseReopenRequired;
-                    expectedFenceGeneration = databaseFenceGeneration;
-                    previousSnapshot = lastSnapshot != null ? lastSnapshot : captureCurrentSnapshotSafe();
-                }
-
-                ReloadBackend backend = this.reloadBackend;
-                if (backend != null) {
-                    return executeBackendReload(claim, backend, previousSnapshot, forceReopen, expectedFenceGeneration, automaticRecovery);
-                }
-
-                outcome = forceReopen
-                        ? forceDatabaseReopenWithLegacyConfig(claim, previousSnapshot, expectedFenceGeneration, automaticRecovery)
-                        : executeLegacyReload(claim, sender);
-            }
-            finally {
-                reloadExecutionLock.unlock();
-            }
-        }
-        catch (CancellationException e) {
-            return ReloadOutcome.failure(Phrase.RELOAD_FAILED, e);
-        }
-        catch (Exception e) {
-            if (!automaticRecovery) {
-                logger.log(Level.SEVERE, "Failed to reload HyperProtect.", e);
-            }
-            return ReloadOutcome.failure(Phrase.RELOAD_FAILED, e);
-        }
-        if (outcome.result() == ReloadResult.SUCCESS && syncLegacyGlobals) {
-            // The claim and write lock are released: the worker can now open the activated target.
-            Database.scheduleDeferredIndexMaintenance();
-        }
-        return outcome;
-    }
-
-    private ReloadOutcome executeLegacyReload(OperationClaim claim, CommandSender sender) {
-        long deadline = System.nanoTime() + DEFAULT_CONNECTION_DRAIN_TIMEOUT_MILLIS * 1_000_000L;
-        boolean reloadLocked = false;
-        boolean initAttempted = false;
-        try {
-            claim.requireContinuing();
-            reloadLocked = Consumer.lockDatabaseReload(DEFAULT_CONNECTION_DRAIN_TIMEOUT_MILLIS);
-            if (!reloadLocked || !Database.awaitConnectionDrain(remainingMillis(deadline))) {
-                return ReloadOutcome.failure(Phrase.RELOAD_FAILED, null);
-            }
-            ConfigHandler.ReloadSnapshot before = ConfigHandler.captureReloadSnapshot();
-            reloadDatabaseCutoverStarted = false;
-            initAttempted = true;
-            boolean initialized = ConfigHandler.performInitialization(false);
-            if (!initialized) {
-                synchronized (operationMonitor) {
-                    this.databaseHandle = null;
-                    this.retainedDatabaseLockTarget = null;
-                    applyDatabaseReopenFenceLocked(null);
-                }
-                clearRollbackSessionsIfSyncLegacy();
-                Database.closeConnection();
-                return ReloadOutcome.failure(Phrase.RELOAD_FAILED, null);
-            }
-            if (abortLegacyReloadIfShuttingDown(claim)) {
-                return ReloadOutcome.failure(Phrase.RELOAD_FAILED, null);
-            }
-            ConfigHandler.ReloadSnapshot after = ConfigHandler.captureReloadSnapshot();
-            List<String> notes = ConfigHandler.configNotes(before, after);
-            boolean abortedForShutdown = false;
-            synchronized (operationMonitor) {
-                if (shuttingDown || operationGate.isAdmissionClosed() || databaseReloadBlockedForShutdown
-                        || databaseReopenRequired || claim.isCancellationRequested()) {
-                    this.databaseHandle = null;
-                    this.retainedDatabaseLockTarget = null;
-                    applyDatabaseReopenFenceLocked(null);
-                    abortedForShutdown = true;
-                }
-                else {
-                    lastSnapshot = after;
-                    runtimeFlags.setDatabaseReachable(true);
-                    databaseReloadPaused = false;
-                    if (syncLegacyGlobals) {
-                        ConfigHandler.databaseReachable = true;
-                    }
-                }
-            }
-            if (abortedForShutdown) {
-                clearRollbackSessionsIfSyncLegacy();
-                Database.closeConnection();
-                return ReloadOutcome.failure(Phrase.RELOAD_FAILED, null);
-            }
-            if (syncLegacyGlobals) {
-                ConfigHandler.clearLookupSessions();
-                ConfigHandler.clearRollbackSessions();
-            }
-            EntitySpawnTracking.invalidateDatabaseVerification();
-            NetworkHandler.stopThreads(2_000L);
-            if (abortLegacyReloadIfShuttingDown(claim)) {
-                return ReloadOutcome.failure(Phrase.RELOAD_FAILED, null);
-            }
-            Consumer.notifyConfigReloaded();
-            if (abortLegacyReloadIfShuttingDown(claim)) {
-                return ReloadOutcome.failure(Phrase.RELOAD_FAILED, null);
-            }
-            if (sender != null) {
-                Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + Phrase.build(Phrase.RELOAD_SUCCESS));
-                for (String note : notes) {
-                    Chat.sendMessage(sender, Color.DARK_AQUA + "HyperProtect " + Color.WHITE + "- " + note);
-                }
-            }
-            if (abortLegacyReloadIfShuttingDown(claim)) {
-                return ReloadOutcome.failure(Phrase.RELOAD_FAILED, null);
-            }
-            if (syncLegacyGlobals) {
-                Consumer.clearDatabaseReloadPause();
-            }
-            UpdateCheckService.configure(Config.getGlobal().CHECK_UPDATES, VersionUtils.getPluginVersion());
-            NetworkHandler.startThread(new NetworkHandler(false, Config.getGlobal().CHECK_UPDATES));
-            return ReloadOutcome.success(notes);
-        }
-        catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            if (initAttempted) {
-                synchronized (operationMonitor) {
-                    applyDatabaseReopenFenceLocked(null);
-                }
-                clearRollbackSessionsIfSyncLegacy();
-            }
-            return ReloadOutcome.failure(Phrase.RELOAD_FAILED, e);
-        }
-        catch (CancellationException e) {
-            boolean abortFence;
-            synchronized (operationMonitor) {
-                boolean cutoverOrUnsafe = databaseReopenRequired || reloadDatabaseCutoverStarted;
-                abortFence = initAttempted && cutoverOrUnsafe
-                        && (shuttingDown || operationGate.isAdmissionClosed() || databaseReloadBlockedForShutdown
-                                || databaseReopenRequired || claim.isCancellationRequested());
-                if (abortFence) {
-                    this.databaseHandle = null;
-                    this.retainedDatabaseLockTarget = null;
-                    applyDatabaseReopenFenceLocked(null);
-                }
-            }
-            if (abortFence) {
-                clearRollbackSessionsIfSyncLegacy();
-                Database.closeConnection();
-            }
-            throw e;
-        }
-        catch (RuntimeException e) {
-            if (initAttempted) {
-                synchronized (operationMonitor) {
-                    applyDatabaseReopenFenceLocked(null);
-                }
-                clearRollbackSessionsIfSyncLegacy();
-            }
-            throw e;
-        }
-        finally {
-            if (reloadLocked) {
-                Consumer.unlockDatabaseMaintenance();
-            }
-        }
-    }
-
-    private ReloadOutcome executeBackendReload(OperationClaim claim, ReloadBackend backend,
-            ConfigHandler.ReloadSnapshot previousSnapshot, boolean forceReopen, long expectedFenceGeneration,
-            boolean automaticRecovery) throws Exception {
-        claim.requireContinuing();
-        if (forceReopen) {
-            return forceDatabaseReopenWithBackend(claim, backend, previousSnapshot, expectedFenceGeneration, automaticRecovery);
-        }
-
-        ConfigHandler.ReloadSnapshot candidateSnapshot = backend.loadCandidateSnapshot();
-        claim.requireContinuing();
-        boolean restartRequired = requiresDatabaseRestart(previousSnapshot, candidateSnapshot);
-        boolean previousDatabaseClosed = false;
-        Object previousHandle = this.databaseHandle;
-        Object replacementHandle = null;
-        try {
-            if (restartRequired) {
-                // Never throw IllegalStateException on same-target connection setting changes (M1-20).
-                closeHandleQuietly(previousHandle);
-                previousDatabaseClosed = true;
-                this.databaseHandle = null;
-                replacementHandle = backend.bootstrapDatabase(candidateSnapshot, null);
-                backend.validateHealth(replacementHandle);
-            }
-            else {
-                replacementHandle = previousHandle;
-            }
-
-            if (!backend.applyPatches(replacementHandle, candidateSnapshot)) {
-                throw new IllegalStateException("Database patch application failed");
-            }
-            Object preCommitAbortHandle = null;
-            boolean abortedPreCommit = false;
-            synchronized (operationMonitor) {
-                if (shuttingDown || operationGate.isAdmissionClosed() || claim.isCancellationRequested()) {
-                    if (replacementHandle != null && (replacementHandle != previousHandle || !previousDatabaseClosed)) {
-                        preCommitAbortHandle = replacementHandle;
-                        this.databaseHandle = null;
-                    }
-                    this.retainedDatabaseLockTarget = null;
-                    applyDatabaseReopenFenceLocked(null);
-                    abortedPreCommit = true;
-                }
-                else {
-                    this.databaseHandle = replacementHandle;
-                    this.lastSnapshot = candidateSnapshot;
-                    this.runtimeFlags.setDatabaseReachable(true);
-                }
-            }
-            if (abortedPreCommit) {
-                clearRollbackSessionsIfSyncLegacy();
-                closeHandleQuietly(preCommitAbortHandle);
-                return ReloadOutcome.failure(Phrase.RELOAD_FAILED, null);
-            }
-            backend.afterReloadApplied(candidateSnapshot);
-            Object postApplyAbortHandle = null;
-            boolean abortedAfterApply = false;
-            synchronized (operationMonitor) {
-                if (shuttingDown || operationGate.isAdmissionClosed() || claim.isCancellationRequested()) {
-                    if (replacementHandle != null && (replacementHandle != previousHandle || !previousDatabaseClosed)) {
-                        postApplyAbortHandle = replacementHandle;
-                    }
-                    this.databaseHandle = null;
-                    this.retainedDatabaseLockTarget = null;
-                    applyDatabaseReopenFenceLocked(null);
-                    abortedAfterApply = true;
-                }
-            }
-            if (abortedAfterApply) {
-                clearRollbackSessionsIfSyncLegacy();
-                closeHandleQuietly(postApplyAbortHandle);
-                return ReloadOutcome.failure(Phrase.RELOAD_FAILED, null);
-            }
-            if (syncLegacyGlobals) {
-                ConfigHandler.clearLookupSessions();
-                ConfigHandler.clearRollbackSessions();
-                Consumer.clearDatabaseReloadPause();
-            }
-            List<String> notes = ConfigHandler.configNotes(previousSnapshot, candidateSnapshot);
-            return ReloadOutcome.success(notes);
-        }
-        catch (Exception failure) {
-            if (replacementHandle != null && replacementHandle != previousHandle) {
-                closeHandleQuietly(replacementHandle);
-            }
+    ReloadOutcome handleBackendReopenFailure(
+            Object replacementHandle,
+            boolean previousDatabaseClosed,
+            boolean automaticRecovery,
+            Exception failure) {
+        closeHandleQuietly(replacementHandle);
+        synchronized (operationMonitor) {
             if (previousDatabaseClosed) {
-                synchronized (operationMonitor) {
-                    this.databaseHandle = null;
-                    this.retainedDatabaseLockTarget = null;
-                    applyDatabaseReopenFenceLocked(null);
-                }
-                clearRollbackSessionsIfSyncLegacy();
+                this.databaseHandle = null;
+                this.retainedDatabaseLockTarget = null;
             }
-            throw failure;
+            applyDatabaseReopenFenceLocked(null);
         }
+        clearRollbackSessionsIfSyncLegacy();
+        if (!automaticRecovery) {
+            logger.log(Level.SEVERE, "Failed to force a clean HyperProtect database reopen.", failure);
+        }
+        return ReloadOutcome.failure(Phrase.RELOAD_FAILED, failure);
     }
 
-    private ReloadOutcome forceDatabaseReopenWithBackend(OperationClaim claim, ReloadBackend backend,
-            ConfigHandler.ReloadSnapshot previousSnapshot, long expectedFenceGeneration, boolean automaticRecovery) {
+    void closeLegacyHandleAndDatabaseConnection() {
         Object previousHandle = this.databaseHandle;
-        RetainedDatabaseLockTarget ownedLockTarget = this.retainedDatabaseLockTarget;
-        boolean previousDatabaseClosed = previousHandle == null;
-        Object replacementHandle = null;
-        try {
-            if (previousHandle != null) {
-                closeHandleQuietly(previousHandle);
-                previousDatabaseClosed = true;
-            }
-            // Immediately null closed DB handles so reopen failures never leave stale handles (M1-15b).
-            this.databaseHandle = null;
-
-            ConfigHandler.ReloadSnapshot candidateSnapshot = (automaticRecovery && previousSnapshot != null)
-                    ? previousSnapshot
-                    : backend.loadCandidateSnapshot();
-            claim.requireContinuing();
-            Long retainedTime = ownedLockTarget != null && ownedLockTarget.matchesSnapshot(candidateSnapshot)
-                    ? ownedLockTarget.lockTime()
-                    : null;
-            replacementHandle = backend.bootstrapDatabase(candidateSnapshot, retainedTime);
-            backend.validateHealth(replacementHandle);
-            if (!backend.applyPatches(replacementHandle, candidateSnapshot)) {
-                throw new IllegalStateException("Database patch application failed");
-            }
-
-            final Object committedHandle = replacementHandle;
-            boolean fenceApplied = false;
-            boolean fenceReleased;
-            synchronized (operationMonitor) {
-                if (shuttingDown || operationGate.isAdmissionClosed() || claim.isCancellationRequested()) {
-                    this.databaseHandle = null;
-                    this.retainedDatabaseLockTarget = null;
-                    applyDatabaseReopenFenceLocked(null);
-                    fenceApplied = true;
-                    fenceReleased = false;
-                }
-                else if (!canReleaseDatabaseFence(databaseReopenRequired, expectedFenceGeneration, databaseFenceGeneration)) {
-                    this.databaseHandle = null;
-                    this.retainedDatabaseLockTarget = null;
-                    fenceReleased = false;
-                }
-                else {
-                    this.databaseHandle = committedHandle;
-                    this.lastSnapshot = candidateSnapshot;
-                    this.databaseReopenRequired = false;
-                    this.databaseReloadPaused = false;
-                    this.retainedDatabaseLockTarget = null;
-                    this.runtimeFlags.setDatabaseReachable(true);
-                    if (syncLegacyGlobals) {
-                        ConfigHandler.databaseReachable = true;
-                    }
-                    fenceReleased = true;
-                }
-            }
-            if (!fenceReleased) {
-                if (fenceApplied) {
-                    clearRollbackSessionsIfSyncLegacy();
-                }
-                closeHandleQuietly(replacementHandle);
-                replacementHandle = null;
-                return ReloadOutcome.failure(Phrase.RELOAD_FAILED, null);
-            }
-            backend.afterReloadApplied(candidateSnapshot);
-            boolean abortedAfterApply = false;
-            synchronized (operationMonitor) {
-                if (shuttingDown || operationGate.isAdmissionClosed() || claim.isCancellationRequested()) {
-                    this.databaseHandle = null;
-                    this.retainedDatabaseLockTarget = null;
-                    applyDatabaseReopenFenceLocked(null);
-                    abortedAfterApply = true;
-                }
-            }
-            if (abortedAfterApply) {
-                clearRollbackSessionsIfSyncLegacy();
-                closeHandleQuietly(replacementHandle);
-                replacementHandle = null;
-                return ReloadOutcome.failure(Phrase.RELOAD_FAILED, null);
-            }
-            if (syncLegacyGlobals) {
-                ConfigHandler.clearLookupSessions();
-                ConfigHandler.clearRollbackSessions();
-                Consumer.clearDatabaseReloadPause();
-            }
-            List<String> notes = ConfigHandler.configNotes(previousSnapshot, candidateSnapshot);
-            return ReloadOutcome.success(notes);
-        }
-        catch (Exception failure) {
-            closeHandleQuietly(replacementHandle);
-            synchronized (operationMonitor) {
-                if (previousDatabaseClosed) {
-                    this.databaseHandle = null;
-                    this.retainedDatabaseLockTarget = null;
-                }
-                applyDatabaseReopenFenceLocked(null);
-            }
-            clearRollbackSessionsIfSyncLegacy();
-            if (!automaticRecovery) {
-                logger.log(Level.SEVERE, "Failed to force a clean HyperProtect database reopen.", failure);
-            }
-            return ReloadOutcome.failure(Phrase.RELOAD_FAILED, failure);
-        }
+        this.databaseHandle = null;
+        closeHandleQuietly(previousHandle);
+        Database.closeConnection();
     }
 
-    private ReloadOutcome forceDatabaseReopenWithLegacyConfig(OperationClaim claim, ConfigHandler.ReloadSnapshot previousSnapshot,
-            long expectedFenceGeneration, boolean automaticRecovery) {
-        long deadline = System.nanoTime() + DEFAULT_CONNECTION_DRAIN_TIMEOUT_MILLIS * 1_000_000L;
-        boolean reloadLocked = false;
-        try {
-            claim.requireContinuing();
-            reloadLocked = Consumer.lockDatabaseReload(DEFAULT_CONNECTION_DRAIN_TIMEOUT_MILLIS);
-            if (!reloadLocked || !Database.awaitConnectionDrain(remainingMillis(deadline))) {
-                throw new IllegalStateException("Timed out waiting for database connections to drain");
+    boolean releaseLegacyReopenFence(
+            OperationClaim claim,
+            ConfigHandler.ReloadSnapshot nextSnapshot,
+            long expectedFenceGeneration) {
+        synchronized (operationMonitor) {
+            if (!isBackendReloadAbortedLocked(claim)
+                    && canReleaseDatabaseFence(databaseReopenRequired, expectedFenceGeneration, databaseFenceGeneration)) {
+                lastSnapshot = nextSnapshot;
+                databaseReopenRequired = false;
+                databaseReloadPaused = false;
+                retainedDatabaseLockTarget = null;
+                runtimeFlags.setDatabaseReachable(true);
+                if (ownsLegacyGlobals()) ConfigHandler.databaseReachable = true;
+                return true;
             }
-            Object previousHandle = this.databaseHandle;
-            this.databaseHandle = null;
-            if (previousHandle instanceof AutoCloseable) {
-                closeHandleQuietly(previousHandle);
-            }
-            Database.closeConnection();
-            claim.requireContinuing();
-            reloadDatabaseCutoverStarted = false;
-            boolean initialized;
-            if (automaticRecovery) {
-                AUTOMATIC_RECOVERY_SCOPE.set(new AutomaticRecoveryScope(true, previousSnapshot));
-                try {
-                    initialized = ConfigHandler.performInitialization(false);
-                }
-                finally {
-                    AUTOMATIC_RECOVERY_SCOPE.remove();
-                }
-            }
-            else {
-                initialized = ConfigHandler.performInitialization(false);
-            }
-            if (!initialized) {
-                throw new IllegalStateException("Database reopen initialization failed");
-            }
-            validateActiveDatabaseHealth();
-            ConfigHandler.ReloadSnapshot nextSnapshot = (automaticRecovery && previousSnapshot != null)
-                    ? previousSnapshot
-                    : ConfigHandler.captureReloadSnapshot();
-            boolean fenceApplied = false;
-            boolean fenceValid;
-            synchronized (operationMonitor) {
-                boolean valid = !shuttingDown && !operationGate.isAdmissionClosed()
-                        && !claim.isCancellationRequested()
-                        && canReleaseDatabaseFence(databaseReopenRequired, expectedFenceGeneration, databaseFenceGeneration);
-                if (valid) {
-                    this.lastSnapshot = nextSnapshot;
-                    this.databaseReopenRequired = false;
-                    this.databaseReloadPaused = false;
-                    this.retainedDatabaseLockTarget = null;
-                    this.runtimeFlags.setDatabaseReachable(true);
-                    if (syncLegacyGlobals) {
-                        ConfigHandler.databaseReachable = true;
-                    }
-                    fenceValid = true;
-                }
-                else {
-                    this.databaseHandle = null;
-                    this.retainedDatabaseLockTarget = null;
-                    applyDatabaseReopenFenceLocked(null);
-                    fenceApplied = true;
-                    fenceValid = false;
-                }
-            }
-            if (!fenceValid) {
-                if (fenceApplied) {
-                    clearRollbackSessionsIfSyncLegacy();
-                }
-                Database.closeConnection();
-                return ReloadOutcome.failure(Phrase.RELOAD_FAILED, null);
-            }
-            if (syncLegacyGlobals) {
-                ConfigHandler.clearLookupSessions();
-                ConfigHandler.clearRollbackSessions();
-            }
-            EntitySpawnTracking.invalidateDatabaseVerification();
-            NetworkHandler.stopThreads(2_000L);
-            if (abortLegacyReloadIfShuttingDown(claim)) {
-                return ReloadOutcome.failure(Phrase.RELOAD_FAILED, null);
-            }
-            Consumer.notifyConfigReloaded();
-            if (abortLegacyReloadIfShuttingDown(claim)) {
-                return ReloadOutcome.failure(Phrase.RELOAD_FAILED, null);
-            }
-            List<String> notes = ConfigHandler.configNotes(previousSnapshot, nextSnapshot);
-            if (abortLegacyReloadIfShuttingDown(claim)) {
-                return ReloadOutcome.failure(Phrase.RELOAD_FAILED, null);
-            }
-            if (syncLegacyGlobals) {
-                Consumer.clearDatabaseReloadPause();
-            }
-            UpdateCheckService.configure(Config.getGlobal().CHECK_UPDATES, VersionUtils.getPluginVersion());
-            NetworkHandler.startThread(new NetworkHandler(false, Config.getGlobal().CHECK_UPDATES));
-            return ReloadOutcome.success(notes);
+            discardLegacyHandleLocked();
         }
-        catch (InterruptedException failure) {
-            Thread.currentThread().interrupt();
-            Database.closeConnection();
-            synchronized (operationMonitor) {
-                this.databaseHandle = null;
-                this.retainedDatabaseLockTarget = null;
-                applyDatabaseReopenFenceLocked(null);
-            }
-            clearRollbackSessionsIfSyncLegacy();
-            if (!automaticRecovery) {
-                logger.log(Level.SEVERE, "Failed to force a clean HyperProtect database reopen.", failure);
-            }
-            return ReloadOutcome.failure(Phrase.RELOAD_FAILED, failure);
-        }
-        catch (Exception failure) {
-            Database.closeConnection();
-            synchronized (operationMonitor) {
-                this.databaseHandle = null;
-                this.retainedDatabaseLockTarget = null;
-                applyDatabaseReopenFenceLocked(null);
-            }
-            clearRollbackSessionsIfSyncLegacy();
-            if (!automaticRecovery) {
-                logger.log(Level.SEVERE, "Failed to force a clean HyperProtect database reopen.", failure);
-            }
-            return ReloadOutcome.failure(Phrase.RELOAD_FAILED, failure);
-        }
-        finally {
-            if (reloadLocked) {
-                Consumer.unlockDatabaseMaintenance();
-            }
-        }
+        clearRollbackSessionsIfSyncLegacy();
+        Database.closeConnection();
+        return false;
     }
 
-    private static void validateActiveDatabaseHealth() throws SQLException {
-        try (Connection connection = Database.getConnection(true, 0)) {
-            if (connection == null) {
-                throw new SQLException("Unable to open database during forced reopen");
-            }
-            try (Statement statement = connection.createStatement(); ResultSet resultSet = statement.executeQuery("SELECT 1")) {
-                if (!resultSet.next() || resultSet.getInt(1) != 1) {
-                    throw new SQLException("Database reopen health check failed");
-                }
-            }
+    ReloadOutcome failLegacyDatabaseReopen(boolean automaticRecovery, Exception failure) {
+        Database.closeConnection();
+        synchronized (operationMonitor) {
+            discardLegacyHandleLocked();
         }
+        clearRollbackSessionsIfSyncLegacy();
+        if (!automaticRecovery) {
+            logger.log(Level.SEVERE, "Failed to force a clean HyperProtect database reopen.", failure);
+        }
+        return ReloadOutcome.failure(Phrase.RELOAD_FAILED, failure);
     }
 
-    private static void closeHandleQuietly(Object handle) {
+    static void closeHandleQuietly(Object handle) {
         if (handle instanceof AutoCloseable) {
             try {
                 ((AutoCloseable) handle).close();
             }
             catch (Exception ignored) {
+                // Best-effort close during reload or failure recovery
             }
         }
     }
@@ -2203,7 +1849,7 @@ public final class CoreProtectRuntime {
         }
     }
 
-    private boolean awaitDatabaseReadDrain(long timeoutMillis) throws InterruptedException {
+    boolean awaitDatabaseReadDrain(long timeoutMillis) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMillis));
         synchronized (operationMonitor) {
             boolean draining = false;
@@ -2232,10 +1878,6 @@ public final class CoreProtectRuntime {
         }
     }
 
-    private static long remainingMillis(long deadlineNanos) {
-        return Math.max(0L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
-    }
-
     public static Phrase mapStartResultPhrase(OperationStartResult startResult) {
         if (startResult == OperationStartResult.PURGE_RUNNING) {
             return Phrase.PURGE_IN_PROGRESS;
@@ -2253,79 +1895,31 @@ public final class CoreProtectRuntime {
     }
 
     public static boolean sameDatabaseTarget(ConfigHandler.ReloadSnapshot previous, ConfigHandler.ReloadSnapshot next) {
-        if (previous == null || next == null || previous.databaseType() != next.databaseType()) {
-            return false;
-        }
-        if (!Objects.equals(previous.tablePrefix(), next.tablePrefix())) {
-            return false;
-        }
-        DatabaseType type = next.databaseType();
-        if (type == null) {
-            return false;
-        }
-        if (type.isMySQL()) {
-            return previous.mysqlPort() == next.mysqlPort()
-                    && Objects.equals(previous.mysqlHost(), next.mysqlHost())
-                    && Objects.equals(previous.mysqlDatabase(), next.mysqlDatabase());
-        }
-        return previous.postgresPort() == next.postgresPort()
-                && Objects.equals(previous.postgresHost(), next.postgresHost())
-                && Objects.equals(previous.postgresDatabase(), next.postgresDatabase())
-                && Objects.equals(previous.postgresSchema(), next.postgresSchema());
+        return DatabaseReloadPolicy.sameDatabaseTarget(previous, next);
     }
 
     public static boolean sameDatabaseConnectionSettings(ConfigHandler.ReloadSnapshot previous, ConfigHandler.ReloadSnapshot next) {
-        if (previous == null || next == null) {
-            return false;
-        }
-        if (previous.databaseLockEnabled() != next.databaseLockEnabled()) {
-            return false;
-        }
-        DatabaseType type = next.databaseType();
-        if (type == null || previous.databaseType() != type) {
-            return false;
-        }
-        if (type.isMySQL()) {
-            return previous.maximumPoolSize() == next.maximumPoolSize()
-                    && previous.mysqlUseSsl() == next.mysqlUseSsl()
-                    && previous.mysqlAllowPublicKeyRetrieval() == next.mysqlAllowPublicKeyRetrieval()
-                    && Objects.equals(previous.mysqlUsername(), next.mysqlUsername())
-                    && Objects.equals(previous.mysqlPassword(), next.mysqlPassword());
-        }
-        return previous.maximumPoolSize() == next.maximumPoolSize()
-                && Objects.equals(previous.postgresSslMode(), next.postgresSslMode())
-                && Objects.equals(previous.postgresUsername(), next.postgresUsername())
-                && Objects.equals(previous.postgresPassword(), next.postgresPassword());
+        return DatabaseReloadPolicy.sameDatabaseConnectionSettings(previous, next);
     }
 
     public static boolean requiresDatabaseRestart(ConfigHandler.ReloadSnapshot previous, ConfigHandler.ReloadSnapshot next) {
-        if (!sameDatabaseTarget(previous, next)) {
-            return true;
-        }
-        return !sameDatabaseConnectionSettings(previous, next);
+        return DatabaseReloadPolicy.requiresDatabaseRestart(previous, next);
     }
 
     public static boolean requiresConsumerTimingRefresh(ConfigHandler.ReloadSnapshot previous, ConfigHandler.ReloadSnapshot next) {
         return previous == null || next == null;
     }
 
-    private static Path normalizeFile(String filename) {
-        if (filename == null || filename.isBlank()) {
-            return null;
-        }
-        return ConfigHandler.resolveDatabasePath(filename);
-    }
-
     private boolean isEffectivePersistenceHaltedLocked() {
-        return persistenceHalted || (syncLegacyGlobals && Consumer.isLegacyPersistenceHalted());
+        return persistenceHalted || (syncLegacyGlobals && consumerState.halted());
     }
 
     private boolean isEffectiveDatabaseReloadPausedLocked() {
-        return databaseReloadPaused || (syncLegacyGlobals && Consumer.isLegacyDatabaseReloadPaused());
+        return databaseReloadPaused || (syncLegacyGlobals && consumerState.reloadPaused());
     }
 
     private boolean isEffectiveDatabaseReloadRunningLocked() {
-        return databaseReloadRunning || (syncLegacyGlobals && Consumer.isLegacyDatabaseReloadRunning());
+        return databaseReloadRunning || (syncLegacyGlobals && consumerState.reloadRunning());
     }
 
     private boolean isEffectivePurgeRunningLocked() {
@@ -2585,48 +2179,10 @@ public final class CoreProtectRuntime {
             boolean finishDeferredShutdown;
             synchronized (operationMonitor) {
                 if (kind == OperationKind.ROLLBACK) {
-                    boolean ownsOperation = ownerKey == null || operationGate.activeRollbackOwnerTokens.get(ownerKey) == this;
-                    if (ownsOperation && operationGate.activeRollbackOperations > 0) {
-                        operationGate.activeRollbackOperations--;
-                    }
-                    if (ownerKey != null && ownsOperation) {
-                        operationGate.activeRollbackOwnerTokens.remove(ownerKey);
-                        operationGate.activeRollbackOwners.remove(ownerKey);
-                        if (syncLegacyGlobals) {
-                            ConfigHandler.activeRollbacks.remove(ownerKey);
-                        }
-                    }
+                    releaseRollbackClaimLocked();
                 }
                 else {
-                    operationGate.maintenanceClaimed = false;
-                    operationGate.activeMaintenanceKind = null;
-                    if (activeMaintenanceOperation == this) {
-                        activeMaintenanceOperation = null;
-                    }
-                    if (maintenanceKind == MaintenanceKind.RELOAD || maintenanceKind == MaintenanceKind.RECOVERY) {
-                        databaseReloadRunning = false;
-                        if (!databaseReopenRequired) {
-                            databaseReloadPaused = false;
-                        }
-                    }
-                    else if (maintenanceKind == MaintenanceKind.PURGE) {
-                        commandBusyState.setPurgeRunning(false);
-                        if (syncLegacyGlobals) {
-                            ConfigHandler.purgeRunning = false;
-                        }
-                    }
-                    else if (maintenanceKind == MaintenanceKind.MIGRATION) {
-                        commandBusyState.setMigrationRunning(false);
-                        if (syncLegacyGlobals) {
-                            ConfigHandler.migrationRunning = false;
-                        }
-                    }
-                    else if (maintenanceKind == MaintenanceKind.CONVERTER) {
-                        commandBusyState.setConverterRunning(false);
-                        if (syncLegacyGlobals) {
-                            ConfigHandler.converterRunning = false;
-                        }
-                    }
+                    releaseMaintenanceClaimLocked();
                 }
                 finishDeferredShutdown = shouldFinishDeferredShutdownLocked();
                 operationMonitor.notifyAll();
@@ -2634,6 +2190,29 @@ public final class CoreProtectRuntime {
             if (finishDeferredShutdown) {
                 scheduleDeferredShutdownCleanup();
             }
+        }
+
+        private void releaseRollbackClaimLocked() {
+            boolean ownsOperation = ownerKey == null || operationGate.activeRollbackOwnerTokens.get(ownerKey) == this;
+            if (ownsOperation && operationGate.activeRollbackOperations > 0) {
+                operationGate.activeRollbackOperations--;
+            }
+            if (ownerKey != null && ownsOperation) {
+                operationGate.activeRollbackOwnerTokens.remove(ownerKey);
+                operationGate.activeRollbackOwners.remove(ownerKey);
+                if (syncLegacyGlobals) {
+                    consumerState.clearRollback(ownerKey);
+                }
+            }
+        }
+
+        private void releaseMaintenanceClaimLocked() {
+            operationGate.maintenanceClaimed = false;
+            operationGate.activeMaintenanceKind = null;
+            if (activeMaintenanceOperation == this) {
+                activeMaintenanceOperation = null;
+            }
+            setMaintenanceKindRunningLocked(maintenanceKind, false);
         }
     }
 
@@ -2908,16 +2487,5 @@ public final class CoreProtectRuntime {
         boolean applyPatches(Object databaseHandle, ConfigHandler.ReloadSnapshot snapshot) throws Exception;
 
         void afterReloadApplied(ConfigHandler.ReloadSnapshot snapshot);
-    }
-
-    private static final class AutomaticRecoveryScope {
-
-        private final boolean active;
-        private final ConfigHandler.ReloadSnapshot snapshot;
-
-        private AutomaticRecoveryScope(boolean active, ConfigHandler.ReloadSnapshot snapshot) {
-            this.active = active;
-            this.snapshot = snapshot;
-        }
     }
 }

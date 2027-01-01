@@ -47,61 +47,16 @@ public class ShutdownService {
      */
     public static void safeShutdown(Plugin plugin) {
         CoreProtectRuntime runtime = plugin instanceof CoreProtect ? ((CoreProtect) plugin).getRuntime() : null;
-        boolean runtimeActive = runtime != null && runtime.wasEverActivated();
-        boolean wasActive = runtimeActive || ConfigHandler.serverRunning || ConfigHandler.converterRunning || Consumer.isRunning();
+        if (runtime != null && runtime != CoreProtectRuntime.installed()) {
+            closeRetired(runtime);
+            return;
+        }
+        boolean wasActive = wasPluginActive(runtime);
         boolean loggingComplete = false;
         try {
-            if (runtime != null) {
-                runtime.beginShutdown();
-                runtime.runtimeFlags().setShutdownDrainRunning(true);
-            }
-            ConfigHandler.shutdownDrainRunning = true;
+            beginShutdownDrain(runtime);
             try {
-                Consumer.blockDatabaseReloadForShutdown();
-                if (ConfigHandler.worldeditEnabled) {
-                    VersionUtils.unloadWorldEdit();
-                }
-                PluginInitializationService.disableMetrics();
-
-                // Log disconnections of online players if server is stopping
-                Server server = plugin.getServer();
-                boolean serverStopping = server != null && PaperAdapter.ADAPTER != null && PaperAdapter.ADAPTER.isStopping(server);
-                if (ConfigHandler.serverRunning && serverStopping) {
-                    for (Player player : server.getOnlinePlayers()) {
-                        PlayerQuitListener.queuePlayerQuit(player);
-                    }
-                }
-
-                // Revert any temporary teleport blocks
-                revertTeleportBlocks();
-
-                if (ConfigHandler.serverRunning) {
-                    EntitySpawnTracking.queueLoadedLocationsForShutdown();
-                }
-
-                VehicleDestroyListener.flushPendingRemovalsForShutdown();
-                EntityInteractionListener.flushPendingInteractions();
-                int incompleteContainers = InventoryChangeListener.flushPendingTransactionsForShutdown();
-                if (incompleteContainers != 0) {
-                    plugin.getLogger().warning(Phrase.build(Phrase.SHUTDOWN_INCOMPLETE_CONTAINERS, Integer.toString(incompleteContainers)));
-                }
-
-                long shutdownTime = System.currentTimeMillis();
-                top.minesunshineone.hyperprotect.database.postgres.MysqlToPostgresMigrator.requestStop();
-                PurgeCommand.cancelForShutdown();
-                waitForMaintenanceCompletion(shutdownTime);
-                ConfigHandler.serverRunning = false;
-                if (runtime != null) {
-                    runtime.runtimeFlags().setServerRunning(false);
-                }
-                Consumer.signalPriorityDataAvailable();
-                long nextAlertTime = System.currentTimeMillis() + ALERT_INTERVAL_MS;
-
-                if (wasActive && !Consumer.isPersistenceHalted()) {
-                    Chat.console(Phrase.build(Phrase.FINISHING_LOGGING));
-                }
-
-                loggingComplete = waitForPendingOperations(shutdownTime, nextAlertTime) && incompleteContainers == 0;
+                loggingComplete = drainAndAwaitShutdown(plugin, runtime, wasActive);
             }
             catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -112,19 +67,7 @@ public class ShutdownService {
                 ErrorReporter.report(e);
             }
             finally {
-                ConfigHandler.shutdownDrainRunning = false;
-                ConfigHandler.serverRunning = false;
-                if (runtime != null) {
-                    runtime.runtimeFlags().setShutdownDrainRunning(false);
-                    runtime.runtimeFlags().setServerRunning(false);
-                }
-                TickTimeMonitor.shutdown();
-                CacheHandler.stopThread(2000L);
-                NetworkHandler.stopThreads(2000L);
-                UpdateCheckService.reset();
-                BaseInspector.shutdown();
-                CommandExecutorPool.shutdown();
-                ConfigHandler.performDisable();
+                finishShutdownServices(runtime);
             }
 
             if (wasActive && loggingComplete) {
@@ -136,6 +79,105 @@ public class ShutdownService {
         }
     }
 
+    // A replacement owns the listeners, network, command pool and global flags. Only stop our resources.
+    static void closeRetired(CoreProtectRuntime runtime) {
+        Consumer.blockDatabaseReloadForShutdown(runtime.consumerState());
+        Consumer.closeStorageAfterShutdown(runtime.consumerState());
+    }
+
+    private static boolean wasPluginActive(CoreProtectRuntime runtime) {
+        boolean runtimeActive = runtime != null && runtime.wasEverActivated();
+        return runtimeActive || ConfigHandler.serverRunning || ConfigHandler.converterRunning || Consumer.isRunning();
+    }
+
+    private static void beginShutdownDrain(CoreProtectRuntime runtime) {
+        if (runtime != null) {
+            runtime.beginShutdown();
+            runtime.runtimeFlags().setShutdownDrainRunning(true);
+        }
+        if (runtime == null || runtime == CoreProtectRuntime.installed()) ConfigHandler.shutdownDrainRunning = true;
+    }
+
+    private static boolean drainAndAwaitShutdown(Plugin plugin, CoreProtectRuntime runtime, boolean wasActive) throws InterruptedException {
+        Consumer.blockDatabaseReloadForShutdown();
+        if (ConfigHandler.worldeditEnabled) {
+            VersionUtils.unloadWorldEdit();
+        }
+        PluginInitializationService.disableMetrics();
+
+        // Log disconnections of online players if server is stopping
+        queueStoppingServerDisconnections(plugin.getServer());
+
+        // Revert any temporary teleport blocks
+        revertTeleportBlocks();
+
+        if (ConfigHandler.serverRunning) {
+            EntitySpawnTracking.queueLoadedLocationsForShutdown();
+        }
+
+        int incompleteContainers = flushListenerQueues(plugin);
+
+        long shutdownTime = System.currentTimeMillis();
+        top.minesunshineone.hyperprotect.database.postgres.MysqlToPostgresMigrator.requestStop();
+        PurgeCommand.cancelForShutdown();
+        waitForMaintenanceCompletion(shutdownTime);
+        markServerStopped(runtime);
+        Consumer.signalPriorityDataAvailable();
+        long nextAlertTime = System.currentTimeMillis() + ALERT_INTERVAL_MS;
+
+        if (wasActive && !Consumer.isPersistenceHalted()) {
+            Chat.console(Phrase.build(Phrase.FINISHING_LOGGING));
+        }
+
+        return waitForPendingOperations(shutdownTime, nextAlertTime) && incompleteContainers == 0;
+    }
+
+    private static void queueStoppingServerDisconnections(Server server) {
+        boolean serverStopping = server != null && PaperAdapter.ADAPTER != null && PaperAdapter.ADAPTER.isStopping(server);
+        if (ConfigHandler.serverRunning && serverStopping) {
+            for (Player player : server.getOnlinePlayers()) {
+                PlayerQuitListener.queuePlayerQuit(player);
+            }
+        }
+    }
+
+    private static int flushListenerQueues(Plugin plugin) {
+        VehicleDestroyListener.flushPendingRemovalsForShutdown();
+        EntityInteractionListener.flushPendingInteractions();
+        int incompleteContainers = InventoryChangeListener.flushPendingTransactionsForShutdown();
+        if (incompleteContainers != 0) {
+            plugin.getLogger().warning(Phrase.build(Phrase.SHUTDOWN_INCOMPLETE_CONTAINERS, Integer.toString(incompleteContainers)));
+        }
+        return incompleteContainers;
+    }
+
+    private static void markServerStopped(CoreProtectRuntime runtime) {
+        if (runtime == null || runtime == CoreProtectRuntime.installed()) ConfigHandler.serverRunning = false;
+        if (runtime != null) {
+            runtime.runtimeFlags().setServerRunning(false);
+        }
+    }
+
+    private static void finishShutdownServices(CoreProtectRuntime runtime) {
+        if (runtime != null && runtime != CoreProtectRuntime.installed()) {
+            closeRetired(runtime);
+            return;
+        }
+        ConfigHandler.shutdownDrainRunning = false;
+        ConfigHandler.serverRunning = false;
+        if (runtime != null) {
+            runtime.runtimeFlags().setShutdownDrainRunning(false);
+            runtime.runtimeFlags().setServerRunning(false);
+        }
+        TickTimeMonitor.shutdown();
+        CacheHandler.stopThread(2000L);
+        NetworkHandler.stopThreads(2000L);
+        UpdateCheckService.reset();
+        BaseInspector.shutdown();
+        CommandExecutorPool.shutdown();
+        ConfigHandler.performDisable();
+    }
+
     /**
      * Waits for pending operations (consumer tasks or conversions) to complete
      *
@@ -145,8 +187,7 @@ public class ShutdownService {
      *            The time for the next status message
      */
     static boolean waitForPendingOperations(long shutdownTime, long nextAlertTime) throws InterruptedException {
-        while (Consumer.isRunning() || ConfigHandler.converterRunning || ConfigHandler.purgeRunning || ConfigHandler.migrationRunning
-                || Consumer.isDatabaseReloadRunning() || Consumer.isBackgroundPurgeRunning() || PurgeCommand.isPurgeWorkerRunning()) {
+        while (hasPendingShutdownOperation()) {
             long currentTime = System.currentTimeMillis();
 
             if (!ConfigHandler.databaseReachable && (currentTime - shutdownTime) >= DB_UNREACHABLE_TIMEOUT_MS) {
@@ -178,9 +219,7 @@ public class ShutdownService {
 
     static void waitForMaintenanceCompletion(long shutdownTime) throws InterruptedException {
         long nextAlertTime = shutdownTime + ALERT_INTERVAL_MS;
-        while (ConfigHandler.purgeRunning || ConfigHandler.migrationRunning
-                || Consumer.isBackgroundPurgeRunning() || PurgeCommand.isPurgeWorkerRunning()
-                || Consumer.isDatabaseReloadRunning()) {
+        while (hasActiveMaintenanceOperation()) {
             long currentTime = System.currentTimeMillis();
             if (!ConfigHandler.databaseReachable && (currentTime - shutdownTime) >= DB_UNREACHABLE_TIMEOUT_MS) {
                 Chat.console(Phrase.build(Phrase.DATABASE_UNREACHABLE));
@@ -197,6 +236,18 @@ public class ShutdownService {
             }
             Thread.sleep(100);
         }
+    }
+
+    private static boolean hasPendingShutdownOperation() {
+        return Consumer.isRunning() || ConfigHandler.converterRunning || hasActiveMaintenanceOperation();
+    }
+
+    private static boolean hasActiveMaintenanceOperation() {
+        return ConfigHandler.purgeRunning
+                || ConfigHandler.migrationRunning
+                || Consumer.isBackgroundPurgeRunning()
+                || PurgeCommand.isPurgeWorkerRunning()
+                || Consumer.isDatabaseReloadRunning();
     }
 
     /**

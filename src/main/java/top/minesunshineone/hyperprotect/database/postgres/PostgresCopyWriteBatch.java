@@ -22,6 +22,7 @@ import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.database.ConsumerEntitySpawnUpdates;
 import net.coreprotect.database.ConsumerWriteBatch;
 import net.coreprotect.database.Database;
+import net.coreprotect.database.DatabaseResources;
 import net.coreprotect.database.DatabaseType;
 import net.coreprotect.database.RelationalConsumerWriteBatch;
 import net.coreprotect.database.TablePrefix;
@@ -50,7 +51,6 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     public static final int DEFAULT_FLUSH_THRESHOLD = 1000;
     public static final int COPY_BINARY_MIN_ROWS = 64;
 
-    private static final PostgresHiLoSequence SHARED_HI_LO = new PostgresHiLoSequence();
 
     public record BlockRow(
             long rowId, long time, int userId, short worldId, int x, int y, int z,
@@ -98,7 +98,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     private int savepointCounter = 0;
 
     public PostgresCopyWriteBatch(Connection connection, DatabaseType databaseType) throws SQLException {
-        this(connection, databaseType, ConfigHandler.prefix, SHARED_HI_LO, DEFAULT_FLUSH_THRESHOLD, COPY_BINARY_MIN_ROWS);
+        this(connection, databaseType, ConfigHandler.prefix, sharedHiLo(), DEFAULT_FLUSH_THRESHOLD, COPY_BINARY_MIN_ROWS);
     }
 
     public PostgresCopyWriteBatch(
@@ -124,7 +124,7 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     }
 
     public static PostgresHiLoSequence sharedHiLo() {
-        return SHARED_HI_LO;
+        return DatabaseResources.active().hiLo();
     }
 
     @Override
@@ -422,8 +422,13 @@ public final class PostgresCopyWriteBatch implements ConsumerWriteBatch {
     private interface Flush { void run() throws SQLException; }
 
     private void flushDeferred(Flush flush) throws SQLException {
-        try { flush.run(); }
-        catch (SQLException failure) { deferredFlushFailure = failure; throw failure; }
+        try {
+            flush.run();
+        }
+        catch (SQLException failure) {
+            deferredFlushFailure = failure;
+            throw failure;
+        }
     }
 
     public void flushAllHighVolumeBuffers() throws SQLException {

@@ -10,10 +10,13 @@ import org.bukkit.command.BlockCommandSender;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 
+import net.coreprotect.model.lookup.LookupSession;
+
 public final class SavedRollbackStore {
     private final Map<Object, SavedRollbackEntry> entries = new HashMap<>();
     private final Map<List<Object>, SavedRollbackEntry> byCompatList = new IdentityHashMap<>();
-    private long generation;
+    // Generation tokens also cross runtime replacement; starting each store at zero would allow stale callbacks.
+    private long generation = LookupSession.nextTimestamp();
 
     public synchronized long generation() {
         return generation;
@@ -164,7 +167,7 @@ public final class SavedRollbackStore {
     }
 
     public synchronized void clearAll(Map<String, List<Object>> legacyMirror) {
-        generation++;
+        generation = LookupSession.nextTimestamp();
         entries.clear();
         byCompatList.clear();
         if (legacyMirror != null) {

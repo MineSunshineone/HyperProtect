@@ -118,34 +118,54 @@ public final class ConsumerBatch<T extends BatchEntry> {
                         continue;
                     }
                 }
-                boolean recoveryRequested = recoveryRequester.test(e);
-                boolean lockLost = lockOwnershipDetector.test(e);
-                boolean canCountFailure = !sqliteBusy && !lockLost && !recoveryRequested
-                        && !recoveryPending.getAsBoolean() && !persistenceHalted.getAsBoolean();
-                if (canCountFailure) {
-                    DatabaseType databaseType = effectiveDatabaseType();
-                    if (!discardFailedPreparation(buffer, e)
-                            && EventPreparationException.shouldLimitRetries(e, databaseType)) {
-                        discardFailedTransaction(buffer, e);
-                    }
-                }
-                if (buffer.isEmpty()) {
-                    return drained;
-                }
-                queue.prepend(buffer);
-                if (!recoveryRequested) {
-                    if (sqliteBusy) {
-                        errorReporter.accept(new IllegalStateException(
-                                "HyperProtect consumer exceeded SQLite busy retry budget while flushing (drained=" + drained + ").", e));
-                    }
-                    else {
-                        errorReporter.accept(e);
-                    }
-                }
-                return -1;
+                return handleTerminalAttemptFailure(buffer, drained, e, sqliteBusy);
             }
         }
 
+        return handleAbortedFlush(buffer, drained, shutdownDeadlineMillis, stopRequested);
+    }
+
+    private int handleTerminalAttemptFailure(List<T> buffer, int drained, Exception e, boolean sqliteBusy) {
+        boolean recoveryRequested = recoveryRequester.test(e);
+        if (shouldCountFailure(e, sqliteBusy, recoveryRequested)) {
+            recordPermanentFailure(buffer, e);
+        }
+        if (buffer.isEmpty()) {
+            return drained;
+        }
+        queue.prepend(buffer);
+        reportTerminalFailure(e, sqliteBusy, recoveryRequested, drained);
+        return -1;
+    }
+
+    private boolean shouldCountFailure(Exception e, boolean sqliteBusy, boolean recoveryRequested) {
+        boolean lockLost = lockOwnershipDetector.test(e);
+        return !sqliteBusy && !lockLost && !recoveryRequested
+                && !recoveryPending.getAsBoolean() && !persistenceHalted.getAsBoolean();
+    }
+
+    private void recordPermanentFailure(List<T> buffer, Exception e) {
+        DatabaseType databaseType = effectiveDatabaseType();
+        if (!discardFailedPreparation(buffer, e)
+                && EventPreparationException.shouldLimitRetries(e, databaseType)) {
+            discardFailedTransaction(buffer, e);
+        }
+    }
+
+    private void reportTerminalFailure(Exception e, boolean sqliteBusy, boolean recoveryRequested, int drained) {
+        if (recoveryRequested) {
+            return;
+        }
+        if (sqliteBusy) {
+            errorReporter.accept(new IllegalStateException(
+                    "HyperProtect consumer exceeded SQLite busy retry budget while flushing (drained=" + drained + ").", e));
+        }
+        else {
+            errorReporter.accept(e);
+        }
+    }
+
+    private int handleAbortedFlush(List<T> buffer, int drained, long shutdownDeadlineMillis, BooleanSupplier stopRequested) {
         queue.prepend(buffer);
         if (!Thread.currentThread().isInterrupted()
                 && (stopRequested == null || !stopRequested.getAsBoolean())

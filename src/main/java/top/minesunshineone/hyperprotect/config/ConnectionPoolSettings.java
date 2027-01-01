@@ -49,55 +49,73 @@ public final class ConnectionPoolSettings {
         return formatJdbcHost(host);
     }
 
+    private static final String INVALID_HOST_MESSAGE = "MySQL host must be a hostname or IP address";
+    private static final String FORBIDDEN_IPV6_CHARS = "[]?#/\\@,()";
+    private static final String FORBIDDEN_HOST_CHARS = "?#/\\@:,()[]%";
+
     static String formatJdbcHost(String host) {
-        if (host == null || host.isBlank()) {
-            throw new IllegalArgumentException("MySQL host must be a hostname or IP address");
+        if (host == null || host.isBlank() || containsWhitespaceOrControl(host)) {
+            throw new IllegalArgumentException(INVALID_HOST_MESSAGE);
         }
-        for (int i = 0; i < host.length(); i++) {
-            char c = host.charAt(i);
-            if (Character.isWhitespace(c) || Character.isISOControl(c)) {
-                throw new IllegalArgumentException("MySQL host must be a hostname or IP address");
-            }
+        if (isIpv6Candidate(host)) {
+            return formatIpv6JdbcHost(host);
         }
-        if (host.indexOf(':') >= 0 || host.indexOf('[') >= 0 || host.indexOf(']') >= 0) {
-            String ipv6Literal;
-            if (host.startsWith("[") && host.endsWith("]")) {
-                ipv6Literal = host.substring(1, host.length() - 1);
-            }
-            else if (host.indexOf('[') >= 0 || host.indexOf(']') >= 0) {
-                throw new IllegalArgumentException("MySQL host must be a hostname or IP address");
-            }
-            else {
-                ipv6Literal = host;
-            }
-            if (ipv6Literal.isEmpty() || ipv6Literal.indexOf(':') < 0) {
-                throw new IllegalArgumentException("MySQL host must be a hostname or IP address");
-            }
-            for (int i = 0; i < ipv6Literal.length(); i++) {
-                char c = ipv6Literal.charAt(i);
-                if (c == '[' || c == ']' || c == '?' || c == '#' || c == '/' || c == '\\' || c == '@' || c == ',' || c == '(' || c == ')') {
-                    throw new IllegalArgumentException("MySQL host must be a hostname or IP address");
-                }
-            }
-            try {
-                String bracketed = "[" + ipv6Literal + "]";
-                URI endpoint = new URI("mysql", null, bracketed, 3306, null, null, null);
-                if (!bracketed.equals(endpoint.getHost())) {
-                    throw new IllegalArgumentException("MySQL host must be a hostname or IP address");
-                }
-                return bracketed;
-            }
-            catch (URISyntaxException exception) {
-                throw new IllegalArgumentException("MySQL host must be a hostname or IP address", exception);
-            }
-        }
-        for (int i = 0; i < host.length(); i++) {
-            char c = host.charAt(i);
-            if (c == '?' || c == '#' || c == '/' || c == '\\' || c == '@' || c == ':' || c == ',' || c == '(' || c == ')' || c == '[' || c == ']' || c == '%') {
-                throw new IllegalArgumentException("MySQL host must be a hostname or IP address");
-            }
+        if (containsAnyChar(host, FORBIDDEN_HOST_CHARS)) {
+            throw new IllegalArgumentException(INVALID_HOST_MESSAGE);
         }
         return host;
+    }
+
+    private static boolean containsWhitespaceOrControl(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (Character.isWhitespace(c) || Character.isISOControl(c)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isIpv6Candidate(String host) {
+        return host.indexOf(':') >= 0 || host.indexOf('[') >= 0 || host.indexOf(']') >= 0;
+    }
+
+    private static boolean containsAnyChar(String value, String forbiddenChars) {
+        for (int i = 0; i < value.length(); i++) {
+            if (forbiddenChars.indexOf(value.charAt(i)) >= 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String extractIpv6Literal(String host) {
+        if (host.startsWith("[") && host.endsWith("]")) {
+            return host.substring(1, host.length() - 1);
+        }
+        if (host.indexOf('[') >= 0 || host.indexOf(']') >= 0) {
+            throw new IllegalArgumentException(INVALID_HOST_MESSAGE);
+        }
+        return host;
+    }
+
+    private static String formatIpv6JdbcHost(String host) {
+        String ipv6Literal = extractIpv6Literal(host);
+        if (ipv6Literal.isEmpty() || ipv6Literal.indexOf(':') < 0
+                || containsAnyChar(ipv6Literal, FORBIDDEN_IPV6_CHARS)) {
+            throw new IllegalArgumentException(INVALID_HOST_MESSAGE);
+        }
+        try {
+            String bracketed = "[" + ipv6Literal + "]";
+            URI endpoint = new URI("mysql", null, bracketed, 3306, null, null, null);
+            if (!bracketed.equals(endpoint.getHost())) {
+                throw new IllegalArgumentException(INVALID_HOST_MESSAGE);
+            }
+            return bracketed;
+        }
+        catch (URISyntaxException exception) {
+            throw new IllegalArgumentException(INVALID_HOST_MESSAGE, exception);
+        }
     }
 
     public static boolean isMariaDbConfigured() {
@@ -115,7 +133,7 @@ public final class ConnectionPoolSettings {
         if (explicitVendor != null) {
             return explicitVendor;
         }
-        DatabaseCapabilities capabilities = ConfigHandler.databaseCapabilities;
+        DatabaseCapabilities capabilities = ConfigHandler.databaseSnapshot().capabilities();
         if (capabilities != null && capabilities.vendor().isMySqlFamily()) {
             return capabilities.vendor();
         }
@@ -127,7 +145,7 @@ public final class ConnectionPoolSettings {
 
     public static String buildMysqlReadOnlySessionVariables(DatabaseVendor vendor) {
         return MysqlDialectProfile.readOnlySessionVariables(
-                vendor, ConfigHandler.databaseCapabilities,
+                vendor, ConfigHandler.databaseSnapshot().capabilities(),
                 ConfigHandler.READ_STATEMENT_TIMEOUT_MS,
                 ConfigHandler.READ_LOCK_TIMEOUT_MS / 1000);
     }
@@ -323,7 +341,7 @@ public final class ConnectionPoolSettings {
     // No TimescaleDB startup parameter until the extension and its catalog have been checked.
     // In particular, a failed repair must override even a database/role default of ON.
     private static String chunkSkippingOption(DatabaseType mode) {
-        var init = ConfigHandler.postgresInitResult;
+        var init = ConfigHandler.databaseSnapshot().initialization();
         if (mode != DatabaseType.POSTGRESQL_TIMESCALEDB || init == null || !init.effectiveMode().isTimescaleDB()
                 || !init.capabilities().supportsChunkSkipping()) {
             return "";
