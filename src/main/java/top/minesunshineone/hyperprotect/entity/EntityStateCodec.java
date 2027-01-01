@@ -160,59 +160,91 @@ public final class EntityStateCodec {
         if (state == null || state.isEmpty()) {
             return;
         }
+        restoreCustomName(entity, state);
+        restoreVariant(entity, state);
+        restoreInventory(entity, state);
+        restoreEquipment(entity, state);
+        restoreExtraState(entity, state);
+    }
 
-        if (state.size() > 0 && (state.get(0) == null || state.get(0) instanceof String)) {
-            entity.setCustomName((String) state.get(0));
+    private static void restoreCustomName(Entity entity, List<Object> state) {
+        Object nameObj = state.get(0);
+        if (nameObj == null || nameObj instanceof String) {
+            entity.setCustomName((String) nameObj);
         }
         if (state.size() > 1 && state.get(1) instanceof Boolean) {
             entity.setCustomNameVisible((Boolean) state.get(1));
         }
-        if (entity instanceof Boat && state.size() > 2 && state.get(2) instanceof String) {
-            BukkitAdapter.ADAPTER.setBoatVariant((Boat) entity, (String) state.get(2));
+    }
+
+    private static void restoreVariant(Entity entity, List<Object> state) {
+        if (state.size() <= 2 || !(state.get(2) instanceof String variant)) {
+            return;
         }
-        else if (isCushion(entity) && state.size() > 2 && state.get(2) instanceof String) {
-            try {
-                DyeColor color = DyeColor.valueOf((String) state.get(2));
-                if (entity instanceof Colorable) {
-                    ((Colorable) entity).setColor(color);
-                }
-                else {
-                    PaperAdapter.ADAPTER.setCushionColor(entity, color);
-                }
-            }
-            catch (IllegalArgumentException ignored) {
-            }
+        if (entity instanceof Boat boat) {
+            BukkitAdapter.ADAPTER.setBoatVariant(boat, variant);
         }
-        if (entity instanceof InventoryHolder && state.size() > 3 && state.get(3) instanceof List<?>) {
-            Inventory inventory = ((InventoryHolder) entity).getInventory();
-            ItemStack[] contents = deserializeInventoryState(state);
-            if (HorseContainerUtils.isHorseContainer(entity.getType())) {
-                HorseContainerUtils.setContents(entity, HorseContainerUtils.normalizeContents(entity.getType(), contents));
+        else if (isCushion(entity)) {
+            restoreCushionColor(entity, variant);
+        }
+    }
+
+    private static void restoreCushionColor(Entity entity, String variant) {
+        try {
+            DyeColor color = DyeColor.valueOf(variant);
+            if (entity instanceof Colorable colorable) {
+                colorable.setColor(color);
             }
             else {
-                inventory.setContents(java.util.Arrays.copyOf(contents, inventory.getSize()));
+                PaperAdapter.ADAPTER.setCushionColor(entity, color);
             }
         }
-        if (entity instanceof LivingEntity && state.size() > 4 && state.get(4) instanceof List<?>) {
-            EntityEquipment equipment = ((LivingEntity) entity).getEquipment();
-            List<?> equipmentData = (List<?>) state.get(4);
-            if (equipment != null) {
-                equipment.setItemInMainHand(getItem(equipmentData, 0));
-                equipment.setItemInOffHand(getItem(equipmentData, 1));
-                equipment.setBoots(getItem(equipmentData, 2));
-                equipment.setLeggings(getItem(equipmentData, 3));
-                equipment.setChestplate(getItem(equipmentData, 4));
-                equipment.setHelmet(getItem(equipmentData, 5));
+        catch (IllegalArgumentException ignored) {
+            // Ignore unknown legacy dye color names
+        }
+    }
+
+    private static void restoreInventory(Entity entity, List<Object> state) {
+        if (!(entity instanceof InventoryHolder holder) || state.size() <= 3 || !(state.get(3) instanceof List<?>)) {
+            return;
+        }
+        Inventory inventory = holder.getInventory();
+        ItemStack[] contents = deserializeInventoryState(state);
+        if (HorseContainerUtils.isHorseContainer(entity.getType())) {
+            HorseContainerUtils.setContents(entity, HorseContainerUtils.normalizeContents(entity.getType(), contents));
+        }
+        else {
+            inventory.setContents(Arrays.copyOf(contents, inventory.getSize()));
+        }
+    }
+
+    private static void restoreEquipment(Entity entity, List<Object> state) {
+        if (!(entity instanceof LivingEntity living) || state.size() <= 4 || !(state.get(4) instanceof List<?> equipmentData)) {
+            return;
+        }
+        EntityEquipment equipment = living.getEquipment();
+        if (equipment != null) {
+            equipment.setItemInMainHand(getItem(equipmentData, 0));
+            equipment.setItemInOffHand(getItem(equipmentData, 1));
+            equipment.setBoots(getItem(equipmentData, 2));
+            equipment.setLeggings(getItem(equipmentData, 3));
+            equipment.setChestplate(getItem(equipmentData, 4));
+            equipment.setHelmet(getItem(equipmentData, 5));
+        }
+    }
+
+    private static void restoreExtraState(Entity entity, List<Object> state) {
+        if (state.size() <= 5) {
+            return;
+        }
+        Object extra = state.get(5);
+        if (isCushion(entity) && extra instanceof List<?> rotation) {
+            if (rotation.size() == 2 && rotation.get(0) instanceof Number yaw && rotation.get(1) instanceof Number pitch) {
+                entity.setRotation(yaw.floatValue(), pitch.floatValue());
             }
         }
-        if (isCushion(entity) && state.size() > 5 && state.get(5) instanceof List<?>) {
-            List<?> rotation = (List<?>) state.get(5);
-            if (rotation.size() == 2 && rotation.get(0) instanceof Number && rotation.get(1) instanceof Number) {
-                entity.setRotation(((Number) rotation.get(0)).floatValue(), ((Number) rotation.get(1)).floatValue());
-            }
-        }
-        else if (entity instanceof LivingEntity && state.size() > 5) {
-            LivingEntityDetails.restoreBody(((LivingEntity) entity).getEquipment(), state.get(5));
+        else if (entity instanceof LivingEntity living) {
+            LivingEntityDetails.restoreBody(living.getEquipment(), extra);
         }
     }
 

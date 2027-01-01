@@ -120,193 +120,206 @@ public class ItemMetaHandler {
 
     public static List<List<Map<String, Object>>> serialize(ItemStack item, Material type, String faceData, int slot) {
         List<List<Map<String, Object>>> metadata = new ArrayList<>();
-        List<Map<String, Object>> list = new ArrayList<>();
-        List<Object> modifiers = new ArrayList<>();
+        List<Object> modifiers = Collections.emptyList();
 
         if (item != null && item.hasItemMeta() && item.getItemMeta() != null) {
             ItemMeta itemMeta = item.getItemMeta().clone();
+            modifiers = extractAttributeModifiers(itemMeta);
+            serializeItemMeta(itemMeta, metadata, slot);
+        }
 
-            if (itemMeta.hasAttributeModifiers()) {
-                for (Map.Entry<Attribute, AttributeModifier> entry : itemMeta.getAttributeModifiers().entries()) {
-                    Map<Object, Map<String, Object>> attributeList = new HashMap<>();
-                    Attribute attribute = entry.getKey();
-                    AttributeModifier modifier = entry.getValue();
+        if (type != null && type.equals(Material.ARMOR_STAND)) {
+            appendNamedEntry(metadata, "slot", slot);
+        }
 
-                    itemMeta.removeAttributeModifier(attribute, modifier);
-                    attributeList.put(BukkitAdapter.ADAPTER.getRegistryKey(attribute), modifier.serialize());
-                    modifiers.add(attributeList);
-                }
+        if (faceData != null && !faceData.isEmpty()) {
+            appendNamedEntry(metadata, "facing", faceData);
+        }
+
+        if (!modifiers.isEmpty()) {
+            appendNamedEntry(metadata, "modifiers", modifiers);
+        }
+
+        appendCraftEngineMeta(item, metadata);
+        return metadata;
+    }
+
+    private static List<Object> extractAttributeModifiers(ItemMeta itemMeta) {
+        List<Object> modifiers = new ArrayList<>();
+        if (itemMeta.hasAttributeModifiers()) {
+            for (Map.Entry<Attribute, AttributeModifier> entry : itemMeta.getAttributeModifiers().entries()) {
+                Map<Object, Map<String, Object>> attributeList = new HashMap<>();
+                Attribute attribute = entry.getKey();
+                AttributeModifier modifier = entry.getValue();
+
+                itemMeta.removeAttributeModifier(attribute, modifier);
+                attributeList.put(BukkitAdapter.ADAPTER.getRegistryKey(attribute), modifier.serialize());
+                modifiers.add(attributeList);
             }
+        }
+        return modifiers;
+    }
 
-            if (itemMeta instanceof LeatherArmorMeta) {
-                LeatherArmorMeta meta = (LeatherArmorMeta) itemMeta;
-                LeatherArmorMeta subMeta = meta.clone();
-
-                if (Bukkit.getServer() != null && Bukkit.getServer().getItemFactory() != null) {
-                    meta.setColor(Bukkit.getServer().getItemFactory().getDefaultLeatherColor());
-                }
-                list.add(meta.serialize());
-                metadata.add(list);
-
-                list = new ArrayList<>();
-                list.add(subMeta.getColor().serialize());
-                metadata.add(list);
-            }
-            else if (itemMeta instanceof PotionMeta) {
-                PotionMeta meta = (PotionMeta) itemMeta;
-                PotionMeta subMeta = meta.clone();
-                meta.setColor(null);
-                meta.clearCustomEffects();
-                list.add(meta.serialize());
-
-                if (subMeta.hasColor()) {
-                    list.add(subMeta.getColor().serialize());
-                }
-                metadata.add(list);
-
-                if (subMeta.hasCustomEffects()) {
-                    for (PotionEffect effect : subMeta.getCustomEffects()) {
-                        list = new ArrayList<>();
-                        list.add(effect.serialize());
-                        metadata.add(list);
-                    }
-                }
-            }
-            else if (itemMeta instanceof FireworkMeta) {
-                FireworkMeta meta = (FireworkMeta) itemMeta;
-                FireworkMeta subMeta = meta.clone();
-                meta.clearEffects();
-                list.add(meta.serialize());
-                metadata.add(list);
-
-                if (subMeta.hasEffects()) {
-                    for (FireworkEffect effect : subMeta.getEffects()) {
-                        serializeFireworkEffect(effect, metadata);
-                    }
-                }
-            }
-            else if (itemMeta instanceof FireworkEffectMeta) {
-                FireworkEffectMeta meta = (FireworkEffectMeta) itemMeta;
-                FireworkEffectMeta subMeta = meta.clone();
-                meta.setEffect(null);
-                list.add(meta.serialize());
-                metadata.add(list);
-
-                if (subMeta.hasEffect()) {
-                    FireworkEffect effect = subMeta.getEffect();
-                    serializeFireworkEffect(effect, metadata);
-                }
-            }
-            else if (itemMeta instanceof BannerMeta) {
-                BannerMeta meta = (BannerMeta) itemMeta;
-                BannerMeta subMeta = (BannerMeta) meta.clone();
-                meta.setPatterns(new ArrayList<>());
-                list.add(meta.serialize());
-                metadata.add(list);
-
-                for (Pattern pattern : subMeta.getPatterns()) {
-                    list = new ArrayList<>();
-                    list.add(pattern.serialize());
-                    metadata.add(list);
-                }
-            }
-            else if (itemMeta instanceof CrossbowMeta) {
-                CrossbowMeta meta = (CrossbowMeta) itemMeta;
-                CrossbowMeta subMeta = (CrossbowMeta) meta.clone();
-                meta.setChargedProjectiles(null);
-                list.add(meta.serialize());
-                metadata.add(list);
-
-                if (subMeta.hasChargedProjectiles()) {
-                    list = new ArrayList<>();
-
-                    for (ItemStack chargedProjectile : subMeta.getChargedProjectiles()) {
-                        Map<String, Object> itemMap = ItemUtils.serializeItemStack(chargedProjectile, null, slot);
-                        if (itemMap.size() > 0) {
-                            list.add(itemMap);
-                        }
-                    }
-
-                    metadata.add(list);
-                }
-            }
-            else if (itemMeta instanceof MapMeta) {
-                MapMeta meta = (MapMeta) itemMeta;
-                MapMeta subMeta = meta.clone();
-                meta.setColor(null);
-                list.add(meta.serialize());
-                metadata.add(list);
-
-                if (subMeta.hasColor()) {
-                    list = new ArrayList<>();
-                    list.add(subMeta.getColor().serialize());
-                    metadata.add(list);
-                }
-            }
-            else if (itemMeta instanceof SuspiciousStewMeta) {
-                SuspiciousStewMeta meta = (SuspiciousStewMeta) itemMeta;
-                SuspiciousStewMeta subMeta = meta.clone();
-                meta.clearCustomEffects();
-                list.add(meta.serialize());
-                metadata.add(list);
-
-                if (subMeta.hasCustomEffects()) {
-                    for (PotionEffect effect : subMeta.getCustomEffects()) {
-                        list = new ArrayList<>();
-                        list.add(effect.serialize());
-                        metadata.add(list);
-                    }
-                }
-            }
-            else if (!BukkitAdapter.ADAPTER.getItemMeta(itemMeta, list, metadata, slot)) {
+    private static void serializeItemMeta(ItemMeta itemMeta, List<List<Map<String, Object>>> metadata, int slot) {
+        if (itemMeta instanceof LeatherArmorMeta) {
+            serializeLeatherArmorMeta((LeatherArmorMeta) itemMeta, metadata);
+        }
+        else if (itemMeta instanceof PotionMeta) {
+            serializePotionMeta((PotionMeta) itemMeta, metadata);
+        }
+        else if (itemMeta instanceof FireworkMeta) {
+            serializeFireworkMeta((FireworkMeta) itemMeta, metadata);
+        }
+        else if (itemMeta instanceof FireworkEffectMeta) {
+            serializeFireworkEffectMeta((FireworkEffectMeta) itemMeta, metadata);
+        }
+        else if (itemMeta instanceof BannerMeta) {
+            serializeBannerMeta((BannerMeta) itemMeta, metadata);
+        }
+        else if (itemMeta instanceof CrossbowMeta) {
+            serializeCrossbowMeta((CrossbowMeta) itemMeta, metadata, slot);
+        }
+        else if (itemMeta instanceof MapMeta) {
+            serializeMapMeta((MapMeta) itemMeta, metadata);
+        }
+        else if (itemMeta instanceof SuspiciousStewMeta) {
+            serializeSuspiciousStewMeta((SuspiciousStewMeta) itemMeta, metadata);
+        }
+        else {
+            List<Map<String, Object>> list = new ArrayList<>();
+            if (!BukkitAdapter.ADAPTER.getItemMeta(itemMeta, list, metadata, slot)) {
                 list.add(itemMeta.serialize());
                 metadata.add(list);
             }
         }
+    }
 
-        if (type != null && type.equals(Material.ARMOR_STAND)) {
-            Map<String, Object> meta = new HashMap<>();
-            meta.put("slot", slot);
-            list = new ArrayList<>();
-            list.add(meta);
-            metadata.add(list);
+    private static void serializeLeatherArmorMeta(LeatherArmorMeta meta, List<List<Map<String, Object>>> metadata) {
+        LeatherArmorMeta subMeta = meta.clone();
+        if (Bukkit.getServer() != null && Bukkit.getServer().getItemFactory() != null) {
+            meta.setColor(Bukkit.getServer().getItemFactory().getDefaultLeatherColor());
         }
+        addSingleEntry(metadata, meta.serialize());
+        addSingleEntry(metadata, subMeta.getColor().serialize());
+    }
 
-        if (faceData != null && faceData.length() > 0) {
-            Map<String, Object> meta = new HashMap<>();
-            meta.put("facing", faceData);
-            list = new ArrayList<>();
-            list.add(meta);
-            metadata.add(list);
+    private static void serializePotionMeta(PotionMeta meta, List<List<Map<String, Object>>> metadata) {
+        PotionMeta subMeta = meta.clone();
+        meta.setColor(null);
+        meta.clearCustomEffects();
+
+        List<Map<String, Object>> list = new ArrayList<>();
+        list.add(meta.serialize());
+        if (subMeta.hasColor()) {
+            list.add(subMeta.getColor().serialize());
         }
+        metadata.add(list);
 
-        if (modifiers.size() > 0) {
-            Map<String, Object> meta = new HashMap<>();
-            meta.put("modifiers", modifiers);
-            list = new ArrayList<>();
-            list.add(meta);
-            metadata.add(list);
-        }
-
-        if (item != null) {
-            String customId = CraftEngineBridge.getCustomItemId(item);
-            if (customId != null && !customId.isEmpty()) {
-                Map<String, Object> ceMeta = new LinkedHashMap<>(3);
-                ceMeta.put(KEY_CE_ID, customId);
-                if (item.getType() != null) {
-                    ceMeta.put(KEY_BASE_MAT, item.getType().getKey().toString());
-                }
-                byte[] rawBytes = serializeRawItemBytes(item);
-                if (rawBytes != null && rawBytes.length > 0 && rawBytes.length <= 65_536) {
-                    ceMeta.put(KEY_RAW_ITEM, rawBytes);
-                }
-                list = new ArrayList<>(1);
-                list.add(ceMeta);
-                metadata.add(list);
+        if (subMeta.hasCustomEffects()) {
+            for (PotionEffect effect : subMeta.getCustomEffects()) {
+                addSingleEntry(metadata, effect.serialize());
             }
         }
+    }
 
-        return metadata;
+    private static void serializeFireworkMeta(FireworkMeta meta, List<List<Map<String, Object>>> metadata) {
+        FireworkMeta subMeta = meta.clone();
+        meta.clearEffects();
+        addSingleEntry(metadata, meta.serialize());
+        if (subMeta.hasEffects()) {
+            for (FireworkEffect effect : subMeta.getEffects()) {
+                serializeFireworkEffect(effect, metadata);
+            }
+        }
+    }
+
+    private static void serializeFireworkEffectMeta(FireworkEffectMeta meta, List<List<Map<String, Object>>> metadata) {
+        FireworkEffectMeta subMeta = meta.clone();
+        meta.setEffect(null);
+        addSingleEntry(metadata, meta.serialize());
+        if (subMeta.hasEffect()) {
+            serializeFireworkEffect(subMeta.getEffect(), metadata);
+        }
+    }
+
+    private static void serializeBannerMeta(BannerMeta meta, List<List<Map<String, Object>>> metadata) {
+        BannerMeta subMeta = (BannerMeta) meta.clone();
+        meta.setPatterns(new ArrayList<>());
+        addSingleEntry(metadata, meta.serialize());
+        for (Pattern pattern : subMeta.getPatterns()) {
+            addSingleEntry(metadata, pattern.serialize());
+        }
+    }
+
+    private static void serializeCrossbowMeta(CrossbowMeta meta, List<List<Map<String, Object>>> metadata, int slot) {
+        CrossbowMeta subMeta = (CrossbowMeta) meta.clone();
+        meta.setChargedProjectiles(null);
+        addSingleEntry(metadata, meta.serialize());
+
+        if (subMeta.hasChargedProjectiles()) {
+            List<Map<String, Object>> projectiles = new ArrayList<>();
+            for (ItemStack chargedProjectile : subMeta.getChargedProjectiles()) {
+                Map<String, Object> itemMap = ItemUtils.serializeItemStack(chargedProjectile, null, slot);
+                if (!itemMap.isEmpty()) {
+                    projectiles.add(itemMap);
+                }
+            }
+            metadata.add(projectiles);
+        }
+    }
+
+    private static void serializeMapMeta(MapMeta meta, List<List<Map<String, Object>>> metadata) {
+        MapMeta subMeta = meta.clone();
+        meta.setColor(null);
+        addSingleEntry(metadata, meta.serialize());
+        if (subMeta.hasColor()) {
+            addSingleEntry(metadata, subMeta.getColor().serialize());
+        }
+    }
+
+    private static void serializeSuspiciousStewMeta(SuspiciousStewMeta meta, List<List<Map<String, Object>>> metadata) {
+        SuspiciousStewMeta subMeta = meta.clone();
+        meta.clearCustomEffects();
+        addSingleEntry(metadata, meta.serialize());
+        if (subMeta.hasCustomEffects()) {
+            for (PotionEffect effect : subMeta.getCustomEffects()) {
+                addSingleEntry(metadata, effect.serialize());
+            }
+        }
+    }
+
+    private static void addSingleEntry(List<List<Map<String, Object>>> metadata, Map<String, Object> entry) {
+        List<Map<String, Object>> list = new ArrayList<>();
+        list.add(entry);
+        metadata.add(list);
+    }
+
+    private static void appendNamedEntry(List<List<Map<String, Object>>> metadata, String key, Object value) {
+        Map<String, Object> meta = new HashMap<>();
+        meta.put(key, value);
+        addSingleEntry(metadata, meta);
+    }
+
+    private static void appendCraftEngineMeta(ItemStack item, List<List<Map<String, Object>>> metadata) {
+        if (item == null) {
+            return;
+        }
+        String customId = CraftEngineBridge.getCustomItemId(item);
+        if (customId == null || customId.isEmpty()) {
+            return;
+        }
+        Map<String, Object> ceMeta = new LinkedHashMap<>(3);
+        ceMeta.put(KEY_CE_ID, customId);
+        if (item.getType() != null) {
+            ceMeta.put(KEY_BASE_MAT, item.getType().getKey().toString());
+        }
+        byte[] rawBytes = serializeRawItemBytes(item);
+        if (rawBytes != null && rawBytes.length > 0 && rawBytes.length <= 65_536) {
+            ceMeta.put(KEY_RAW_ITEM, rawBytes);
+        }
+        List<Map<String, Object>> list = new ArrayList<>(1);
+        list.add(ceMeta);
+        metadata.add(list);
     }
 
     private static byte[] serializeRawItemBytes(ItemStack item) {

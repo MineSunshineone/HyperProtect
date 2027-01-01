@@ -1,28 +1,15 @@
 package net.coreprotect.utility.serialize;
 
-import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collection;
-import java.util.Comparator;
-import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.TreeMap;
-import java.util.UUID;
 
 import org.bukkit.DyeColor;
-import org.bukkit.FireworkEffect;
-import org.bukkit.Keyed;
-import org.bukkit.NamespacedKey;
-import org.bukkit.Sound;
-import org.bukkit.configuration.serialization.ConfigurationSerializable;
-import org.bukkit.potion.PotionEffectType;
 
 
 public final class BlockMetaCodec {
@@ -52,34 +39,6 @@ public final class BlockMetaCodec {
     private static final String DESCRIPTION = "Block metadata";
     private static final int MAGIC_FIRST = 'C';
     private static final int MAGIC_SECOND = 'B';
-    private static final int VERSION = 1;
-
-    private static final int NULL = 0;
-    private static final int FALSE = 1;
-    private static final int TRUE = 2;
-    private static final int INTEGER = 3;
-    private static final int STRING = 4;
-    private static final int LIST = 5;
-    private static final int MAP = 6;
-    private static final int BYTE = 7;
-    private static final int SHORT = 8;
-    private static final int LONG = 9;
-    private static final int FLOAT = 10;
-    private static final int DOUBLE = 11;
-    private static final int SPECIAL_DOUBLE = 12;
-    private static final int UUID_VALUE = 13;
-    private static final int BYTE_ARRAY = 14;
-    private static final int INT_ARRAY = 15;
-    private static final int LONG_ARRAY = 16;
-    private static final int SET = 17;
-    private static final int DYE_COLOR = 18;
-    private static final int FIREWORK_TYPE = 19;
-    private static final int CONFIGURATION = 20;
-    private static final int ENUM = 21;
-    private static final int DOUBLE_ZERO = 22;
-    private static final int DOUBLE_ONE = 23;
-    private static final int DOUBLE_INTEGER = 24;
-    private static final int DOUBLE_FLOAT = 25;
     private static final int LEGACY_ITEM = 26;
     private static final int STRING_KEY_ITEM = 27;
 
@@ -90,18 +49,6 @@ public final class BlockMetaCodec {
     private static final int ITEM_EXTENSIONS = 1 << 4;
     private static final int ITEM_FLAGS = ITEM_DATA_VERSION | ITEM_SCHEMA_VERSION | ITEM_METADATA | ITEM_BASE_EXTENSIONS | ITEM_EXTENSIONS;
 
-    private static final int STRING_LITERAL = 0;
-    private static final int STRING_DICTIONARY_VALUE = 1;
-    private static final int STRING_MINECRAFT = 2;
-    private static final int STRING_REFERENCE = 3;
-    private static final String MINECRAFT_PREFIX = "minecraft:";
-    private static final String[] DYE_COLORS = {
-            "WHITE", "ORANGE", "MAGENTA", "LIGHT_BLUE", "YELLOW", "LIME", "PINK", "GRAY",
-            "LIGHT_GRAY", "CYAN", "PURPLE", "BLUE", "BROWN", "GREEN", "RED", "BLACK"
-    };
-    private static final String[] FIREWORK_TYPES = {
-            "BALL", "BALL_LARGE", "STAR", "CREEPER", "BURST"
-    };
     private static final String[] STRING_DICTIONARY = {
             "meta-type",
             "enchants",
@@ -180,7 +127,7 @@ public final class BlockMetaCodec {
         BinaryOutput output = new BinaryOutput();
         output.write(MAGIC_FIRST);
         output.write(MAGIC_SECOND);
-        output.write(VERSION);
+        output.write(BinaryCodecSupport.CODEC_VERSION);
         output.write(kind.code);
         switch (kind) {
             case COMMAND:
@@ -193,7 +140,7 @@ public final class BlockMetaCodec {
                 encodeShulker(output, metadata);
                 break;
             case GENERIC:
-                encodeValue(output, metadata, 1);
+                output.writeValue(metadata, 1);
                 break;
             default:
                 throw new IllegalStateException("Unsupported block metadata kind " + kind);
@@ -287,15 +234,15 @@ public final class BlockMetaCodec {
     }
 
     private static boolean isBanner(List<Object> metadata) {
-        if (!(metadata.get(0) instanceof DyeColor color) || colorIdentifier(color.name()) < 0) {
+        if (!(metadata.get(0) instanceof DyeColor color) || BinaryCodecSupport.colorIdentifier(color.name()) < 0) {
             return false;
         }
         for (int index = 1; index < metadata.size(); index++) {
-            if (!(metadata.get(index) instanceof Map<?, ?>)) {
+            if (!(metadata.get(index) instanceof Map<?, ?> pattern)) {
                 return false;
             }
-            Map<?, ?> pattern = (Map<?, ?>) metadata.get(index);
-            if (!(pattern.get("color") instanceof String) || colorIdentifier((String) pattern.get("color")) < 0
+            if (!(pattern.get("color") instanceof String colorName)
+                    || BinaryCodecSupport.colorIdentifier(colorName) < 0
                     || !(pattern.get("pattern") instanceof String)) {
                 return false;
             }
@@ -320,16 +267,16 @@ public final class BlockMetaCodec {
     }
 
     private static void encodeBanner(BinaryOutput output, List<Object> metadata) {
-        output.write(BinaryCodecSupport.requireIdentifier(colorIdentifier(((DyeColor) metadata.get(0)).name())));
+        output.write(BinaryCodecSupport.requireIdentifier(BinaryCodecSupport.colorIdentifier(((DyeColor) metadata.get(0)).name())));
         output.writeLength(metadata.size() - 1);
         for (int index = 1; index < metadata.size(); index++) {
             Map<?, ?> pattern = (Map<?, ?>) metadata.get(index);
-            output.write(BinaryCodecSupport.requireIdentifier(colorIdentifier((String) pattern.get("color"))));
+            output.write(BinaryCodecSupport.requireIdentifier(BinaryCodecSupport.colorIdentifier((String) pattern.get("color"))));
             output.writeString((String) pattern.get("pattern"));
             Map<Object, Object> extensions = withoutKeys(pattern, "color", "pattern");
             output.write(extensions.isEmpty() ? 0 : 1);
             if (!extensions.isEmpty()) {
-                encodeValue(output, extensions, 2);
+                output.writeValue(extensions, 2);
             }
         }
     }
@@ -341,224 +288,8 @@ public final class BlockMetaCodec {
         }
     }
 
-    private static void encodeValue(BinaryOutput output, Object value, int depth) {
-        BinaryCodecSupport.requireDepth(DESCRIPTION, depth);
-        if (value == null) {
-            output.write(NULL);
-        }
-        else if (value instanceof Boolean) {
-            output.write((Boolean) value ? TRUE : FALSE);
-        }
-        else if (value instanceof String) {
-            output.write(STRING);
-            output.writeString((String) value);
-        }
-        else if (value instanceof Integer) {
-            output.write(INTEGER);
-            output.writeZigZag((Integer) value);
-        }
-        else if (value instanceof Double) {
-            encodeDouble(output, (Double) value);
-        }
-        else if (value instanceof Byte) {
-            output.write(BYTE);
-            output.write((Byte) value);
-        }
-        else if (value instanceof Short) {
-            output.write(SHORT);
-            output.writeZigZag((Short) value);
-        }
-        else if (value instanceof Long) {
-            output.write(LONG);
-            output.writeZigZag((Long) value);
-        }
-        else if (value instanceof Float) {
-            output.write(FLOAT);
-            output.writeInt(Float.floatToIntBits((Float) value));
-        }
-        else if (value instanceof UUID) {
-            UUID uuid = (UUID) value;
-            output.write(UUID_VALUE);
-            output.writeLong(uuid.getMostSignificantBits());
-            output.writeLong(uuid.getLeastSignificantBits());
-        }
-        else if (value instanceof byte[]) {
-            byte[] bytes = (byte[]) value;
-            output.write(BYTE_ARRAY);
-            output.writeByteLength(bytes.length);
-            output.write(bytes, 0, bytes.length);
-        }
-        else if (value instanceof int[]) {
-            int[] values = (int[]) value;
-            output.write(INT_ARRAY);
-            output.writeLength(values.length);
-            for (int item : values) {
-                output.writeZigZag(item);
-            }
-        }
-        else if (value instanceof long[]) {
-            long[] values = (long[]) value;
-            output.write(LONG_ARRAY);
-            output.writeLength(values.length);
-            for (long item : values) {
-                output.writeZigZag(item);
-            }
-        }
-        else if (value instanceof DyeColor) {
-            output.write(DYE_COLOR);
-            output.write(BinaryCodecSupport.requireIdentifier(colorIdentifier(((DyeColor) value).name())));
-        }
-        else if (value instanceof FireworkEffect.Type) {
-            output.write(FIREWORK_TYPE);
-            output.write(BinaryCodecSupport.requireIdentifier(fireworkIdentifier(((FireworkEffect.Type) value).name())));
-        }
-        else if (value instanceof NamespacedKey) {
-            output.write(STRING);
-            output.writeString(value.toString());
-        }
-        else if (value instanceof BinaryCodecSupport.ConfigurationValue) {
-            encodeConfigurationValue(output, (BinaryCodecSupport.ConfigurationValue) value, depth);
-        }
-        else if (value instanceof ConfigurationSerializable) {
-            encodeConfigurationValue(output, BinaryCodecSupport.configurationValue((ConfigurationSerializable) value, DESCRIPTION), depth);
-        }
-        else if (value instanceof Keyed || value instanceof Sound || value instanceof PotionEffectType) {
-            output.write(STRING);
-            output.writeString(BinaryCodecSupport.registryKey(value, DESCRIPTION));
-        }
-        else if (value instanceof BinaryCodecSupport.EnumValue) {
-            encodeEnum(output, (BinaryCodecSupport.EnumValue) value);
-        }
-        else if (value instanceof Enum<?>) {
-            encodeEnum(output, BinaryCodecSupport.enumValue((Enum<?>) value, DESCRIPTION));
-        }
-        else if (value instanceof Set<?>) {
-            encodeSet(output, (Set<?>) value, depth);
-        }
-        else if (value instanceof Collection<?>) {
-            Collection<?> values = (Collection<?>) value;
-            output.write(LIST);
-            output.writeLength(values.size());
-            for (Object item : values) {
-                encodeValue(output, item, depth + 1);
-            }
-        }
-        else if (value instanceof Map<?, ?>) {
-            Map<?, ?> map = (Map<?, ?>) value;
-            int itemType = itemKeyType(map);
-            if (itemType != 0) {
-                output.write(itemType);
-                encodeItem(output, map, itemType, depth);
-            }
-            else {
-                output.write(MAP);
-                encodeMapBody(output, map, depth);
-            }
-        }
-        else {
-            throw new IllegalArgumentException("Unsupported block metadata value " + value.getClass().getName());
-        }
-    }
-
-    private static void encodeDouble(BinaryOutput output, double value) {
-        if (!Double.isFinite(value)) {
-            output.write(SPECIAL_DOUBLE);
-            output.write(Double.isNaN(value) ? 0 : value > 0 ? 1 : 2);
-            return;
-        }
-        switch (BinaryCodecSupport.compactDoubleType(value)) {
-            case ZERO:
-                output.write(DOUBLE_ZERO);
-                break;
-            case ONE:
-                output.write(DOUBLE_ONE);
-                break;
-            case INTEGER:
-                output.write(DOUBLE_INTEGER);
-                output.writeZigZag((long) value);
-                break;
-            case FLOAT:
-                output.write(DOUBLE_FLOAT);
-                output.writeInt(Float.floatToIntBits((float) value));
-                break;
-            case RAW:
-                output.write(DOUBLE);
-                output.writeLong(Double.doubleToLongBits(value));
-                break;
-            default:
-                throw new IllegalStateException("Unsupported compact double type");
-        }
-    }
-
-    private static void encodeConfigurationValue(BinaryOutput output, BinaryCodecSupport.ConfigurationValue configuration, int depth) {
-        output.write(CONFIGURATION);
-        output.writeString(configuration.alias());
-        encodeStringMapBody(output, configuration.values(), depth);
-    }
-
-    private static void encodeEnum(BinaryOutput output, BinaryCodecSupport.EnumValue value) {
-        output.write(ENUM);
-        output.writeString(value.typeName);
-        output.writeString(value.constant);
-    }
-
-    private static void encodeSet(BinaryOutput output, Set<?> values, int depth) {
-        List<EncodedValue> sorted = new ArrayList<>(values.size());
-        for (Object value : values) {
-            sorted.add(new EncodedValue(value, encodeIsolated(value, depth + 1)));
-        }
-        sorted.sort(Comparator.comparing(EncodedValue::getEncoded, BinaryCodecSupport::compareBytes));
-        output.write(SET);
-        output.writeLength(sorted.size());
-        byte[] previous = null;
-        for (EncodedValue value : sorted) {
-            if (previous != null && BinaryCodecSupport.compareBytes(previous, value.encoded) == 0) {
-                throw new IllegalArgumentException("Block metadata set contains duplicate encoded values");
-            }
-            encodeValue(output, value.value, depth + 1);
-            previous = value.encoded;
-        }
-    }
-
-    private static void encodeMapBody(BinaryOutput output, Map<?, ?> values, int depth) {
-        List<EncodedEntry> entries = new ArrayList<>(values.size());
-        for (Map.Entry<?, ?> entry : values.entrySet()) {
-            entries.add(new EncodedEntry(entry.getKey(), entry.getValue(), encodeIsolated(entry.getKey(), depth + 1)));
-        }
-        entries.sort(Comparator.comparing(EncodedEntry::getEncodedKey, BinaryCodecSupport::compareBytes));
-        output.writeLength(entries.size());
-        byte[] previous = null;
-        for (EncodedEntry entry : entries) {
-            if (previous != null && BinaryCodecSupport.compareBytes(previous, entry.encodedKey) == 0) {
-                throw new IllegalArgumentException("Block metadata map contains duplicate encoded keys");
-            }
-            encodeValue(output, entry.key, depth + 1);
-            encodeValue(output, entry.value, depth + 1);
-            previous = entry.encodedKey;
-        }
-    }
-
-    private static void encodeStringMapBody(BinaryOutput output, Map<?, ?> values, int depth) {
-        Map<String, Object> sorted = new TreeMap<>();
-        for (Map.Entry<?, ?> entry : values.entrySet()) {
-            String key = BinaryCodecSupport.sanitizeMetadataText(BinaryCodecSupport.mapKey(entry.getKey(), DESCRIPTION));
-            BinaryCodecSupport.validateUnicode(DESCRIPTION, key);
-            if (sorted.containsKey(key)) {
-                throw new IllegalArgumentException("Duplicate block metadata map key " + key);
-            }
-            sorted.put(key, entry.getValue());
-        }
-        output.writeLength(sorted.size());
-        for (Map.Entry<String, Object> entry : sorted.entrySet()) {
-            output.writeString(entry.getKey());
-            encodeValue(output, entry.getValue(), depth + 1);
-        }
-    }
-
     private static byte[] encodeIsolated(Object value, int depth) {
-        BinaryOutput output = new BinaryOutput();
-        encodeValue(output, value, depth);
-        return output.toByteArray();
+        return new BinaryOutput().encodeIsolated(value, depth);
     }
 
     private static int itemKeyType(Map<?, ?> item) {
@@ -568,10 +299,9 @@ public final class BlockMetaCodec {
             return 0;
         }
         Object baseValue = item.get(legacy ? 0 : "0");
-        if (!(baseValue instanceof Map<?, ?>)) {
+        if (!(baseValue instanceof Map<?, ?> base)) {
             return 0;
         }
-        Map<?, ?> base = (Map<?, ?>) baseValue;
         if (!(base.get("id") instanceof String) || !(base.get("count") instanceof Integer)) {
             return 0;
         }
@@ -591,6 +321,30 @@ public final class BlockMetaCodec {
         Map<?, ?> base = (Map<?, ?>) item.get(baseKey);
         Map<Object, Object> baseExtensions = withoutKeys(base, "id", "count", "DataVersion", "schema_version");
         Map<Object, Object> extensions = withoutKeys(item, baseKey, metadataKey);
+        int flags = computeItemFlags(base, item, metadataKey, baseExtensions, extensions);
+
+        output.writeString((String) base.get("id"));
+        output.writeZigZag((Integer) base.get("count"));
+        output.write(flags);
+        if ((flags & ITEM_DATA_VERSION) != 0) {
+            output.writeZigZag((Integer) base.get("DataVersion"));
+        }
+        if ((flags & ITEM_SCHEMA_VERSION) != 0) {
+            output.writeZigZag((Integer) base.get("schema_version"));
+        }
+        if ((flags & ITEM_BASE_EXTENSIONS) != 0) {
+            output.writeValue(baseExtensions, depth + 1);
+        }
+        if ((flags & ITEM_METADATA) != 0) {
+            output.writeValue(item.get(metadataKey), depth + 1);
+        }
+        if ((flags & ITEM_EXTENSIONS) != 0) {
+            output.writeValue(extensions, depth + 1);
+        }
+    }
+
+    private static int computeItemFlags(Map<?, ?> base, Map<?, ?> item, Object metadataKey,
+            Map<Object, Object> baseExtensions, Map<Object, Object> extensions) {
         int flags = 0;
         if (base.containsKey("DataVersion")) {
             flags |= ITEM_DATA_VERSION;
@@ -607,25 +361,7 @@ public final class BlockMetaCodec {
         if (!extensions.isEmpty()) {
             flags |= ITEM_EXTENSIONS;
         }
-
-        output.writeString((String) base.get("id"));
-        output.writeZigZag((Integer) base.get("count"));
-        output.write(flags);
-        if ((flags & ITEM_DATA_VERSION) != 0) {
-            output.writeZigZag((Integer) base.get("DataVersion"));
-        }
-        if ((flags & ITEM_SCHEMA_VERSION) != 0) {
-            output.writeZigZag((Integer) base.get("schema_version"));
-        }
-        if ((flags & ITEM_BASE_EXTENSIONS) != 0) {
-            encodeValue(output, baseExtensions, depth + 1);
-        }
-        if ((flags & ITEM_METADATA) != 0) {
-            encodeValue(output, item.get(metadataKey), depth + 1);
-        }
-        if ((flags & ITEM_EXTENSIONS) != 0) {
-            encodeValue(output, extensions, depth + 1);
-        }
+        return flags;
     }
 
     private static Map<Object, Object> withoutKeys(Map<?, ?> values, Object... excluded) {
@@ -639,109 +375,46 @@ public final class BlockMetaCodec {
         return result;
     }
 
-    private static int colorIdentifier(String value) {
-        for (int index = 0; index < DYE_COLORS.length; index++) {
-            if (DYE_COLORS[index].equals(value)) {
-                return index;
-            }
-        }
-        return -1;
-    }
-
-    private static int fireworkIdentifier(String value) {
-        for (int index = 0; index < FIREWORK_TYPES.length; index++) {
-            if (FIREWORK_TYPES[index].equals(value)) {
-                return index;
-            }
-        }
-        return -1;
-    }
-
-    private static final class EncodedValue {
-        private final Object value;
-        private final byte[] encoded;
-
-        private EncodedValue(Object value, byte[] encoded) {
-            this.value = value;
-            this.encoded = encoded;
-        }
-
-        private byte[] getEncoded() {
-            return encoded;
-        }
-    }
-
-    private static final class EncodedEntry {
-        private final Object key;
-        private final Object value;
-        private final byte[] encodedKey;
-
-        private EncodedEntry(Object key, Object value, byte[] encodedKey) {
-            this.key = key;
-            this.value = value;
-            this.encodedKey = encodedKey;
-        }
-
-        private byte[] getEncodedKey() {
-            return encodedKey;
-        }
-    }
-
-    private static final class BinaryOutput extends BinaryCodecSupport.Output {
-        private final Map<String, Integer> localStringIdentifiers = new HashMap<>();
+    private static final class BinaryOutput extends BinaryCodecSupport.MetadataOutput {
 
         private BinaryOutput() {
-            super(DESCRIPTION, 256);
+            super(DESCRIPTION, 256, STRING_IDENTIFIERS);
         }
 
-        private void writeString(String value) {
-            value = BinaryCodecSupport.sanitizeMetadataText(value);
-            BinaryCodecSupport.validateUnicode(DESCRIPTION, value);
-            Integer dictionaryIdentifier = STRING_IDENTIFIERS.get(value);
-            if (dictionaryIdentifier != null) {
-                writeVarUnsigned(((long) dictionaryIdentifier << 2) | STRING_DICTIONARY_VALUE);
-                return;
-            }
-
-            byte[] bytes;
-            int stringType;
-            if (value.startsWith(MINECRAFT_PREFIX) && value.length() > MINECRAFT_PREFIX.length()) {
-                bytes = value.substring(MINECRAFT_PREFIX.length()).getBytes(StandardCharsets.UTF_8);
-                stringType = STRING_MINECRAFT;
-            }
-            else {
-                bytes = value.getBytes(StandardCharsets.UTF_8);
-                stringType = STRING_LITERAL;
-            }
-            long literalCode = ((long) bytes.length << 2) | stringType;
-            int literalSize = BinaryCodecSupport.unsignedVarSize(literalCode) + bytes.length;
-            Integer localIdentifier = localStringIdentifiers.get(value);
-            if (localIdentifier != null) {
-                long referenceCode = ((long) localIdentifier << 2) | STRING_REFERENCE;
-                if (BinaryCodecSupport.unsignedVarSize(referenceCode) < literalSize) {
-                    writeVarUnsigned(referenceCode);
-                    return;
-                }
-            }
-
-            writeVarUnsigned(literalCode);
-            write(bytes, 0, bytes.length);
-            if (!value.isEmpty() && localIdentifier == null) {
-                if (localStringIdentifiers.size() >= BinaryCodecSupport.MAX_CONTAINER_LENGTH) {
-                    throw new IllegalArgumentException("Block metadata string table exceeds the maximum size");
-                }
-                localStringIdentifiers.put(value, localStringIdentifiers.size());
-            }
+        @Override
+        protected BinaryCodecSupport.MetadataOutput createIsolatedOutput() {
+            return new BinaryOutput();
         }
 
+        @Override
+        protected boolean writeCustomMap(Map<?, ?> map, int depth) {
+            int itemType = itemKeyType(map);
+            if (itemType == 0) {
+                return false;
+            }
+            write(itemType);
+            encodeItem(this, map, itemType, depth);
+            return true;
+        }
     }
 
-    private static final class BinaryInput extends BinaryCodecSupport.Input {
-        private final List<String> localStrings = new ArrayList<>();
-        private final Map<String, Integer> localStringIdentifiers = new HashMap<>();
+    private static final class BinaryInput extends BinaryCodecSupport.MetadataInput {
 
         private BinaryInput(byte[] data) {
-            super(data, DESCRIPTION);
+            super(data, DESCRIPTION, STRING_DICTIONARY, STRING_IDENTIFIERS, true);
+        }
+
+        @Override
+        protected byte[] encodeIsolatedForCanonicalCheck(Object value, int depth) {
+            return encodeIsolated(value, depth);
+        }
+
+        @Override
+        protected Object readCustomValue(int type, int depth) {
+            if (type == LEGACY_ITEM || type == STRING_KEY_ITEM) {
+                return readItem(type, depth);
+            }
+            throw new IllegalArgumentException("Unsupported block metadata type " + type);
         }
 
         private Kind readHeader() {
@@ -749,7 +422,7 @@ public final class BlockMetaCodec {
                 throw new IllegalArgumentException("Block metadata does not use the HyperProtect binary format");
             }
             int version = readUnsignedByte();
-            if (version != VERSION) {
+            if (version != BinaryCodecSupport.CODEC_VERSION) {
                 throw new IllegalArgumentException("Unsupported block metadata format version " + version);
             }
             int kindCode = readUnsignedByte();
@@ -779,13 +452,8 @@ public final class BlockMetaCodec {
                 pattern.put("pattern", readString());
                 int extensions = readUnsignedByte();
                 if (extensions == 1) {
-                    Map<?, ?> extensionValues = requireMap(readValue(2), "banner pattern extensions");
-                    for (Map.Entry<?, ?> entry : extensionValues.entrySet()) {
-                        if (pattern.containsKey(entry.getKey())) {
-                            throw new IllegalArgumentException("Block metadata banner pattern extension replaces a required value");
-                        }
-                        pattern.put(entry.getKey(), entry.getValue());
-                    }
+                    mergeUniqueExtensions(pattern, requireMap(readValue(2), "banner pattern extensions"),
+                            "Block metadata banner pattern extension replaces a required value");
                 }
                 else if (extensions != 0) {
                     throw new IllegalArgumentException("Unsupported block metadata banner pattern flags " + extensions);
@@ -800,133 +468,6 @@ public final class BlockMetaCodec {
             List<Object> values = new ArrayList<>(Math.min(length, 1024));
             for (int index = 0; index < length; index++) {
                 values.add(readItem(LEGACY_ITEM, 1));
-            }
-            return values;
-        }
-
-        private Object readValue(int depth) {
-            BinaryCodecSupport.requireDepth(DESCRIPTION, depth);
-            int type = readUnsignedByte();
-            switch (type) {
-                case NULL:
-                    return null;
-                case FALSE:
-                    return false;
-                case TRUE:
-                    return true;
-                case INTEGER:
-                    return checkedInteger(readZigZag());
-                case STRING:
-                    return readString();
-                case LIST:
-                    return readList(depth);
-                case MAP:
-                    return readMap(depth);
-                case BYTE:
-                    return (byte) readUnsignedByte();
-                case SHORT:
-                    return checkedShort(readZigZag());
-                case LONG:
-                    return readZigZag();
-                case FLOAT:
-                    return readFloat();
-                case DOUBLE:
-                    return readRawDouble();
-                case SPECIAL_DOUBLE:
-                    return readSpecialDouble();
-                case UUID_VALUE:
-                    return new UUID(readLong(), readLong());
-                case BYTE_ARRAY:
-                    return readBytes(readByteLength());
-                case INT_ARRAY:
-                    return readIntArray();
-                case LONG_ARRAY:
-                    return readLongArray();
-                case SET:
-                    return readSet(depth);
-                case DYE_COLOR:
-                    return readDyeColor();
-                case FIREWORK_TYPE:
-                    return readFireworkType();
-                case CONFIGURATION:
-                    String alias = readString();
-                    Map<String, Object> serialized = readStringMapBody(depth);
-                    return new BinaryCodecSupport.ConfigurationValue(alias, serialized);
-                case ENUM:
-                    return new BinaryCodecSupport.EnumValue(readString(), readString());
-                case DOUBLE_ZERO:
-                    return 0.0D;
-                case DOUBLE_ONE:
-                    return 1.0D;
-                case DOUBLE_INTEGER:
-                    return readIntegralDouble();
-                case DOUBLE_FLOAT:
-                    return readFloatDouble();
-                case LEGACY_ITEM:
-                case STRING_KEY_ITEM:
-                    return readItem(type, depth);
-                default:
-                    throw new IllegalArgumentException("Unsupported block metadata type " + type);
-            }
-        }
-
-        private List<Object> readList(int depth) {
-            int length = readLength("list");
-            List<Object> values = new ArrayList<>(Math.min(length, 1024));
-            for (int index = 0; index < length; index++) {
-                values.add(readValue(depth + 1));
-            }
-            return values;
-        }
-
-        private Map<Object, Object> readMap(int depth) {
-            int length = readLength("map");
-            Map<Object, Object> values = new LinkedHashMap<>(Math.min(length, 1024));
-            byte[] previous = null;
-            for (int index = 0; index < length; index++) {
-                Object key = readValue(depth + 1);
-                byte[] encodedKey = encodeIsolated(key, depth + 1);
-                if (previous != null && BinaryCodecSupport.compareBytes(previous, encodedKey) >= 0) {
-                    throw new IllegalArgumentException("Block metadata map keys are not canonical");
-                }
-                if (values.containsKey(key)) {
-                    throw new IllegalArgumentException("Block metadata map contains duplicate keys");
-                }
-                values.put(key, readValue(depth + 1));
-                previous = encodedKey;
-            }
-            return values;
-        }
-
-        private Map<String, Object> readStringMapBody(int depth) {
-            int length = readLength("map");
-            Map<String, Object> values = new LinkedHashMap<>(Math.min(length, 1024));
-            String previous = null;
-            for (int index = 0; index < length; index++) {
-                String key = readString();
-                if (previous != null && previous.compareTo(key) >= 0) {
-                    throw new IllegalArgumentException("Block metadata map keys are not canonical");
-                }
-                values.put(key, readValue(depth + 1));
-                previous = key;
-            }
-            return values;
-        }
-
-        private Set<Object> readSet(int depth) {
-            int length = readLength("set");
-            Set<Object> values = new LinkedHashSet<>(Math.min(length, 1024));
-            byte[] previous = null;
-            for (int index = 0; index < length; index++) {
-                Object value = readValue(depth + 1);
-                byte[] encoded = encodeIsolated(value, depth + 1);
-                if (previous != null && BinaryCodecSupport.compareBytes(previous, encoded) >= 0) {
-                    throw new IllegalArgumentException("Block metadata set values are not canonical");
-                }
-                if (!values.add(value)) {
-                    throw new IllegalArgumentException("Block metadata set contains duplicate values");
-                }
-                previous = encoded;
             }
             return values;
         }
@@ -947,13 +488,8 @@ public final class BlockMetaCodec {
                 base.put("schema_version", checkedInteger(readZigZag()));
             }
             if ((flags & ITEM_BASE_EXTENSIONS) != 0) {
-                Map<?, ?> extensions = requireMap(readValue(depth + 1), "item base extensions");
-                for (Map.Entry<?, ?> entry : extensions.entrySet()) {
-                    if (base.containsKey(entry.getKey())) {
-                        throw new IllegalArgumentException("Block metadata item extension replaces a required value");
-                    }
-                    base.put(entry.getKey(), entry.getValue());
-                }
+                mergeUniqueExtensions(base, requireMap(readValue(depth + 1), "item base extensions"),
+                        "Block metadata item extension replaces a required value");
             }
 
             Object baseKey = itemType == LEGACY_ITEM ? 0 : "0";
@@ -964,105 +500,19 @@ public final class BlockMetaCodec {
                 item.put(metadataKey, readValue(depth + 1));
             }
             if ((flags & ITEM_EXTENSIONS) != 0) {
-                Map<?, ?> extensions = requireMap(readValue(depth + 1), "item extensions");
-                for (Map.Entry<?, ?> entry : extensions.entrySet()) {
-                    if (item.containsKey(entry.getKey())) {
-                        throw new IllegalArgumentException("Block metadata item extension replaces a required value");
-                    }
-                    item.put(entry.getKey(), entry.getValue());
-                }
+                mergeUniqueExtensions(item, requireMap(readValue(depth + 1), "item extensions"),
+                        "Block metadata item extension replaces a required value");
             }
             return item;
         }
+    }
 
-        private DyeColor readDyeColor() {
-            int identifier = readUnsignedByte();
-            if (identifier >= DYE_COLORS.length) {
-                throw new IllegalArgumentException("Unknown block metadata dye color " + identifier);
+    private static void mergeUniqueExtensions(Map<Object, Object> target, Map<?, ?> extensions, String duplicateMessage) {
+        for (Map.Entry<?, ?> entry : extensions.entrySet()) {
+            if (target.containsKey(entry.getKey())) {
+                throw new IllegalArgumentException(duplicateMessage);
             }
-            try {
-                return DyeColor.valueOf(DYE_COLORS[identifier]);
-            }
-            catch (IllegalArgumentException exception) {
-                throw new IllegalArgumentException("Unsupported block metadata dye color " + DYE_COLORS[identifier], exception);
-            }
-        }
-
-        private FireworkEffect.Type readFireworkType() {
-            int identifier = readUnsignedByte();
-            if (identifier >= FIREWORK_TYPES.length) {
-                throw new IllegalArgumentException("Unknown block metadata firework type " + identifier);
-            }
-            try {
-                return FireworkEffect.Type.valueOf(FIREWORK_TYPES[identifier]);
-            }
-            catch (IllegalArgumentException exception) {
-                throw new IllegalArgumentException("Unsupported block metadata firework type " + FIREWORK_TYPES[identifier], exception);
-            }
-        }
-
-        private String readString() {
-            long code = readVarUnsigned();
-            int stringType = (int) (code & 3);
-            long value = code >>> 2;
-            if (stringType == STRING_DICTIONARY_VALUE) {
-                if (value >= STRING_DICTIONARY.length) {
-                    throw new IllegalArgumentException("Unknown block metadata string identifier " + value);
-                }
-                return STRING_DICTIONARY[(int) value];
-            }
-            if (stringType == STRING_REFERENCE) {
-                if (value >= localStrings.size()) {
-                    throw new IllegalArgumentException("Unknown block metadata string reference " + value);
-                }
-                String result = localStrings.get((int) value);
-                if (BinaryCodecSupport.unsignedVarSize(code) >= literalSize(result)) {
-                    throw new IllegalArgumentException("Block metadata string reference is not canonical");
-                }
-                return result;
-            }
-            if (value > Integer.MAX_VALUE || value > remaining()) {
-                throw new IllegalArgumentException("Block metadata string exceeds the remaining input");
-            }
-            String decoded = readUtf8((int) value);
-            String result = stringType == STRING_MINECRAFT ? MINECRAFT_PREFIX + decoded : decoded;
-            boolean minecraft = result.startsWith(MINECRAFT_PREFIX) && result.length() > MINECRAFT_PREFIX.length();
-            if ((stringType == STRING_MINECRAFT) != minecraft) {
-                throw new IllegalArgumentException("Block metadata string prefix is not canonical");
-            }
-            if (STRING_IDENTIFIERS.containsKey(result)) {
-                throw new IllegalArgumentException("Block metadata dictionary string is not canonical");
-            }
-            int encodedSize = BinaryCodecSupport.unsignedVarSize(code) + (int) value;
-            Integer identifier = localStringIdentifiers.get(result);
-            if (identifier != null) {
-                long reference = ((long) identifier << 2) | STRING_REFERENCE;
-                if (BinaryCodecSupport.unsignedVarSize(reference) < encodedSize) {
-                    throw new IllegalArgumentException("Block metadata repeated string is not canonical");
-                }
-            }
-            else if (!result.isEmpty()) {
-                if (localStrings.size() >= BinaryCodecSupport.MAX_CONTAINER_LENGTH) {
-                    throw new IllegalArgumentException("Block metadata string table exceeds the maximum size");
-                }
-                localStringIdentifiers.put(result, localStrings.size());
-                localStrings.add(result);
-            }
-            return result;
-        }
-
-        private int literalSize(String value) {
-            byte[] bytes;
-            int stringType;
-            if (value.startsWith(MINECRAFT_PREFIX) && value.length() > MINECRAFT_PREFIX.length()) {
-                bytes = value.substring(MINECRAFT_PREFIX.length()).getBytes(StandardCharsets.UTF_8);
-                stringType = STRING_MINECRAFT;
-            }
-            else {
-                bytes = value.getBytes(StandardCharsets.UTF_8);
-                stringType = STRING_LITERAL;
-            }
-            return BinaryCodecSupport.unsignedVarSize(((long) bytes.length << 2) | stringType) + bytes.length;
+            target.put(entry.getKey(), entry.getValue());
         }
     }
 

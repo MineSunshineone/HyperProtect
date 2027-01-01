@@ -6,7 +6,9 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -15,10 +17,14 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.UUID;
 
 import io.airlift.compress.MalformedInputException;
 import io.airlift.compress.lz4.Lz4Compressor;
 import io.airlift.compress.lz4.Lz4Decompressor;
+import org.bukkit.DyeColor;
+import org.bukkit.FireworkEffect;
 import org.bukkit.Keyed;
 import org.bukkit.NamespacedKey;
 import org.bukkit.Sound;
@@ -46,6 +52,48 @@ public final class BinaryCodecSupport {
     public static final byte HEADER_UNCOMPRESSED = 0x00;
     public static final byte HEADER_LZ4 = 0x01;
     public static final int DEFAULT_MAX_TEXT_UTF8_BYTES = 1024;
+
+    static final int CODEC_VERSION = 1;
+    static final int TAG_NULL = 0;
+    static final int TAG_FALSE = 1;
+    static final int TAG_TRUE = 2;
+    static final int TAG_INTEGER = 3;
+    static final int TAG_STRING = 4;
+    static final int TAG_LIST = 5;
+    static final int TAG_MAP = 6;
+    static final int TAG_BYTE = 7;
+    static final int TAG_SHORT = 8;
+    static final int TAG_LONG = 9;
+    static final int TAG_FLOAT = 10;
+    static final int TAG_DOUBLE = 11;
+    static final int TAG_SPECIAL_DOUBLE = 12;
+    static final int TAG_UUID = 13;
+    static final int TAG_BYTE_ARRAY = 14;
+    static final int TAG_INT_ARRAY = 15;
+    static final int TAG_LONG_ARRAY = 16;
+    static final int TAG_SET = 17;
+    static final int TAG_DYE_COLOR = 18;
+    static final int TAG_FIREWORK_TYPE = 19;
+    static final int TAG_CONFIGURATION = 20;
+    static final int TAG_ENUM = 21;
+    static final int TAG_DOUBLE_ZERO = 22;
+    static final int TAG_DOUBLE_ONE = 23;
+    static final int TAG_DOUBLE_INTEGER = 24;
+    static final int TAG_DOUBLE_FLOAT = 25;
+
+    static final int STRING_LITERAL = 0;
+    static final int STRING_DICTIONARY_VALUE = 1;
+    static final int STRING_MINECRAFT = 2;
+    static final int STRING_REFERENCE = 3;
+    static final String MINECRAFT_PREFIX = "minecraft:";
+
+    static final String[] DYE_COLORS = {
+            "WHITE", "ORANGE", "MAGENTA", "LIGHT_BLUE", "YELLOW", "LIME", "PINK", "GRAY",
+            "LIGHT_GRAY", "CYAN", "PURPLE", "BLUE", "BROWN", "GREEN", "RED", "BLACK"
+    };
+    static final String[] FIREWORK_TYPES = {
+            "BALL", "BALL_LARGE", "STAR", "CREEPER", "BURST"
+    };
 
     private static final ThreadLocal<Lz4Compressor> LZ4_COMPRESSOR = ThreadLocal.withInitial(Lz4Compressor::new);
     private static final ThreadLocal<Lz4Decompressor> LZ4_DECOMPRESSOR = ThreadLocal.withInitial(Lz4Decompressor::new);
@@ -167,11 +215,10 @@ public final class BinaryCodecSupport {
     @SuppressWarnings("unchecked")
     private static Object restoreValue(Object value, int depth) {
         requireDepth("Metadata", depth);
-        if (value instanceof EnumValue) {
-            return ((EnumValue) value).restore();
+        if (value instanceof EnumValue enumVal) {
+            return enumVal.restore();
         }
-        if (value instanceof ConfigurationValue) {
-            ConfigurationValue configuration = (ConfigurationValue) value;
+        if (value instanceof ConfigurationValue configuration) {
             Map<String, Object> fields = new LinkedHashMap<>(configuration.values());
             fields.replaceAll((key, fieldValue) -> restoreValue(fieldValue, depth + 1));
             return restoreConfiguration(configuration.alias(), fields);
@@ -179,31 +226,37 @@ public final class BinaryCodecSupport {
         if (value instanceof List<?>) {
             return restoreValues((List<Object>) value, depth + 1);
         }
-        if (value instanceof Map<?, ?>) {
-            Map<?, ?> fields = (Map<?, ?>) value;
-            Map<Object, Object> restored = new LinkedHashMap<>();
-            fields.forEach((key, fieldValue) -> {
-                Object resolved = restoreValue(key, depth + 1);
-                if (resolved != key && (fields.containsKey(resolved) || restored.containsKey(resolved))) {
-                    resolved = key;
-                }
-                restored.put(resolved, restoreValue(fieldValue, depth + 1));
-            });
-            return restored;
+        if (value instanceof Map<?, ?> fields) {
+            return restoreMapValues(fields, depth);
         }
-        if (value instanceof Set<?>) {
-            Set<?> elements = (Set<?>) value;
-            Set<Object> restored = new LinkedHashSet<>();
-            for (Object element : elements) {
-                Object resolved = restoreValue(element, depth + 1);
-                if (resolved != element && (elements.contains(resolved) || restored.contains(resolved))) {
-                    resolved = element;
-                }
-                restored.add(resolved);
-            }
-            return restored;
+        if (value instanceof Set<?> elements) {
+            return restoreSetValues(elements, depth);
         }
         return value;
+    }
+
+    private static Map<Object, Object> restoreMapValues(Map<?, ?> fields, int depth) {
+        Map<Object, Object> restored = new LinkedHashMap<>();
+        fields.forEach((key, fieldValue) -> {
+            Object resolved = restoreValue(key, depth + 1);
+            if (resolved != key && (fields.containsKey(resolved) || restored.containsKey(resolved))) {
+                resolved = key;
+            }
+            restored.put(resolved, restoreValue(fieldValue, depth + 1));
+        });
+        return restored;
+    }
+
+    private static Set<Object> restoreSetValues(Set<?> elements, int depth) {
+        Set<Object> restored = new LinkedHashSet<>();
+        for (Object element : elements) {
+            Object resolved = restoreValue(element, depth + 1);
+            if (resolved != element && (elements.contains(resolved) || restored.contains(resolved))) {
+                resolved = element;
+            }
+            restored.add(resolved);
+        }
+        return restored;
     }
 
     static String mapKey(Object value, String description) {
@@ -312,8 +365,28 @@ public final class BinaryCodecSupport {
     }
 
     static int requireIdentifier(int id) {
-        if (id < 0) throw new IllegalArgumentException("Unsupported metadata enum value");
+        if (id < 0) {
+            throw new IllegalArgumentException("Unsupported metadata enum value");
+        }
         return id;
+    }
+
+    static int colorIdentifier(String value) {
+        for (int index = 0; index < DYE_COLORS.length; index++) {
+            if (DYE_COLORS[index].equals(value)) {
+                return index;
+            }
+        }
+        return -1;
+    }
+
+    static int fireworkIdentifier(String value) {
+        for (int index = 0; index < FIREWORK_TYPES.length; index++) {
+            if (FIREWORK_TYPES[index].equals(value)) {
+                return index;
+            }
+        }
+        return -1;
     }
 
     static String sanitizeMetadataText(String raw) {
@@ -321,9 +394,16 @@ public final class BinaryCodecSupport {
         StringBuilder repaired = null;
         for (int i = 0; i < text.length(); i++) {
             char c = text.charAt(i);
-            if (!Character.isSurrogate(c)) continue;
-            if (Character.isHighSurrogate(c) && i + 1 < text.length() && Character.isLowSurrogate(text.charAt(i + 1))) { i++; continue; }
-            if (repaired == null) repaired = new StringBuilder(text);
+            if (!Character.isSurrogate(c)) {
+                continue;
+            }
+            if (Character.isHighSurrogate(c) && i + 1 < text.length() && Character.isLowSurrogate(text.charAt(i + 1))) {
+                i++;
+                continue;
+            }
+            if (repaired == null) {
+                repaired = new StringBuilder(text);
+            }
             repaired.setCharAt(i, '\uFFFD');
         }
         return repaired == null ? text : repaired.toString();
@@ -856,6 +936,601 @@ public final class BinaryCodecSupport {
             if (position != data.length) {
                 throw new IllegalArgumentException(description + " contains trailing bytes");
             }
+        }
+    }
+
+    private record EncodedValue(Object value, byte[] encoded) {
+    }
+
+    private record EncodedEntry(Object key, Object value, byte[] encodedKey) {
+    }
+
+    static class MetadataOutput extends Output {
+
+        private final String metadataDescription;
+        private final String lowerDescription;
+        private final Map<String, Integer> stringIdentifiers;
+        private final Map<String, Integer> localStringIdentifiers = new HashMap<>();
+
+        MetadataOutput(String description, int initialCapacity, Map<String, Integer> stringIdentifiers) {
+            super(description, initialCapacity);
+            this.metadataDescription = description;
+            this.lowerDescription = description.toLowerCase(Locale.ROOT);
+            this.stringIdentifiers = stringIdentifiers;
+        }
+
+        protected MetadataOutput createIsolatedOutput() {
+            return new MetadataOutput(metadataDescription, 256, stringIdentifiers);
+        }
+
+        protected boolean writeCustomMap(Map<?, ?> map, int depth) {
+            return false;
+        }
+
+        final byte[] encodeIsolated(Object value, int depth) {
+            MetadataOutput isolated = createIsolatedOutput();
+            isolated.writeValue(value, depth);
+            return isolated.toByteArray();
+        }
+
+        final void writeString(String value) {
+            String sanitized = sanitizeMetadataText(value);
+            validateUnicode(metadataDescription, sanitized);
+            Integer dictionaryIdentifier = stringIdentifiers.get(sanitized);
+            if (dictionaryIdentifier != null) {
+                writeVarUnsigned(((long) dictionaryIdentifier << 2) | STRING_DICTIONARY_VALUE);
+                return;
+            }
+
+            byte[] bytes;
+            int stringType;
+            if (sanitized.startsWith(MINECRAFT_PREFIX) && sanitized.length() > MINECRAFT_PREFIX.length()) {
+                bytes = sanitized.substring(MINECRAFT_PREFIX.length()).getBytes(StandardCharsets.UTF_8);
+                stringType = STRING_MINECRAFT;
+            }
+            else {
+                bytes = sanitized.getBytes(StandardCharsets.UTF_8);
+                stringType = STRING_LITERAL;
+            }
+            long literalCode = ((long) bytes.length << 2) | stringType;
+            int literalSize = unsignedVarSize(literalCode) + bytes.length;
+            Integer localIdentifier = localStringIdentifiers.get(sanitized);
+            if (localIdentifier != null) {
+                long referenceCode = ((long) localIdentifier << 2) | STRING_REFERENCE;
+                if (unsignedVarSize(referenceCode) < literalSize) {
+                    writeVarUnsigned(referenceCode);
+                    return;
+                }
+            }
+
+            writeVarUnsigned(literalCode);
+            write(bytes, 0, bytes.length);
+            if (!sanitized.isEmpty() && localIdentifier == null) {
+                if (localStringIdentifiers.size() >= MAX_CONTAINER_LENGTH) {
+                    throw new IllegalArgumentException(metadataDescription + " string table exceeds the maximum size");
+                }
+                localStringIdentifiers.put(sanitized, localStringIdentifiers.size());
+            }
+        }
+
+        final void writeValue(Object value, int depth) {
+            requireDepth(metadataDescription, depth);
+            if (value == null) {
+                write(TAG_NULL);
+            }
+            else if (value instanceof Boolean boolValue) {
+                write(boolValue ? TAG_TRUE : TAG_FALSE);
+            }
+            else if (value instanceof String || value instanceof NamespacedKey) {
+                write(TAG_STRING);
+                writeString(value.toString());
+            }
+            else if (!writeNumericOrUuidValue(value) && !writePrimitiveArrayValue(value)) {
+                writeStructuredValue(value, depth);
+            }
+        }
+
+        private boolean writeNumericOrUuidValue(Object value) {
+            if (value instanceof Integer intVal) {
+                write(TAG_INTEGER);
+                writeZigZag(intVal);
+                return true;
+            }
+            if (value instanceof Double doubleVal) {
+                writeCompactDouble(doubleVal);
+                return true;
+            }
+            if (value instanceof Byte byteVal) {
+                write(TAG_BYTE);
+                write(byteVal);
+                return true;
+            }
+            if (value instanceof Short shortVal) {
+                write(TAG_SHORT);
+                writeZigZag(shortVal);
+                return true;
+            }
+            if (value instanceof Long longVal) {
+                write(TAG_LONG);
+                writeZigZag(longVal);
+                return true;
+            }
+            if (value instanceof Float floatVal) {
+                write(TAG_FLOAT);
+                writeInt(Float.floatToIntBits(floatVal));
+                return true;
+            }
+            if (value instanceof UUID uuid) {
+                write(TAG_UUID);
+                writeLong(uuid.getMostSignificantBits());
+                writeLong(uuid.getLeastSignificantBits());
+                return true;
+            }
+            return false;
+        }
+
+        private boolean writePrimitiveArrayValue(Object value) {
+            if (value instanceof byte[] bytes) {
+                write(TAG_BYTE_ARRAY);
+                writeByteLength(bytes.length);
+                write(bytes, 0, bytes.length);
+                return true;
+            }
+            if (value instanceof int[] values) {
+                write(TAG_INT_ARRAY);
+                writeLength(values.length);
+                for (int item : values) {
+                    writeZigZag(item);
+                }
+                return true;
+            }
+            if (value instanceof long[] values) {
+                write(TAG_LONG_ARRAY);
+                writeLength(values.length);
+                for (long item : values) {
+                    writeZigZag(item);
+                }
+                return true;
+            }
+            return false;
+        }
+
+        private void writeStructuredValue(Object value, int depth) {
+            if (writePlatformValue(value, depth)) {
+                return;
+            }
+            if (value instanceof Set<?> setValues) {
+                writeSet(setValues, depth);
+            }
+            else if (value instanceof Collection<?> values) {
+                write(TAG_LIST);
+                writeLength(values.size());
+                for (Object item : values) {
+                    writeValue(item, depth + 1);
+                }
+            }
+            else if (value instanceof Map<?, ?> map) {
+                if (!writeCustomMap(map, depth)) {
+                    write(TAG_MAP);
+                    writeMapBody(map, depth);
+                }
+            }
+            else {
+                throw new IllegalArgumentException("Unsupported " + lowerDescription + " value " + value.getClass().getName());
+            }
+        }
+
+        private boolean writePlatformValue(Object value, int depth) {
+            if (value instanceof DyeColor dye) {
+                write(TAG_DYE_COLOR);
+                write(requireIdentifier(colorIdentifier(dye.name())));
+                return true;
+            }
+            if (value instanceof FireworkEffect.Type fireworkType) {
+                write(TAG_FIREWORK_TYPE);
+                write(requireIdentifier(fireworkIdentifier(fireworkType.name())));
+                return true;
+            }
+            if (value instanceof ConfigurationValue configVal) {
+                writeConfigurationValue(configVal, depth);
+                return true;
+            }
+            if (value instanceof ConfigurationSerializable serializable) {
+                writeConfigurationValue(configurationValue(serializable, metadataDescription), depth);
+                return true;
+            }
+            if (value instanceof Keyed || value instanceof Sound || value instanceof PotionEffectType) {
+                write(TAG_STRING);
+                writeString(registryKey(value, metadataDescription));
+                return true;
+            }
+            if (value instanceof EnumValue enumVal) {
+                writeEnum(enumVal);
+                return true;
+            }
+            if (value instanceof Enum<?> rawEnum) {
+                writeEnum(enumValue(rawEnum, metadataDescription));
+                return true;
+            }
+            return false;
+        }
+
+        final void writeCompactDouble(double value) {
+            if (!Double.isFinite(value)) {
+                write(TAG_SPECIAL_DOUBLE);
+                write(Double.isNaN(value) ? 0 : (value > 0 ? 1 : 2));
+                return;
+            }
+            switch (compactDoubleType(value)) {
+                case ZERO:
+                    write(TAG_DOUBLE_ZERO);
+                    break;
+                case ONE:
+                    write(TAG_DOUBLE_ONE);
+                    break;
+                case INTEGER:
+                    write(TAG_DOUBLE_INTEGER);
+                    writeZigZag((long) value);
+                    break;
+                case FLOAT:
+                    write(TAG_DOUBLE_FLOAT);
+                    writeInt(Float.floatToIntBits((float) value));
+                    break;
+                case RAW:
+                    write(TAG_DOUBLE);
+                    writeLong(Double.doubleToLongBits(value));
+                    break;
+                default:
+                    throw new IllegalStateException("Unsupported compact double type");
+            }
+        }
+
+        private void writeConfigurationValue(ConfigurationValue configuration, int depth) {
+            write(TAG_CONFIGURATION);
+            writeString(configuration.alias());
+            writeStringMapBody(configuration.values(), depth);
+        }
+
+        private void writeEnum(EnumValue value) {
+            write(TAG_ENUM);
+            writeString(value.typeName);
+            writeString(value.constant);
+        }
+
+        private void writeSet(Set<?> values, int depth) {
+            List<EncodedValue> sorted = new ArrayList<>(values.size());
+            for (Object element : values) {
+                sorted.add(new EncodedValue(element, encodeIsolated(element, depth + 1)));
+            }
+            sorted.sort(Comparator.comparing(EncodedValue::encoded, BinaryCodecSupport::compareBytes));
+            write(TAG_SET);
+            writeLength(sorted.size());
+            byte[] previous = null;
+            for (EncodedValue entry : sorted) {
+                if (previous != null && compareBytes(previous, entry.encoded()) == 0) {
+                    throw new IllegalArgumentException(metadataDescription + " set contains duplicate encoded values");
+                }
+                writeValue(entry.value(), depth + 1);
+                previous = entry.encoded();
+            }
+        }
+
+        private void writeMapBody(Map<?, ?> values, int depth) {
+            List<EncodedEntry> entries = new ArrayList<>(values.size());
+            for (Map.Entry<?, ?> entry : values.entrySet()) {
+                entries.add(new EncodedEntry(entry.getKey(), entry.getValue(), encodeIsolated(entry.getKey(), depth + 1)));
+            }
+            entries.sort(Comparator.comparing(EncodedEntry::encodedKey, BinaryCodecSupport::compareBytes));
+            writeLength(entries.size());
+            byte[] previous = null;
+            for (EncodedEntry entry : entries) {
+                if (previous != null && compareBytes(previous, entry.encodedKey()) == 0) {
+                    throw new IllegalArgumentException(metadataDescription + " map contains duplicate encoded keys");
+                }
+                writeValue(entry.key(), depth + 1);
+                writeValue(entry.value(), depth + 1);
+                previous = entry.encodedKey();
+            }
+        }
+
+        private void writeStringMapBody(Map<?, ?> values, int depth) {
+            Map<String, Object> sorted = new TreeMap<>();
+            for (Map.Entry<?, ?> entry : values.entrySet()) {
+                String key = sanitizeMetadataText(mapKey(entry.getKey(), metadataDescription));
+                validateUnicode(metadataDescription, key);
+                if (sorted.containsKey(key)) {
+                    throw new IllegalArgumentException("Duplicate " + lowerDescription + " map key " + key);
+                }
+                sorted.put(key, entry.getValue());
+            }
+            writeLength(sorted.size());
+            for (Map.Entry<String, Object> entry : sorted.entrySet()) {
+                writeString(entry.getKey());
+                writeValue(entry.getValue(), depth + 1);
+            }
+        }
+    }
+
+    static class MetadataInput extends Input {
+
+        private final String metadataDescription;
+        private final String lowerDescription;
+        private final String[] stringDictionary;
+        private final Map<String, Integer> stringIdentifiers;
+        private final boolean strictCanonical;
+        private final List<String> localStrings = new ArrayList<>();
+        private final Map<String, Integer> localStringIdentifiers = new HashMap<>();
+
+        MetadataInput(byte[] data, String description, String[] stringDictionary,
+                Map<String, Integer> stringIdentifiers, boolean strictCanonical) {
+            super(data, description);
+            this.metadataDescription = description;
+            this.lowerDescription = description.toLowerCase(Locale.ROOT);
+            this.stringDictionary = stringDictionary;
+            this.stringIdentifiers = stringIdentifiers;
+            this.strictCanonical = strictCanonical;
+        }
+
+        protected byte[] encodeIsolatedForCanonicalCheck(Object value, int depth) {
+            throw new UnsupportedOperationException("Canonical re-encoding is not configured");
+        }
+
+        protected Object readCustomValue(int type, int depth) {
+            throw new IllegalArgumentException("Unsupported " + lowerDescription + " value type " + type);
+        }
+
+        final Object readValue(int depth) {
+            requireDepth(metadataDescription, depth);
+            int type = readUnsignedByte();
+            if (type == TAG_NULL) {
+                return null;
+            }
+            if (type <= TAG_SPECIAL_DOUBLE) {
+                return readBasicTag(type, depth);
+            }
+            return readExtendedTag(type, depth);
+        }
+
+        private Object readBasicTag(int type, int depth) {
+            switch (type) {
+                case TAG_FALSE:
+                    return false;
+                case TAG_TRUE:
+                    return true;
+                case TAG_INTEGER:
+                    return checkedInteger(readZigZag());
+                case TAG_STRING:
+                    return readString();
+                case TAG_LIST:
+                    return readList(depth);
+                case TAG_MAP:
+                    return readMap(depth);
+                case TAG_BYTE:
+                    return (byte) readUnsignedByte();
+                case TAG_SHORT:
+                    return checkedShort(readZigZag());
+                case TAG_LONG:
+                    return readZigZag();
+                case TAG_FLOAT:
+                    return readFloat();
+                case TAG_DOUBLE:
+                    return readRawDouble();
+                case TAG_SPECIAL_DOUBLE:
+                    return readSpecialDouble();
+                default:
+                    return readCustomValue(type, depth);
+            }
+        }
+
+        private Object readExtendedTag(int type, int depth) {
+            switch (type) {
+                case TAG_UUID:
+                    return new UUID(readLong(), readLong());
+                case TAG_BYTE_ARRAY:
+                    return readBytes(readByteLength());
+                case TAG_INT_ARRAY:
+                    return readIntArray();
+                case TAG_LONG_ARRAY:
+                    return readLongArray();
+                case TAG_SET:
+                    return readSet(depth);
+                case TAG_DYE_COLOR:
+                    return readDyeColor();
+                case TAG_FIREWORK_TYPE:
+                    return readFireworkType();
+                case TAG_CONFIGURATION:
+                    return new ConfigurationValue(readString(), readStringMap(depth));
+                case TAG_ENUM:
+                    return new EnumValue(readString(), readString());
+                case TAG_DOUBLE_ZERO:
+                    return 0.0D;
+                case TAG_DOUBLE_ONE:
+                    return 1.0D;
+                case TAG_DOUBLE_INTEGER:
+                    return readIntegralDouble();
+                case TAG_DOUBLE_FLOAT:
+                    return readFloatDouble();
+                default:
+                    return readCustomValue(type, depth);
+            }
+        }
+
+        final List<Object> readList(int depth) {
+            int length = readLength("list");
+            List<Object> values = new ArrayList<>(Math.min(length, 1024));
+            for (int index = 0; index < length; index++) {
+                values.add(readValue(depth + 1));
+            }
+            return values;
+        }
+
+        final Map<Object, Object> readMap(int depth) {
+            int length = readLength("map");
+            Map<Object, Object> values = new LinkedHashMap<>(Math.min(length, 1024));
+            byte[] previous = null;
+            for (int index = 0; index < length; index++) {
+                Object key = readValue(depth + 1);
+                if (strictCanonical) {
+                    previous = requireCanonicalMapKey(values, previous, key, depth + 1);
+                }
+                values.put(key, readValue(depth + 1));
+            }
+            return values;
+        }
+
+        private byte[] requireCanonicalMapKey(Map<Object, Object> values, byte[] previous, Object key, int depth) {
+            byte[] encodedKey = encodeIsolatedForCanonicalCheck(key, depth);
+            if (previous != null && compareBytes(previous, encodedKey) >= 0) {
+                throw new IllegalArgumentException(metadataDescription + " map keys are not canonical");
+            }
+            if (values.containsKey(key)) {
+                throw new IllegalArgumentException(metadataDescription + " map contains duplicate keys");
+            }
+            return encodedKey;
+        }
+
+        final Map<String, Object> readStringMap(int depth) {
+            int length = readLength(strictCanonical ? "map" : "configuration map");
+            Map<String, Object> values = new LinkedHashMap<>(Math.min(length, 1024));
+            String previous = null;
+            for (int index = 0; index < length; index++) {
+                String key = readString();
+                if (strictCanonical && previous != null && previous.compareTo(key) >= 0) {
+                    throw new IllegalArgumentException(metadataDescription + " map keys are not canonical");
+                }
+                values.put(key, readValue(depth + 1));
+                previous = key;
+            }
+            return values;
+        }
+
+        final Set<Object> readSet(int depth) {
+            int length = readLength("set");
+            Set<Object> values = new LinkedHashSet<>(Math.min(length, 1024));
+            byte[] previous = null;
+            for (int index = 0; index < length; index++) {
+                Object value = readValue(depth + 1);
+                if (strictCanonical) {
+                    previous = requireCanonicalSetElement(values, previous, value, depth + 1);
+                }
+                else {
+                    values.add(value);
+                }
+            }
+            return values;
+        }
+
+        private byte[] requireCanonicalSetElement(Set<Object> values, byte[] previous, Object value, int depth) {
+            byte[] encoded = encodeIsolatedForCanonicalCheck(value, depth);
+            if (previous != null && compareBytes(previous, encoded) >= 0) {
+                throw new IllegalArgumentException(metadataDescription + " set values are not canonical");
+            }
+            if (!values.add(value)) {
+                throw new IllegalArgumentException(metadataDescription + " set contains duplicate values");
+            }
+            return encoded;
+        }
+
+        final DyeColor readDyeColor() {
+            int identifier = readUnsignedByte();
+            if (identifier >= DYE_COLORS.length) {
+                throw new IllegalArgumentException("Unknown " + lowerDescription + " dye color " + identifier);
+            }
+            return DyeColor.valueOf(DYE_COLORS[identifier]);
+        }
+
+        final FireworkEffect.Type readFireworkType() {
+            int identifier = readUnsignedByte();
+            if (identifier >= FIREWORK_TYPES.length) {
+                throw new IllegalArgumentException("Unknown " + lowerDescription + " firework type " + identifier);
+            }
+            return FireworkEffect.Type.valueOf(FIREWORK_TYPES[identifier]);
+        }
+
+        final String readString() {
+            long code = readVarUnsigned();
+            int kind = (int) (code & 0x3L);
+            long value = code >>> 2;
+            if (kind == STRING_DICTIONARY_VALUE) {
+                if (value >= stringDictionary.length) {
+                    throw new IllegalArgumentException("Unknown " + lowerDescription + " string dictionary index " + value);
+                }
+                return stringDictionary[(int) value];
+            }
+            if (kind == STRING_REFERENCE) {
+                return readReferencedString(code, value);
+            }
+            if (kind != STRING_MINECRAFT && kind != STRING_LITERAL) {
+                throw new IllegalArgumentException("Unsupported " + lowerDescription + " string kind " + kind);
+            }
+            if (value > Integer.MAX_VALUE || value > remaining()) {
+                throw new IllegalArgumentException(metadataDescription + " string exceeds the remaining input");
+            }
+            String decoded = readUtf8((int) value);
+            String result = (kind == STRING_MINECRAFT) ? MINECRAFT_PREFIX + decoded : decoded;
+            if (strictCanonical) {
+                recordCanonicalString(result, kind, code, (int) value);
+            }
+            else if (!result.isEmpty()) {
+                recordLocalString(result, false);
+            }
+            return result;
+        }
+
+        private String readReferencedString(long code, long value) {
+            if (value >= localStrings.size()) {
+                throw new IllegalArgumentException("Unknown " + lowerDescription + " string reference " + value);
+            }
+            String result = localStrings.get((int) value);
+            if (strictCanonical && unsignedVarSize(code) >= literalSize(result)) {
+                throw new IllegalArgumentException(metadataDescription + " string reference is not canonical");
+            }
+            return result;
+        }
+
+        private void recordCanonicalString(String result, int kind, long code, int byteLength) {
+            boolean minecraft = result.startsWith(MINECRAFT_PREFIX) && result.length() > MINECRAFT_PREFIX.length();
+            if ((kind == STRING_MINECRAFT) != minecraft) {
+                throw new IllegalArgumentException(metadataDescription + " string prefix is not canonical");
+            }
+            if (stringIdentifiers.containsKey(result)) {
+                throw new IllegalArgumentException(metadataDescription + " dictionary string is not canonical");
+            }
+            int encodedSize = unsignedVarSize(code) + byteLength;
+            Integer identifier = localStringIdentifiers.get(result);
+            if (identifier != null) {
+                long reference = ((long) identifier << 2) | STRING_REFERENCE;
+                if (unsignedVarSize(reference) < encodedSize) {
+                    throw new IllegalArgumentException(metadataDescription + " repeated string is not canonical");
+                }
+            }
+            else if (!result.isEmpty()) {
+                recordLocalString(result, true);
+            }
+        }
+
+        private void recordLocalString(String result, boolean trackIndexMap) {
+            if (localStrings.size() >= MAX_CONTAINER_LENGTH) {
+                throw new IllegalArgumentException(metadataDescription + " string table exceeds the maximum size");
+            }
+            if (trackIndexMap) {
+                localStringIdentifiers.put(result, localStrings.size());
+            }
+            localStrings.add(result);
+        }
+
+        private static int literalSize(String value) {
+            byte[] bytes;
+            int stringType;
+            if (value.startsWith(MINECRAFT_PREFIX) && value.length() > MINECRAFT_PREFIX.length()) {
+                bytes = value.substring(MINECRAFT_PREFIX.length()).getBytes(StandardCharsets.UTF_8);
+                stringType = STRING_MINECRAFT;
+            }
+            else {
+                bytes = value.getBytes(StandardCharsets.UTF_8);
+                stringType = STRING_LITERAL;
+            }
+            return unsignedVarSize(((long) bytes.length << 2) | stringType) + bytes.length;
         }
     }
 }

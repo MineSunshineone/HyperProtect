@@ -181,109 +181,165 @@ public final class EntityDataCodec {
         BinaryCodecSupport.requireDepth(DESCRIPTION, depth);
         if (value == null) {
             output.write(NULL);
+            return;
         }
-        else if (value instanceof Boolean) {
+        if (tryEncodeScalar(output, value)
+                || tryEncodeNumber(output, value)
+                || tryEncodeArray(output, value)
+                || tryEncodeBukkitOrEnum(output, value, configurationValue, depth)
+                || tryEncodeContainer(output, value, configurationValue, depth)) {
+            return;
+        }
+        throw new IllegalArgumentException("Unsupported entity data value " + value.getClass().getName());
+    }
+
+    private static boolean tryEncodeScalar(BinaryOutput output, Object value) {
+        if (value instanceof Boolean) {
             output.write((Boolean) value ? TRUE : FALSE);
+            return true;
         }
-        else if (value instanceof String) {
+        if (value instanceof String) {
             output.write(STRING);
             output.writeString((String) value);
+            return true;
         }
-        else if (value instanceof Integer) {
-            output.write(INTEGER);
-            output.writeZigZag((Integer) value);
-        }
-        else if (value instanceof Double) {
-            encodeDouble(output, (Double) value);
-        }
-        else if (value instanceof Byte) {
-            output.write(BYTE);
-            output.write((Byte) value);
-        }
-        else if (value instanceof Short) {
-            output.write(SHORT);
-            output.writeZigZag((Short) value);
-        }
-        else if (value instanceof Long) {
-            output.write(LONG);
-            output.writeZigZag((Long) value);
-        }
-        else if (value instanceof Float) {
-            output.write(FLOAT);
-            output.writeInt(Float.floatToIntBits((Float) value));
-        }
-        else if (value instanceof UUID) {
+        if (value instanceof UUID) {
             UUID uuid = (UUID) value;
             output.write(UUID_VALUE);
             output.writeLong(uuid.getMostSignificantBits());
             output.writeLong(uuid.getLeastSignificantBits());
+            return true;
         }
-        else if (value instanceof byte[]) {
+        return false;
+    }
+
+    private static boolean tryEncodeNumber(BinaryOutput output, Object value) {
+        if (!(value instanceof Number)) {
+            return false;
+        }
+        if (value instanceof Integer) {
+            output.write(INTEGER);
+            output.writeZigZag((Integer) value);
+            return true;
+        }
+        if (value instanceof Double) {
+            encodeDouble(output, (Double) value);
+            return true;
+        }
+        if (value instanceof Byte) {
+            output.write(BYTE);
+            output.write((Byte) value);
+            return true;
+        }
+        if (value instanceof Short) {
+            output.write(SHORT);
+            output.writeZigZag((Short) value);
+            return true;
+        }
+        if (value instanceof Long) {
+            output.write(LONG);
+            output.writeZigZag((Long) value);
+            return true;
+        }
+        if (value instanceof Float) {
+            output.write(FLOAT);
+            output.writeInt(Float.floatToIntBits((Float) value));
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean tryEncodeArray(BinaryOutput output, Object value) {
+        if (value instanceof byte[]) {
             byte[] bytes = (byte[]) value;
             output.write(BYTE_ARRAY);
             output.writeByteLength(bytes.length);
             output.write(bytes, 0, bytes.length);
+            return true;
         }
-        else if (value instanceof int[]) {
+        if (value instanceof int[]) {
             int[] values = (int[]) value;
             output.write(INT_ARRAY);
             output.writeLength(values.length);
             for (int item : values) {
                 output.writeZigZag(item);
             }
+            return true;
         }
-        else if (value instanceof long[]) {
+        if (value instanceof long[]) {
             long[] values = (long[]) value;
             output.write(LONG_ARRAY);
             output.writeLength(values.length);
             for (long item : values) {
                 output.writeZigZag(item);
             }
+            return true;
         }
-        else if (value instanceof NamespacedKey) {
+        return false;
+    }
+
+    private static boolean tryEncodeBukkitOrEnum(BinaryOutput output, Object value, boolean configurationValue, int depth) {
+        if (value instanceof NamespacedKey) {
             output.write(STRING);
             output.writeString(value.toString());
+            return true;
         }
-        else if (value instanceof BinaryCodecSupport.ConfigurationValue) {
+        if (value instanceof BinaryCodecSupport.ConfigurationValue) {
             encodeConfigurationValue(output, (BinaryCodecSupport.ConfigurationValue) value, depth);
+            return true;
         }
-        else if (value instanceof ConfigurationSerializable) {
+        if (value instanceof ConfigurationSerializable) {
             encodeConfigurationValue(output, BinaryCodecSupport.configurationValue((ConfigurationSerializable) value, DESCRIPTION), depth);
+            return true;
         }
-        else if (value instanceof Keyed || value instanceof Sound || value instanceof PotionEffectType) {
+        if (value instanceof Keyed || value instanceof Sound || value instanceof PotionEffectType) {
             output.write(STRING);
             output.writeString(BinaryCodecSupport.registryKey(value, DESCRIPTION));
+            return true;
         }
-        else if (value instanceof BinaryCodecSupport.EnumValue) {
+        if (value instanceof BinaryCodecSupport.EnumValue) {
             encodeEnum(output, (BinaryCodecSupport.EnumValue) value);
+            return true;
         }
-        else if (value instanceof Enum<?>) {
-            Enum<?> enumValue = (Enum<?>) value;
-            if (configurationValue) {
-                encodeEnum(output, BinaryCodecSupport.enumValue(enumValue, DESCRIPTION));
-            }
-            else {
-                output.write(STRING);
-                output.writeString(enumValue.name());
-            }
+        if (value instanceof Enum<?>) {
+            encodeRawEnum(output, (Enum<?>) value, configurationValue);
+            return true;
         }
-        else if (value instanceof Set<?>) {
-            encodeSet(output, (Set<?>) value, configurationValue, depth);
-        }
-        else if (value instanceof Collection<?>) {
-            Collection<?> values = (Collection<?>) value;
-            output.write(LIST);
-            output.writeLength(values.size());
-            for (Object item : values) {
-                encodeValue(output, item, configurationValue, depth + 1);
-            }
-        }
-        else if (value instanceof Map<?, ?>) {
-            output.write(MAP);
-            encodeMapBody(output, (Map<?, ?>) value, configurationValue, depth);
+        return false;
+    }
+
+    private static void encodeRawEnum(BinaryOutput output, Enum<?> enumValue, boolean configurationValue) {
+        if (configurationValue) {
+            encodeEnum(output, BinaryCodecSupport.enumValue(enumValue, DESCRIPTION));
         }
         else {
-            throw new IllegalArgumentException("Unsupported entity data value " + value.getClass().getName());
+            output.write(STRING);
+            output.writeString(enumValue.name());
+        }
+    }
+
+    private static boolean tryEncodeContainer(BinaryOutput output, Object value, boolean configurationValue, int depth) {
+        if (value instanceof Set<?>) {
+            encodeSet(output, (Set<?>) value, configurationValue, depth);
+            return true;
+        }
+        if (value instanceof Collection<?>) {
+            encodeCollection(output, (Collection<?>) value, configurationValue, depth);
+            return true;
+        }
+        if (value instanceof Map<?, ?>) {
+            output.write(MAP);
+            encodeMapBody(output, (Map<?, ?>) value, configurationValue, depth);
+            return true;
+        }
+        return false;
+    }
+
+    private static void encodeCollection(BinaryOutput output, Collection<?> values, boolean configurationValue, int depth) {
+        output.write(LIST);
+        output.writeLength(values.size());
+        for (Object item : values) {
+            encodeValue(output, item, configurationValue, depth + 1);
         }
     }
 
