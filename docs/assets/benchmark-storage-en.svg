@@ -1,138 +1,124 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 476" width="960" height="476" role="img" aria-label="HyperProtect vs Legacy MySQL Disk Footprint Benchmark by Data Size (5.5B Rows, 335 Days)">
-  <defs>
-    <style>
-      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
-      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
-    </style>
-  </defs>
-
-  <!-- Minimal white surface -->
-  <rect x="0.5" y="0.5" width="959" height="475" rx="8" fill="#ffffff" stroke="#e5e7eb" stroke-width="1"/>
-
-  <!-- Header -->
-  <text x="32" y="34" class="sans" font-size="16" font-weight="600" fill="#111827">Disk Footprint — HyperProtect vs. Legacy MySQL</text>
-
-  <!-- Minimal inline legend + right-aligned highlight -->
-  <g transform="translate(570, 22)">
-    <rect x="0" y="1" width="10" height="10" rx="2" fill="#cbd5e1"/>
-    <text x="16" y="10" class="sans" font-size="11.5" fill="#4b5563">Legacy MySQL 8</text>
-    <rect x="130" y="1" width="10" height="10" rx="2" fill="#2563eb"/>
-    <text x="146" y="10" class="sans" font-size="11.5" font-weight="600" fill="#111827">HyperProtect (Hypercore Cold)</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="476" viewBox="0 0 960 476" role="img" aria-labelledby="title desc" lang="en">
+  <title id="title">Relative disk usage · 88.0% less disk space overall</title>
+  <desc id="desc">Each gray MySQL bar is 100%. Black bars show HyperProtect as a percentage of that size. The full database used 168 GiB instead of 1,402 GiB, including two hot days. The other black bars show only cold data.</desc>
+  <style>
+    text { font-family: "Anthropic Sans", "AnthropicSans", "Segoe UI", "PingFang SC", "Microsoft YaHei", Arial, sans-serif; font-variant-numeric: lining-nums tabular-nums; fill: #242424; }
+    .title, .stat, .category, .series, .delta { font-family: "Anthropic Serif", "AnthropicSerif", "Tiempos Text", Georgia, "Noto Serif SC", "Songti SC", "Source Han Serif SC", SimSun, serif; }
+    .title { font-size: 30px; font-weight: 500; letter-spacing: -0.5px; }
+    .stat { font-size: 38px; font-weight: 500; letter-spacing: -1px; }
+    .category { font-size: 15px; font-weight: 500; }
+    .series { font-size: 14px; }
+    .delta { font-size: 17px; font-weight: 600; }
+    .label { font-size: 14px; }
+    .caption { font-size: 13px; fill: #585858; }
+    .tick { font-size: 12.5px; fill: #606060; }
+    .number { font-size: 15px; }
+    .muted { fill: #565656; }
+    .strong { fill: #151515; font-weight: 700; }
+    .grid { stroke: #e6e6e6; }
+    .rule { stroke: #bdbdbd; }
+  </style>
+  <rect x="0" y="0" width="960" height="476" fill="#fff"/>
+  <text class="title" x="25" y="40">Relative disk usage</text>
+  <text class="stat" x="934" y="41" text-anchor="end">−88.0%</text>
+  <text class="caption" x="934" y="65" text-anchor="end">1,234 GiB saved overall</text>
+  <rect x="28" y="56" width="11" height="11" fill="#c8c8c8"/>
+  <text class="label muted" x="47" y="66">CoreProtect · MySQL 8 = 100%</text>
+  <rect x="277" y="56" width="11" height="11" fill="#202020"/>
+  <text class="label" x="296" y="66">HyperProtect · PostgreSQL 17 + TimescaleDB 2.32</text>
+  <text class="caption" x="105" y="103" text-anchor="end">Reduction</text>
+  <path class="rule" d="M117 295L937 295" fill="none"/>
+  <text class="tick" x="105" y="299.5" text-anchor="end">0%</text>
+  <path class="grid" d="M117 252L937 252" fill="none"/>
+  <text class="tick" x="105" y="256.5" text-anchor="end">25%</text>
+  <path class="grid" d="M117 209L937 209" fill="none"/>
+  <text class="tick" x="105" y="213.5" text-anchor="end">50%</text>
+  <path class="grid" d="M117 166L937 166" fill="none"/>
+  <text class="tick" x="105" y="170.5" text-anchor="end">75%</text>
+  <path class="grid" d="M117 123L937 123" fill="none"/>
+  <text class="tick" x="105" y="127.5" text-anchor="end">100%</text>
+  <path class="rule" d="M219.5 87L219.5 406" fill="none" stroke-dasharray="3 4"/>
+  <path class="rule" d="M24 345L937 345" fill="none"/>
+  <path class="grid" d="M24 376L937 376" fill="none"/>
+  <path class="rule" d="M24 407L937 407" fill="none"/>
+  <text class="series muted" x="26" y="366">MySQL 8</text>
+  <text class="series strong" x="26" y="397">HyperProtect</text>
+  <g aria-label="Database, 2 hot days: MySQL 1,402 GiB, HyperProtect 168 GiB (12.0%), −88.0%">
+  <rect x="132.25" y="123" width="32" height="172" fill="#c8c8c8"/>
+  <rect x="172.25" y="274.38944" width="32" height="20.61056" fill="#202020"/>
+  <text class="delta" x="168.25" y="103" text-anchor="middle">−88.0%</text>
+  <text class="caption strong" x="188.25" y="266.38944" text-anchor="middle">12.0%</text>
+  <text class="category" x="168.25" y="317" text-anchor="middle">Database</text>
+  <text class="caption" x="168.25" y="334" text-anchor="middle">2 hot days</text>
+  <text class="number muted" x="168.25" y="366" text-anchor="middle">1,402 GiB</text>
+  <text class="number strong" x="168.25" y="397" text-anchor="middle">168 GiB</text>
   </g>
-  <text x="928" y="55" text-anchor="end" class="sans" font-size="11.5" font-weight="600" fill="#2563eb">1,402 → 22.5 GiB cold (62.3×, -98.4%) · 168 GiB total w/ 2d hot (8.3×, -88.0%)</text>
-
-  <!-- Data-Size Power-Scale Gridlines & Y-Axis (x^0.40: 0 at y=356 to 1.5 TiB at y=104) -->
-  <g>
-    <line x1="64" y1="104" x2="928" y2="104" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="3 3"/>
-    <text x="54" y="107.5" text-anchor="end" class="mono" font-size="10" fill="#6b7280">1.5T</text>
-
-    <line x1="64" y1="139.7" x2="928" y2="139.7" stroke="#f3f4f6" stroke-width="1"/>
-    <text x="54" y="143.2" text-anchor="end" class="mono" font-size="10" fill="#9ca3af">1T</text>
-
-    <line x1="64" y1="193.6" x2="928" y2="193.6" stroke="#f3f4f6" stroke-width="1"/>
-    <text x="54" y="197.1" text-anchor="end" class="mono" font-size="10" fill="#9ca3af">500G</text>
-
-    <line x1="64" y1="270.7" x2="928" y2="270.7" stroke="#f3f4f6" stroke-width="1"/>
-    <text x="54" y="274.2" text-anchor="end" class="mono" font-size="10" fill="#9ca3af">100G</text>
-
-    <line x1="64" y1="322.0" x2="928" y2="322.0" stroke="#f3f4f6" stroke-width="1"/>
-    <text x="54" y="325.5" text-anchor="end" class="mono" font-size="10" fill="#9ca3af">10G</text>
-
-    <line x1="64" y1="356" x2="928" y2="356" stroke="#d1d5db" stroke-width="1"/>
-    <text x="54" y="359.5" text-anchor="end" class="mono" font-size="10" fill="#9ca3af">0</text>
+  <g aria-label="Blocks, Cold data: MySQL 1,094 GiB, HyperProtect 15.3 GiB (1.4%), −98.6%">
+  <rect x="234.75" y="123" width="32" height="172" fill="#c8c8c8"/>
+  <rect x="274.75" y="292.59452" width="32" height="2.40548" fill="#202020"/>
+  <text class="delta" x="270.75" y="103" text-anchor="middle">−98.6%</text>
+  <text class="caption strong" x="290.75" y="284.59452" text-anchor="middle">1.4%</text>
+  <text class="category" x="270.75" y="317" text-anchor="middle">Blocks</text>
+  <text class="number muted" x="270.75" y="366" text-anchor="middle">1,094 GiB</text>
+  <text class="number strong" x="270.75" y="397" text-anchor="middle">15.3 GiB</text>
   </g>
-
-  <!-- 8 Grouped Vertical Bars (sorted by Legacy MySQL disk size descending; centers at 118 + i*108) -->
-  <!-- 1: Total (1,402G -> h=245.3, y=110.7 | 22.5G -> h=47.0, y=309.0) -->
-  <g>
-    <rect x="89" y="110.7" width="27" height="245.3" rx="2" fill="#cbd5e1"/>
-    <text x="102.5" y="99" text-anchor="middle" class="mono" font-size="10" font-weight="600" fill="#334155">1,402G</text>
-    <rect x="120" y="309.0" width="27" height="47.0" rx="2" fill="#1d4ed8"/>
-    <text x="133.5" y="303" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#1d4ed8">22.5G</text>
-    <text x="118" y="375" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="#1e3a8a">Total (Cold)</text>
-    <text x="118" y="389" text-anchor="middle" class="sans" font-size="9.5" fill="#4b5563">74.8× col. (-98.4%)</text>
-    <text x="118" y="405" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#1d4ed8">62.3×</text>
+  <g aria-label="Containers, Cold data: MySQL 274.6 GiB, HyperProtect 6.0 GiB (2.2%), −97.8%">
+  <rect x="337.25" y="123" width="32" height="172" fill="#c8c8c8"/>
+  <rect x="377.25" y="291.24181" width="32" height="3.75819" fill="#202020"/>
+  <text class="delta" x="373.25" y="103" text-anchor="middle">−97.8%</text>
+  <text class="caption strong" x="393.25" y="283.24181" text-anchor="middle">2.2%</text>
+  <text class="category" x="373.25" y="317" text-anchor="middle">Containers</text>
+  <text class="number muted" x="373.25" y="366" text-anchor="middle">274.6 GiB</text>
+  <text class="number strong" x="373.25" y="397" text-anchor="middle">6.0 GiB</text>
   </g>
-
-  <!-- 2: block (1,094G -> h=222.1, y=133.9 | 15.3G -> h=40.3, y=315.7) -->
-  <g>
-    <rect x="197" y="133.9" width="27" height="222.1" rx="2" fill="#cbd5e1"/>
-    <text x="210.5" y="127.5" text-anchor="middle" class="mono" font-size="10" fill="#475569">1,094G</text>
-    <rect x="228" y="315.7" width="27" height="40.3" rx="2" fill="#2563eb"/>
-    <text x="241.5" y="309.5" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#2563eb">15.3G</text>
-    <text x="226" y="375" text-anchor="middle" class="mono" font-size="10.5" font-weight="600" fill="#111827">block</text>
-    <text x="226" y="389" text-anchor="middle" class="sans" font-size="9.5" fill="#6b7280">73.3× col. (-98.6%)</text>
-    <text x="226" y="405" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#2563eb">71.5×</text>
+  <g aria-label="Items, Cold data: MySQL 24.9 GiB, HyperProtect 968 MiB (3.8%), −96.2%">
+  <rect x="439.75" y="123" width="32" height="172" fill="#c8c8c8"/>
+  <rect x="479.75" y="288.47013" width="32" height="6.52987" fill="#202020"/>
+  <text class="delta" x="475.75" y="103" text-anchor="middle">−96.2%</text>
+  <text class="caption strong" x="495.75" y="280.47013" text-anchor="middle">3.8%</text>
+  <text class="category" x="475.75" y="317" text-anchor="middle">Items</text>
+  <text class="number muted" x="475.75" y="366" text-anchor="middle">24.9 GiB</text>
+  <text class="number strong" x="475.75" y="397" text-anchor="middle">968 MiB</text>
   </g>
-
-  <!-- 3: container (274.6G -> h=127.8, y=228.2 | 6.0G -> h=27.7, y=328.3) -->
-  <g>
-    <rect x="305" y="228.2" width="27" height="127.8" rx="2" fill="#cbd5e1"/>
-    <text x="318.5" y="222" text-anchor="middle" class="mono" font-size="10" fill="#64748b">274.6G</text>
-    <rect x="336" y="328.3" width="27" height="27.7" rx="2" fill="#2563eb"/>
-    <text x="349.5" y="322" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#2563eb">6.0G</text>
-    <text x="334" y="375" text-anchor="middle" class="mono" font-size="10.5" font-weight="600" fill="#111827">container</text>
-    <text x="334" y="389" text-anchor="middle" class="sans" font-size="9.5" fill="#6b7280">83.4× col. (-97.8%)</text>
-    <text x="334" y="405" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#2563eb">45.8×</text>
+  <g aria-label="Signs, Cold data: MySQL 6.20 GiB, HyperProtect 122 MiB (1.9%), −98.1%">
+  <rect x="542.25" y="123" width="32" height="172" fill="#c8c8c8"/>
+  <rect x="582.25" y="291.69481" width="32" height="3.30519" fill="#202020"/>
+  <text class="delta" x="578.25" y="103" text-anchor="middle">−98.1%</text>
+  <text class="caption strong" x="598.25" y="283.69481" text-anchor="middle">1.9%</text>
+  <text class="category" x="578.25" y="317" text-anchor="middle">Signs</text>
+  <text class="number muted" x="578.25" y="366" text-anchor="middle">6.20 GiB</text>
+  <text class="number strong" x="578.25" y="397" text-anchor="middle">122 MiB</text>
   </g>
-
-  <!-- 4: item (24.9G -> h=48.9, y=307.1 | 968M -> h=13.2, y=342.8) -->
-  <g>
-    <rect x="413" y="307.1" width="27" height="48.9" rx="2" fill="#cbd5e1"/>
-    <text x="426.5" y="301" text-anchor="middle" class="mono" font-size="10" fill="#64748b">24.9G</text>
-    <rect x="444" y="342.8" width="27" height="13.2" rx="1.5" fill="#2563eb"/>
-    <text x="457.5" y="336.5" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#2563eb">968M</text>
-    <text x="442" y="375" text-anchor="middle" class="mono" font-size="10.5" font-weight="600" fill="#111827">item</text>
-    <text x="442" y="389" text-anchor="middle" class="sans" font-size="9.5" fill="#6b7280">54.0× col. (-96.2%)</text>
-    <text x="442" y="405" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#2563eb">26.3×</text>
+  <g aria-label="Commands, Cold data: MySQL 1.99 GiB, HyperProtect 133 MiB (6.5%), −93.5%">
+  <rect x="644.75" y="123" width="32" height="172" fill="#c8c8c8"/>
+  <rect x="684.75" y="283.77395" width="32" height="11.22605" fill="#202020"/>
+  <text class="delta" x="680.75" y="103" text-anchor="middle">−93.5%</text>
+  <text class="caption strong" x="700.75" y="275.77395" text-anchor="middle">6.5%</text>
+  <text class="category" x="680.75" y="317" text-anchor="middle">Commands</text>
+  <text class="number muted" x="680.75" y="366" text-anchor="middle">1.99 GiB</text>
+  <text class="number strong" x="680.75" y="397" text-anchor="middle">133 MiB</text>
   </g>
-
-  <!-- 5: sign (6.20G -> h=28.0, y=328.0 | 122M -> h=5.8, y=350.2) -->
-  <g>
-    <rect x="521" y="328.0" width="27" height="28.0" rx="2" fill="#cbd5e1"/>
-    <text x="534.5" y="322" text-anchor="middle" class="mono" font-size="10" fill="#64748b">6.20G</text>
-    <rect x="552" y="350.2" width="27" height="5.8" rx="1" fill="#2563eb"/>
-    <text x="565.5" y="344" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#2563eb">122M</text>
-    <text x="550" y="375" text-anchor="middle" class="mono" font-size="10.5" font-weight="600" fill="#111827">sign</text>
-    <text x="550" y="389" text-anchor="middle" class="sans" font-size="9.5" fill="#6b7280">84.5× col. (-98.1%)</text>
-    <text x="550" y="405" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#2563eb">52.0×</text>
+  <g aria-label="Chat, Cold data: MySQL 256 MiB, HyperProtect 42 MiB (16.4%), −83.6%">
+  <rect x="747.25" y="123" width="32" height="172" fill="#c8c8c8"/>
+  <rect x="787.25" y="266.78125" width="32" height="28.21875" fill="#202020"/>
+  <text class="delta" x="783.25" y="103" text-anchor="middle">−83.6%</text>
+  <text class="caption strong" x="803.25" y="258.78125" text-anchor="middle">16.4%</text>
+  <text class="category" x="783.25" y="317" text-anchor="middle">Chat</text>
+  <text class="number muted" x="783.25" y="366" text-anchor="middle">256 MiB</text>
+  <text class="number strong" x="783.25" y="397" text-anchor="middle">42 MiB</text>
   </g>
-
-  <!-- 6: command (1.99G -> h=17.8, y=338.2 | 133M -> h=6.0, y=350.0) -->
-  <g>
-    <rect x="629" y="338.2" width="27" height="17.8" rx="1.5" fill="#cbd5e1"/>
-    <text x="642.5" y="332" text-anchor="middle" class="mono" font-size="10" fill="#64748b">1.99G</text>
-    <rect x="660" y="350.0" width="27" height="6.0" rx="1" fill="#2563eb"/>
-    <text x="673.5" y="344" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#2563eb">133M</text>
-    <text x="658" y="375" text-anchor="middle" class="mono" font-size="10.5" font-weight="600" fill="#111827">command</text>
-    <text x="658" y="389" text-anchor="middle" class="sans" font-size="9.5" fill="#6b7280">23.1× col. (-93.5%)</text>
-    <text x="658" y="405" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#2563eb">15.3×</text>
+  <g aria-label="Sessions, Cold data: MySQL 132 MiB, HyperProtect 10 MiB (7.6%), −92.4%">
+  <rect x="849.75" y="123" width="32" height="172" fill="#c8c8c8"/>
+  <rect x="889.75" y="281.9697" width="32" height="13.0303" fill="#202020"/>
+  <text class="delta" x="885.75" y="103" text-anchor="middle">−92.4%</text>
+  <text class="caption strong" x="905.75" y="273.9697" text-anchor="middle">7.6%</text>
+  <text class="category" x="885.75" y="317" text-anchor="middle">Sessions</text>
+  <text class="number muted" x="885.75" y="366" text-anchor="middle">132 MiB</text>
+  <text class="number strong" x="885.75" y="397" text-anchor="middle">10 MiB</text>
   </g>
-
-  <!-- 7: chat (256M -> h=7.8, y=348.2 | 42M -> h=3.8, y=352.2) -->
-  <g>
-    <rect x="737" y="348.2" width="27" height="7.8" rx="1.5" fill="#cbd5e1"/>
-    <text x="750.5" y="342" text-anchor="middle" class="mono" font-size="10" fill="#64748b">256M</text>
-    <rect x="768" y="352.2" width="27" height="3.8" rx="1" fill="#2563eb"/>
-    <text x="781.5" y="346" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#2563eb">42M</text>
-    <text x="766" y="375" text-anchor="middle" class="mono" font-size="10.5" font-weight="600" fill="#111827">chat</text>
-    <text x="766" y="389" text-anchor="middle" class="sans" font-size="9.5" fill="#6b7280">9.4× col. (-83.6%)</text>
-    <text x="766" y="405" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#2563eb">6.1×</text>
-  </g>
-
-  <!-- 8: session (132M -> h=6.0, y=350.0 | 10M -> h=3.0, y=353.0) -->
-  <g>
-    <rect x="845" y="350.0" width="27" height="6.0" rx="1" fill="#cbd5e1"/>
-    <text x="858.5" y="344" text-anchor="middle" class="mono" font-size="10" fill="#64748b">132M</text>
-    <rect x="876" y="353.0" width="27" height="3.0" rx="1" fill="#2563eb"/>
-    <text x="889.5" y="347" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#2563eb">10M</text>
-    <text x="874" y="375" text-anchor="middle" class="mono" font-size="10.5" font-weight="600" fill="#111827">session</text>
-    <text x="874" y="389" text-anchor="middle" class="sans" font-size="9.5" fill="#6b7280">19.4× col. (-92.4%)</text>
-    <text x="874" y="405" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#2563eb">13.2×</text>
-  </g>
-
-  <!-- Test conditions footer -->
-  <line x1="32" y1="422" x2="928" y2="422" stroke="#e5e7eb" stroke-width="1"/>
-  <text x="32" y="440" class="sans" font-size="10.5" fill="#4b5563"><tspan font-weight="600" fill="#111827">Test setup:</tspan> Same host, same 5.5B-row / 335-day (11 mo.) survival dataset; MySQL 8 CoreProtect vs. PG17 + TimescaleDB 2.32 HyperProtect (2d hot window)</text>
-  <text x="32" y="457" class="sans" font-size="10.5" fill="#6b7280"><tspan font-weight="600" fill="#4b5563">Notes:</tspan> Y-axis uses a power scale (x^0.4) to show TiB–MiB tables together; pure columnstore (1,682 → 22.5G) = 74.8×; total incl. 2d hot: 168G</text>
+  <path class="grid" d="M237 330L448 330" fill="none"/>
+  <path class="grid" d="M708 330L919 330" fill="none"/>
+  <text class="caption" x="578" y="334" text-anchor="middle">HyperProtect cold data · 22.5 GiB</text>
+  <text class="label" x="26" y="433">Same host   ·   5.5 billion rows   ·   335 days of history   ·   MySQL 8: 64 GB cache</text>
+  <text class="caption" x="26" y="455">Each group uses its MySQL size as 100%. The total includes two hot days; the other black bars show cold data only.</text>
 </svg>

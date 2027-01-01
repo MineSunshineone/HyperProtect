@@ -30,43 +30,61 @@
 
 **HyperProtect** is a drop-in [CoreProtect](https://github.com/PlayPro/CoreProtect) fork for **Paper, Purpur, and Folia 1.21–26.4.1**. It keeps all `/co` and `/hp` commands, `coreprotect.*` / `hyperprotect.*` permissions, and `CoreProtectAPI`, while replacing SQLite with **PostgreSQL / TimescaleDB** or **MySQL / MariaDB** and adding zero-NMS **CraftEngine** support.
 
-> Independent community fork of [CoreProtect](https://github.com/PlayPro/CoreProtect) under **The Artistic License 2.0** ([LICENSE](https://github.com/MineSunshineone/HyperProtect/blob/main/LICENSE)); not affiliated with PlayPro. High-noise loggers default to off in `config.yml` and can be re-enabled anytime.
+> Independent community fork of [CoreProtect](https://github.com/PlayPro/CoreProtect) under **The Artistic License 2.0** ([LICENSE](https://github.com/MineSunshineone/HyperProtect/blob/main/LICENSE)); not affiliated with PlayPro.
+
+## HyperProtect vs. CoreProtect
+
+| Comparison | CO Community | CO Patreon | HyperProtect |
+| :--- | :---: | :---: | :---: |
+| **Single-query speed**¹ | — | — | **12.1× median speedup** |
+| **Total disk usage**¹ | — | — | **88% less** (168 GiB) |
+| **Background auto-purge** | ❌ | ✅ | ✅ **Free** |
+| Lookup, rollback & restore | ✅ | ✅ | ✅ |
+| Manual purge (`/co purge`) | ✅ | ✅ | ✅ |
+| MySQL storage | ✅ | ✅ | ✅ |
+| PostgreSQL / TimescaleDB storage | ❌ | ❌ | ✅ |
+| Player block & container logs | On by default | On by default | On by default |
+| Piston, hopper transfer & fluid flow logs | On by default | On by default | **Off by default** |
+| Chat, command & session logs | On by default | On by default | **Off by default** |
+| Minimum automatic retention | — | 30 days | **24 hours** |
+| Auto-purge schedule | — | Daily at `HH:mm` | About every 6 h or daily at `HH:mm` |
+| Auto-purge filters | — | Age | Age, log type & world |
+| MySQL auto-purge | ❌ | ✅ | ✅ |
+| PG / TimescaleDB auto-purge | ❌ | ❌ | ✅ |
+
+¹ [Same-host benchmarks](#query-latency-and-disk-usage) used legacy CoreProtect + MySQL 8 (64 GB cache) as the baseline, not separate runs for each edition. HyperProtect + TimescaleDB used **168 GiB instead of 1,402 GiB**, including two days of hot data.
+
+[Auto-purge](https://github.com/MineSunshineone/HyperProtect/blob/main/docs/config.md#automatic-data-retention) is off by default (`auto-purge: false`).
+
+<sub>CoreProtect sources: [CE 25.0 defaults](https://github.com/PlayPro/CoreProtect/blob/v25.0/src/main/java/net/coreprotect/config/Config.java#L114-L176) · [Commands](https://docs.coreprotect.net/commands/) · [Auto-purge](https://docs.coreprotect.net/auto-purge/) · [Storage](https://docs.coreprotect.net/config/)</sub>
 
 ## Highlights
 
 - **Drop-in CoreProtect compatibility**: Declares `provides: [CoreProtect]` and exposes `net.coreprotect.CoreProtectAPI` so dependent plugins work unchanged.
-- **[Free Automatic Data Retention](https://github.com/MineSunshineone/HyperProtect/blob/main/docs/config.md#automatic-data-retention)**: Purge expired history online on MySQL, MariaDB, PostgreSQL, and TimescaleDB. Choose a daily time and limit cleanup to selected logs in one world. No subscription required.
-- **Time-partitioned PostgreSQL & TimescaleDB**: Uses 24h/3d/7d partitions or hypertables, 128×128 spatial grids, Hypercore columnar compression, append-only event tables (`hp_rollback_state`), and online cutoff purges.
-- **Low-footprint write pipeline**: Bounded MPSC queue with asynchronous disk spill, heap-aware memory budgets (`memory.profile: auto`), binary `COPY` / `UNNEST` batching, LZ4 codecs, and SHA-256 NBT/skull deduplication.
+- **[Free Automatic Data Retention](https://github.com/MineSunshineone/HyperProtect/blob/main/docs/config.md#automatic-data-retention)**: Keep the last 90 days with `auto-purge: 90d`. Eligible PostgreSQL partitions and TimescaleDB chunks can be removed while logging continues.
+- **Find transfers by quantity**: `/hp l a:container count:64 t:7d` finds container transactions of exactly 64 items in the past week.
+- **Diagnostics during database slowdowns**: `/co status` still shows the write queue, connection pools, and heap. Use `/co status detail` for database size and TimescaleDB compression statistics.
+- **Memory controls**: By default, `memory.profile: auto` sizes queue, cache, and rollback budgets to your server heap. Write backlogs can spill to disk. Use `memory.profile: low` on smaller servers.
 - **Paper & Folia 1.21–26.4.1 native**: Region-safe async lookups, keyset pagination with direct page jumps, and cooperative 6 ms Folia region-scheduled rollbacks.
 - **CraftEngine & WorldEdit**: Soft-depend integration for CraftEngine custom blocks, furniture, items, and localized names, plus WorldEdit and FAWE logging.
-- **Quieter defaults & `x9999` coalescing**: Natural lava/water flow and environmental empty-vehicle farm spam are off by default (player buckets, explosions, named/occupied vehicles, and non-empty container vehicles stay logged); bulk machine-container transfers coalesce up to `x9999`.
+- **Fewer machine logs**: HyperProtect can group up to 9,999 identical bulk items from repeated machine transfers into one record. Player deposits and withdrawals stay separate.
 - **Resumable import & localization**: `/hp migrate` streams legacy CoreProtect MySQL databases into PostgreSQL/TimescaleDB with checkpoint resume. Ships with `en`, `zh-cn`, and `zh-tw` locales, clickable pagination, and Modrinth update checks.
 
-## Storage Backends & Benchmarks
-
-| Aspect | MySQL / MariaDB | Native PostgreSQL 17–19 | PostgreSQL 17/18 + TimescaleDB |
-| :--- | :--- | :--- | :--- |
-| **Table Layout** | Single table | Declarative time partitions (24h / 3d / 7d) | Automatic time hypertables (24h / 3d / 7d) |
-| **Cold Compression** | Row-based InnoDB | Row-based + LZ4 payload codecs | **Hypercore columnar** + Bloom/MinMax sparse indexes |
-| **Spatial & Time Pruning** | `(wid, x, z, time)` B-tree | 128×128 `grid_x`/`grid_z` + partition pruning | 128×128 `segmentby` + Chunk Skipping |
-| **Write Pipeline** | Batched `INSERT` | Binary `COPY` / `UNNEST` + Hi-Lo IDs | Binary `COPY` / `UNNEST` + Hi-Lo IDs |
-| **Rollback Flags** | In-place `UPDATE` | Append-only + `hp_rollback_state` | Append-only + `hp_rollback_state` (no chunk rewrites) |
-| **NBT & Skulls** | Stored per row | LZ4 + SHA-256 deduplication | LZ4 + SHA-256 deduplication |
-| **Automatic Retention** | About every 6 hours or daily | About every 6 hours or daily | About every 6 hours or daily |
-| **Online Purge** | Batched `DELETE` (up to 10,000 rows) | Detach/drop eligible partitions | `drop_chunks` for eligible chunks |
-
-Production benchmark on **5.5B rows (335 days of history)** comparing HyperProtect on PostgreSQL + TimescaleDB against legacy MySQL:
+## Query latency and disk usage
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/MineSunshineone/HyperProtect/main/docs/assets/benchmark-latency-en.svg" alt="HyperProtect vs Legacy MySQL Latency Benchmark (5.5B Rows, 335 Days)" width="100%" />
+  <img src="https://raw.githubusercontent.com/MineSunshineone/HyperProtect/main/docs/assets/benchmark-latency-en.svg" alt="12.1× median single-query speedup, with 8 of 28 workloads shown" width="100%" />
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/MineSunshineone/HyperProtect/main/docs/assets/benchmark-storage-en.svg" alt="HyperProtect vs Legacy MySQL Storage & Compression Benchmark (5.5B Rows, 335 Days)" width="100%" />
+  <img src="https://raw.githubusercontent.com/MineSunshineone/HyperProtect/main/docs/assets/benchmark-storage-en.svg" alt="Total disk usage fell 88.0%, from 1,402 GiB to 168 GiB with two hot days" width="100%" />
 </p>
+
+**Shared test environment:** same host, 5.5 billion rows over 335 days. CoreProtect ran on **MySQL 8 with a 64 GB cache**, HyperProtect on **PostgreSQL 17 + TimescaleDB 2.32**. Rollback previews exclude world edits. The disk chart sets each MySQL value to 100%; total disk usage includes two hot days.
 
 ## Requirements & Quick Start
+
+**Which database?** Choose **TimescaleDB** for long histories on limited disk, **native PostgreSQL** if extensions are unavailable, or keep an existing **MySQL / MariaDB** setup. [Compare storage engines](https://github.com/MineSunshineone/HyperProtect/blob/main/docs/config.md#storage-engine-internals).
 
 - **Server**: Paper, Purpur, or Folia **1.21 – 26.4.1**
 - **Java**: **Java 21+** (**Java 25+** for Minecraft 26.x)

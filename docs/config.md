@@ -35,6 +35,18 @@ Both default to `0` (off). Invalid values fail closed. Do not enable both as a b
 - **`postgres-repack-max-mib: 0`** (native PG 19+ only; `32..4096` MiB input cap including indexes, **not** WAL, temp files, or peak disk): Runs via `/hp database optimize repack` or after a manual `#optimize` purge and `VACUUM`. Evaluates at most one of `rollback_state` / `entity_spawn` (≥32 MiB, ≥45% estimated free heap, no other session holding the table) with `REPACK (CONCURRENTLY, ANALYZE)`. Requires admin-installed `pgstattuple`, stats execute privilege, and `MAINTAIN` on the target; never installs or escalates privileges. Final swap still takes a brief exclusive lock. Back up, verify free disk/WAL/replication slots, run off-peak, and disable afterwards. Never run a purge just to test this option.
 - **Yielding**: Optional index maintenance yields on pool pressure, disk spill, a pending batch (1,000 rows), or queued rollback updates. Heavy TimescaleDB DDL also checks table and chunk locks (a point-in-time check, not a zero-blocking guarantee). Skipped work stays pending until the next off-peak `/hp reload`.
 
+### Storage Engine Internals
+
+| Aspect | MySQL / MariaDB | Native PostgreSQL 17–19 | PostgreSQL 17/18 + TimescaleDB |
+| :--- | :--- | :--- | :--- |
+| **Table Layout** | Single table | Declarative time partitions (24h / 3d / 7d) | Automatic time hypertables (24h / 3d / 7d) |
+| **Cold Compression** | Row-based InnoDB | Row-based + LZ4 payload codecs | **Hypercore columnar** + Bloom/MinMax sparse indexes |
+| **Spatial & Time Pruning** | `(wid, x, z, time)` B-tree | 128×128 `grid_x`/`grid_z` + partition pruning | 128×128 `segmentby` + Chunk Skipping |
+| **Write Pipeline** | Batched `INSERT` | Binary `COPY` / `UNNEST` + Hi-Lo IDs | Binary `COPY` / `UNNEST` + Hi-Lo IDs |
+| **Rollback Flags** | In-place `UPDATE` | Append-only + `hp_rollback_state` | Append-only + `hp_rollback_state` (no chunk rewrites) |
+| **NBT & Skulls** | Stored per row | LZ4 + SHA-256 deduplication | LZ4 + SHA-256 deduplication |
+| **Online Purge** | Batched `DELETE` (up to 10,000 rows) | Detach/drop eligible partitions | `drop_chunks` for eligible chunks |
+
 ### Versioned Database Capabilities
 
 - **Native PostgreSQL 17 / 18 / 19**: Confirms LZ4 support before `BYTEA COMPRESSION lz4`. Spatial grid columns are explicitly `STORED`. PG 18+ reads `pg_stat_io` byte counters and sets `vacuum_truncate=false` on append-only leaves only. PG 18 uses `io_workers`; PG 19 uses `io_min_workers` / `io_max_workers`. Parallel autovacuum is advisory; `REPACK` is opt-in. After `pg_upgrade` to 19, reindex `pg_trgm` indexes off-peak if non-libc character classification differs from `LC_CTYPE`.
@@ -69,7 +81,7 @@ Both default to `0` (off). Invalid values fail closed. Do not enable both as a b
 - **Sizing rules**: Queue slots round up to a power of two (max `1,048,576`). `memory.disk-spill: auto` is 4× the queue byte target (2× on `low`). Runtime caches scale by entry count and dedup caches by weight; neither measures actual heap bytes directly.
 - **`memory.rollback: auto`**: Table values are an **initial window, not a hard ceiling**. Main and item queries share the budget; when full, a fresh heap check opens another window if headroom allows (e.g., `auto` on an 8 GiB heap starts at 512 MiB and can grow without switching to `high`).
 - **Explicit rollback ceiling**: Set a fixed size (`1G`) or percentage (`50%`), clamped to `4 MiB .. -Xmx`. Even if equal to the profile's initial window, an explicit value acts as a hard ceiling.
-- **Heap reserve**: All modes reserve `1/32` of `-Xmx` (8–256 MiB) for the server, checked at admission, roughly every 4 MiB, on window renewal, and before dispatching world edits. Transient dips do not permanently shrink later allowances. Running out of headroom or hitting a ceiling aborts before world changes rather than truncating results. Covers read and grouping costs only, not the entire JVM.
+- **Heap reserve**: All modes reserve `1/32` of `-Xmx` (8–256 MiB) for the server, checked at admission, roughly every 4 MiB, on window renewal, and before dispatching world edits. Transient dips do not permanently shrink later allowances. Running out of headroom or hitting a ceiling aborts before world changes rather than truncating results. HyperProtect also checks space for both sort arrays and estimates an additional 72 bytes per row for undo capture before dispatch. These checks cannot prevent every JVM out-of-memory error.
 - **Status & reloads**: `/hp status` includes buffered rows in the main watermark (retries/deferred are subsets; reserve is separate) and shows the effective rollback allowance when lower than target. `/hp reload` updates spill, caches, and future rollback budgets immediately; changing queue slot count requires a **server restart** (same rounded slot count needs no restart).
 
 ## Automatic Data Retention

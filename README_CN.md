@@ -30,43 +30,61 @@
 
 **HyperProtect** 是面向 **Paper、Purpur 和 Folia 1.21–26.4.1** 的高性能 [CoreProtect](https://github.com/PlayPro/CoreProtect) 分支。它完整保留 `/co`、`/hp` 命令、`coreprotect.*` / `hyperprotect.*` 权限与 `CoreProtectAPI`，将底层替换为 **PostgreSQL / TimescaleDB** 或 **MySQL / MariaDB**，并提供零 NMS **CraftEngine** 联动与完整中文体验。
 
-> 基于 [CoreProtect](https://github.com/PlayPro/CoreProtect) 的独立社区分支，遵循 **The Artistic License 2.0**（[LICENSE](LICENSE)），与 PlayPro 无官方隶属关系。高噪声日志项默认关闭，可随时在 `config.yml` 开启。
+> 基于 [CoreProtect](https://github.com/PlayPro/CoreProtect) 的独立社区分支，遵循 **The Artistic License 2.0**（[LICENSE](LICENSE)），与 PlayPro 无官方隶属关系。
+
+## HyperProtect 与 CoreProtect 功能对比
+
+| 对比项 | CO 社区版 | CO Patreon 版 | HyperProtect |
+| :--- | :---: | :---: | :---: |
+| **单次查询速度**¹ | — | — | **中位加速 12.1 倍** |
+| **整库磁盘占用**¹ | — | — | **减少 88%**（168 GiB） |
+| **在线自动清理** | ❌ | ✅ | ✅ **免费** |
+| 查询、回滚与恢复 | ✅ | ✅ | ✅ |
+| 手动清理（`/co purge`） | ✅ | ✅ | ✅ |
+| MySQL 存储 | ✅ | ✅ | ✅ |
+| PostgreSQL / TimescaleDB 存储 | ❌ | ❌ | ✅ |
+| 方块放置、破坏与容器存取记录 | 默认开启 | 默认开启 | 默认开启 |
+| 活塞、漏斗传输与流体流动记录 | 默认开启 | 默认开启 | **默认关闭** |
+| 聊天、命令与进退服记录 | 默认开启 | 默认开启 | **默认关闭** |
+| 自动清理最短保留时间 | — | 30 天 | **24 小时** |
+| 自动清理频率 | — | 每日定时 | 约每 6 小时或每日定时 |
+| 自动清理筛选条件 | — | 保留时长 | 保留时长、日志类别、世界 |
+| MySQL 自动清理 | ❌ | ✅ | ✅ |
+| PG / TimescaleDB 自动清理 | ❌ | ❌ | ✅ |
+
+¹ [同机实测](#查询耗时与磁盘占用)：以旧版 CoreProtect + MySQL 8（64 GB 缓存）为基准，未分版测试。HyperProtect + TimescaleDB 的整库占用为 **168 GiB**，原库为 **1,402 GiB**。
+
+[自动清理](docs/config_CN.md#自动清理)默认关闭（`auto-purge: false`）。
+
+<sub>CoreProtect 对比依据：[社区版 25.0 默认配置](https://github.com/PlayPro/CoreProtect/blob/v25.0/src/main/java/net/coreprotect/config/Config.java#L114-L176) · [命令](https://docs.coreprotect.net/commands/) · [自动清理](https://docs.coreprotect.net/auto-purge/) · [存储引擎](https://docs.coreprotect.net/config/)</sub>
 
 ## 核心特性
 
 - **无缝替代 CoreProtect**：声明 `provides: [CoreProtect]` 并保留 `net.coreprotect.CoreProtectAPI`，依赖 CoreProtect 的第三方插件无需修改即可联动。
-- **[免费自动清理](docs/config_CN.md#自动清理)**：MySQL、MariaDB、PostgreSQL 和 TimescaleDB 均可在线清理过期记录。支持指定每日执行时刻，也可只清理某个世界的聊天、命令等日志，无需付费订阅。
-- **时间分区与列式压缩**：PostgreSQL / TimescaleDB 自动按 24h / 3d / 7d 分片，结合 128×128 空间网格、Hypercore 冷列存、独立回滚状态表（`hp_rollback_state`）与在线到期清理。
-- **低占用批量写入**：有界 MPSC 队列与异步磁盘溢写、按 `-Xmx` 自适应内存预算（`memory.profile: auto`）、二进制 `COPY` / `UNNEST` 批写、LZ4 压缩与 SHA-256 NBT/头颅去重。
+- **[免费自动清理](docs/config_CN.md#自动清理)**：设为 `auto-purge: 90d` 即可保留最近 90 天的记录。清理符合条件的 PostgreSQL 分区或 TimescaleDB 数据块时，审计写入仍可继续。
+- **按数量查物品**：用 `/hp l a:container count:64 t:7d` 查找近 7 天单次存取数量为 64 的容器记录。
+- **数据库变慢时也能排查**：`/co status` 仍能显示写入队列、连接池和堆内存。用 `/co status detail` 查看整库大小与 TimescaleDB 压缩情况。
+- **控制内存占用**：默认 `memory.profile: auto`，按服务器堆大小调整队列、缓存和回滚预算。写入积压时可暂存到磁盘，内存紧张的小服可选 `memory.profile: low`。
 - **Paper 与 Folia 1.21–26.4.1 原生适配**：区域安全的异步查询、游标分页与直达跳页、6 ms 协作式 Folia 区域分片回滚。
 - **CraftEngine 与 WorldEdit 联动**：软依赖支持 CraftEngine 自定义方块、家具、物品与中文名，完整兼容 WorldEdit 与 FAWE。
-- **防刷屏默认配置与 `x9999` 合并**：默认关闭自然水流/岩浆流动与农场空载具环境销毁噪声（玩家倒桶、爆炸、命名/载客载具及非空容器载具仍完整记录）；红石机器高频容器传输自动合并至 `x9999`。
+- **合并高频机器记录**：机器反复传输同类大宗物品时，每条记录最多可汇总 9,999 件。玩家手动存取不参与合并。
 - **断点迁移与中文体验**：`/hp migrate` 支持旧版 CoreProtect MySQL 断点续传迁移；内置 `zh-cn` / `zh-tw` / `en`、中文参数（如 `t:7天`、`a:容器`、`b:橡木楼梯`）、可点击分页与 Modrinth 更新检查。
 
-## 存储引擎对比与实测
-
-| 对比项 | MySQL / MariaDB | 原生 PostgreSQL 17–19 | PostgreSQL 17/18 + TimescaleDB |
-| :--- | :--- | :--- | :--- |
-| **表结构** | 单张大表 | 声明式时间分区（24h / 3d / 7d） | 自动时间超表分片（24h / 3d / 7d） |
-| **冷数据压缩** | InnoDB 行存 | 行存 + LZ4 载荷编码 | **Hypercore 列式压缩** + Bloom/MinMax 稀疏索引 |
-| **时空裁剪** | `(wid, x, z, time)` B-Tree | 128×128 `grid_x`/`grid_z` + 分区裁剪 | 128×128 `segmentby` + Chunk Skipping |
-| **写入管线** | 批量 `INSERT` | 二进制 `COPY` / `UNNEST` + Hi-Lo ID | 二进制 `COPY` / `UNNEST` + Hi-Lo ID |
-| **回滚标记** | 原地 `UPDATE` 事件表 | 纯追加 + `hp_rollback_state` | 纯追加 + `hp_rollback_state`（不重写压缩块） |
-| **NBT / 头颅** | 每行重复存储 | LZ4 + SHA-256 字典去重 | LZ4 + SHA-256 字典去重 |
-| **自动清理** | 约每 6 小时或每日定时 | 约每 6 小时或每日定时 | 约每 6 小时或每日定时 |
-| **在线清理** | 分批 `DELETE`，每批最多 10,000 行 | 分离并删除符合条件的分区 | 符合条件的块执行 `drop_chunks` |
-
-真实生产库 **55 亿行（335 天历史）**下，HyperProtect（PostgreSQL + TimescaleDB）与旧版 MySQL 的耗时与存储对比：
+## 查询耗时与磁盘占用
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/MineSunshineone/HyperProtect/main/docs/assets/benchmark-latency-zh.svg" alt="HyperProtect vs 旧 MySQL 55 亿行真实生产大库压测耗时对比" width="100%" />
+  <img src="https://raw.githubusercontent.com/MineSunshineone/HyperProtect/main/docs/assets/benchmark-latency-zh.svg" alt="单次查询中位加速比 12.1 倍，图中展示 28 个场景中的 8 个" width="100%" />
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/MineSunshineone/HyperProtect/main/docs/assets/benchmark-storage-zh.svg" alt="HyperProtect vs 旧 MySQL 55 亿行真实生产大服存储占用与压缩率实测" width="100%" />
+  <img src="https://raw.githubusercontent.com/MineSunshineone/HyperProtect/main/docs/assets/benchmark-storage-zh.svg" alt="保留两天热数据，整库从 1,402 GiB 降至 168 GiB，节省 88.0%" width="100%" />
 </p>
+
+**两图测试环境相同**：同一台主机，335 天、55 亿行历史记录。CoreProtect 使用 **MySQL 8（64 GB 缓存）**，HyperProtect 使用 **PostgreSQL 17 + TimescaleDB 2.32**。回滚预览不含修改世界的耗时。磁盘图每组以 MySQL 占用为 100%，整库数据包含两天热数据。
 
 ## 运行要求与快速开始
+
+**怎么选？** 长期保留大量历史、磁盘有限，优先考虑 **TimescaleDB**。无法安装扩展时可用**原生 PostgreSQL**。已有 **MySQL / MariaDB** 也可继续使用。[存储引擎实现对比](docs/config_CN.md#存储引擎实现对比)
 
 - **服务端**：Paper、Purpur 或 Folia **1.21 – 26.4.1**
 - **Java**：**Java 21+**（Minecraft 26.x 需 **Java 25+**）

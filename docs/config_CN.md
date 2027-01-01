@@ -35,6 +35,18 @@ HyperProtect 仅支持外部数据库（不提供嵌入式 SQLite）。新安装
 - **`postgres-repack-max-mib: 0`**（仅原生 PG 19+；`32..4096` MiB 含索引输入上限，**不限** WAL、临时文件或峰值磁盘）：通过 `/hp database optimize repack` 或在手动 `#optimize` 清理与 `VACUUM` 后触发，每次最多对 `rollback_state` / `entity_spawn` 中一张表（≥32 MiB、估算空闲堆 ≥45%、无其他会话占用）执行 `REPACK (CONCURRENTLY, ANALYZE)`。需管理员预装 `pgstattuple`、授予统计函数执行权限与目标表 `MAINTAIN` 权限；插件不自动安装或提权。最终切换仍需短时排他锁；先备份并确认磁盘/WAL/复制槽余量，低峰执行后关闭。不要为测试该选项运行清理命令。
 - **自动让路**：连接池紧张、队列落盘、待写 ≥1,000 条或有回滚排队时，可选索引维护自动让路；TimescaleDB 重型 DDL 还会检查目标表及分块锁（瞬时快照，非绝对无锁保证）。跳过项待低峰执行 `/hp reload` 重试。
 
+### 存储引擎实现对比
+
+| 对比项 | MySQL / MariaDB | 原生 PostgreSQL 17–19 | PostgreSQL 17/18 + TimescaleDB |
+| :--- | :--- | :--- | :--- |
+| **表结构** | 单张大表 | 声明式时间分区（24h / 3d / 7d） | 自动时间超表分片（24h / 3d / 7d） |
+| **冷数据压缩** | InnoDB 行存 | 行存 + LZ4 载荷编码 | **Hypercore 列式压缩** + Bloom/MinMax 稀疏索引 |
+| **时空裁剪** | `(wid, x, z, time)` B-Tree | 128×128 `grid_x`/`grid_z` + 分区裁剪 | 128×128 `segmentby` + Chunk Skipping |
+| **写入管线** | 批量 `INSERT` | 二进制 `COPY` / `UNNEST` + Hi-Lo ID | 二进制 `COPY` / `UNNEST` + Hi-Lo ID |
+| **回滚标记** | 原地 `UPDATE` 事件表 | 纯追加 + `hp_rollback_state` | 纯追加 + `hp_rollback_state`（不重写压缩块） |
+| **NBT / 头颅** | 每行重复存储 | LZ4 + SHA-256 字典去重 | LZ4 + SHA-256 字典去重 |
+| **在线清理** | 分批 `DELETE`，每批最多 10,000 行 | 分离并删除符合条件的分区 | 符合条件的块执行 `drop_chunks` |
+
 ### 按版本自适应的数据库特性
 
 - **原生 PostgreSQL 17 / 18 / 19**：确认支持 LZ4 后才启用 `BYTEA COMPRESSION lz4`；空间网格列显式声明 `STORED`。PG 18+ 读取 `pg_stat_io` 字节列，仅在追加写子分区设 `vacuum_truncate=false`。PG 18 使用 `io_workers`，PG 19 使用 `io_min_workers` / `io_max_workers`。并行 autovacuum 为建议项，`REPACK` 需显式开启。`pg_upgrade` 至 19 后，若非 libc 字符分类与 `LC_CTYPE` 不一致，应在低峰重建受影响的 `pg_trgm` 索引。
@@ -69,7 +81,7 @@ HyperProtect 仅支持外部数据库（不提供嵌入式 SQLite）。新安装
 - **换算规则**：队列槽位向上取整到 2 的幂（上限 `1,048,576`）。`memory.disk-spill: auto` 取队列目标字节数的 4 倍（`low` 为 2 倍）。运行缓存按条目数、去重缓存按权重控制，均非 JVM 实测占用。
 - **`memory.rollback: auto`**：表中为**初始窗口而非整次硬上限**。主查询与物品查询共用预算；用满时若实时堆余量充足则分段扩展（如 8 GiB 堆下 `auto` 从 512 MiB 起步并可继续增长，无需切 `high`）。
 - **显式回滚上限**：填写固定大小（如 `1G`）或百分比（如 `50%`），范围 `4 MiB .. -Xmx`；即使数值等于初始窗口也作为硬上限执行。
-- **服务器预留**：所有模式均保留 `1/32` 最大堆（8–256 MiB），在准入、每约 4 MiB、扩展窗口及派发世界修改前检查余量。瞬时低余量不永久压低后续额度；超限或余量不足在改世界前中止，绝不截断结果。仅覆盖读取与分组，不能保证整台 JVM 不 OOM。
+- **服务器预留**：所有模式均保留 `1/32` 最大堆（8–256 MiB），在准入、每约 4 MiB、扩展窗口及派发世界修改前检查余量。瞬时低余量不永久压低后续额度；超限或余量不足在改世界前中止，绝不截断结果。排序前还会检查两个索引数组所需的空间，派发前按每条读取记录约 72 字节估算撤销快照所需的额外空间。它不会限制整个 JVM 的内存用量，也无法保证永不 OOM。
 - **状态与重载**：`/hp status` 主水位含批内记录（重试/延后为其子集，备用单列），堆余量低于目标时显示实际可用回滚额度。`/hp reload` 即时更新溢写、缓存与后续回滚预算；主队列槽位数变化需**重启服务器**（取整后槽位不变则无需重启）。
 
 ## 自动清理
