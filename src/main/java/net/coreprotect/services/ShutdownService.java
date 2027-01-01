@@ -82,6 +82,7 @@ public class ShutdownService {
     // A replacement owns the listeners, network, command pool and global flags. Only stop our resources.
     static void closeRetired(CoreProtectRuntime runtime) {
         Consumer.blockDatabaseReloadForShutdown(runtime.consumerState());
+        CacheHandler.stopThread(runtime, 2000L);
         Consumer.closeStorageAfterShutdown(runtime.consumerState());
     }
 

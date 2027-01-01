@@ -93,11 +93,11 @@ public final class FoodLevelChangeListener implements Listener {
         pendingCakeBites.values().removeIf(bite -> bite.before.getWorld() == unloaded);
         if (unloaded != null) {
             java.util.UUID worldUid = unloaded.getUID();
+            CacheHandler.retireWorld(unloaded);
+            EntitySpawnTracking.clearWorld(worldUid);
             MachineContainerCoalescer.active().flushWorld(worldUid);
             FarmControlEngine.active().onWorldUnload(unloaded.getName());
-            CacheHandler.clearWorld(worldUid);
             ConfigHandler.populatedChunks.remove(worldUid);
-            EntitySpawnTracking.clearWorld(worldUid);
             HopperTransactionUtils.clearWorld(worldUid);
             CraftEngineBridge.clearWorld(worldUid);
         }

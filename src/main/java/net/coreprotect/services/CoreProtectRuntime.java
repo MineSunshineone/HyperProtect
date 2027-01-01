@@ -31,6 +31,7 @@ import net.coreprotect.database.Database;
 import net.coreprotect.database.DatabaseResources;
 import net.coreprotect.database.DatabaseType;
 import net.coreprotect.language.Phrase;
+import net.coreprotect.thread.RuntimeCaches;
 import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.Color;
 import net.coreprotect.utility.ErrorReporter;
@@ -58,6 +59,7 @@ public final class CoreProtectRuntime {
     private final boolean fallbackRuntime;
     private final DatabaseResources databaseResources;
     private final ConsumerState consumerState;
+    private volatile RuntimeCaches caches;
 
     private final Object operationMonitor = new Object();
     private final RuntimeReload reloads;
@@ -300,6 +302,21 @@ public final class CoreProtectRuntime {
         return databaseResources;
     }
 
+    public RuntimeCaches initializedCaches() {
+        return caches;
+    }
+
+    public RuntimeCaches caches() {
+        RuntimeCaches current = caches;
+        if (current == null) {
+            synchronized (this) {
+                current = caches;
+                if (current == null) caches = current = new RuntimeCaches();
+            }
+        }
+        return current;
+    }
+
     public RuntimeCommandState commandState() {
         return commandState;
     }
@@ -430,6 +447,7 @@ public final class CoreProtectRuntime {
     }
 
     public void resetForTests() {
+        caches = null;
         synchronized (operationMonitor) {
             commandState = new RuntimeCommandState();
             shutdownCleanupState.resetForTests();

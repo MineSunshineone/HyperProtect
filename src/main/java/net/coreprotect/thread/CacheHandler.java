@@ -14,22 +14,23 @@ import org.bukkit.Material;
 import org.bukkit.World;
 
 import com.github.benmanes.caffeine.cache.Cache;
-import com.github.benmanes.caffeine.cache.Caffeine;
 
 import net.coreprotect.CoreProtect;
-import net.coreprotect.database.Database;
-import net.coreprotect.database.DatabaseType;
 import net.coreprotect.command.CommandThrottle;
 import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.config.MemoryConfig;
-import top.minesunshineone.hyperprotect.config.MemoryPolicy;
-import top.minesunshineone.hyperprotect.farm.MachineContainerCoalescer;
-import net.coreprotect.listener.player.PlayerDropItemListener;
+import net.coreprotect.database.Database;
+import net.coreprotect.database.DatabaseType;
 import net.coreprotect.listener.block.BlockFadeListener;
+import net.coreprotect.listener.player.PlayerDropItemListener;
 import net.coreprotect.listener.player.PlayerInteractListener;
+import net.coreprotect.services.CoreProtectRuntime;
 import net.coreprotect.utility.EntitySpawnTracking;
 import net.coreprotect.utility.ErrorReporter;
+
+import top.minesunshineone.hyperprotect.config.MemoryPolicy;
+import top.minesunshineone.hyperprotect.farm.MachineContainerCoalescer;
 
 /**
  * Bounded heap-proportional runtime caches backed by Caffeine LRU/TTL caches
@@ -40,41 +41,20 @@ public class CacheHandler implements Runnable {
     private static final long HOPPER_CACHE_TTL_MILLIS = 60_000L;
     private static final long THROTTLE_CACHE_TTL_MILLIS = 60_000L;
     static final int POSTGRES_MAINTENANCE_INTERVAL_TICKS = 21_600; // 6 hours
-    private static volatile double cacheScale = computeCacheScale(Runtime.getRuntime().maxMemory());
 
-    private static final Cache<String, Object[]> LOOKUP_CAFFEINE = buildBoundedCache(scaledCap(32_768), 30, TimeUnit.SECONDS);
-    private static final Cache<String, Object[]> BREAK_CAFFEINE = buildBoundedCache(scaledCap(32_768), 30, TimeUnit.SECONDS);
-    private static final Cache<String, Object[]> INTERACT_CAFFEINE = buildBoundedCache(scaledCap(16_384), 10, TimeUnit.SECONDS);
-    private static final Cache<String, Object[]> ENTITY_CAFFEINE = buildBoundedCache(scaledCap(32_768), 60, TimeUnit.MINUTES);
-    private static final Cache<String, Object[]> PISTON_CAFFEINE = buildBoundedCache(scaledCap(16_384), 30, TimeUnit.SECONDS);
-    private static final Cache<String, Object[]> SPREAD_CAFFEINE = buildBoundedCache(scaledCap(32_768), 30, TimeUnit.MINUTES);
-    private static final Cache<String, int[]> CONTAINER_DUP_CAFFEINE = buildBoundedCache(scaledCap(16_384), 30, TimeUnit.MINUTES);
-    private static final Cache<String, int[]> FLOW_DUP_CAFFEINE = buildBoundedCache(scaledCap(16_384), 15, TimeUnit.MINUTES);
-    private static final Cache<String, int[]> BONEMEAL_DUP_CAFFEINE = buildBoundedCache(scaledCap(16_384), 15, TimeUnit.MINUTES);
-    private static final Cache<String, int[]> ENTITY_KILL_DUP_CAFFEINE = buildBoundedCache(scaledCap(16_384), 15, TimeUnit.MINUTES);
-    private static final Cache<String, Object[]> REDSTONE_CAFFEINE = buildBoundedCache(scaledCap(16_384), 5, TimeUnit.SECONDS);
-    private static final Cache<String, Object[]> FALLING_BLOCK_CAFFEINE = buildBoundedCache(scaledCap(16_384), 30, TimeUnit.SECONDS);
-
-    // Public compatible Map/ConcurrentMap views over bounded Caffeine caches (zero unbounded CHMs)
-    public static Map<String, Object[]> lookupCache = LOOKUP_CAFFEINE.asMap();
-    public static Map<String, Object[]> breakCache = BREAK_CAFFEINE.asMap();
-    public static Map<String, Object[]> interactCache = INTERACT_CAFFEINE.asMap();
-    public static Map<String, Object[]> entityCache = ENTITY_CAFFEINE.asMap();
-    public static ConcurrentMap<String, Object[]> pistonCache = PISTON_CAFFEINE.asMap();
-    public static ConcurrentMap<String, Object[]> spreadCache = SPREAD_CAFFEINE.asMap();
-    public static ConcurrentMap<String, int[]> containerDuplicateCache = CONTAINER_DUP_CAFFEINE.asMap();
-    public static ConcurrentMap<String, int[]> flowDuplicateCache = FLOW_DUP_CAFFEINE.asMap();
-    public static ConcurrentMap<String, int[]> bonemealDuplicateCache = BONEMEAL_DUP_CAFFEINE.asMap();
-    public static ConcurrentMap<String, int[]> entityKillDuplicateCache = ENTITY_KILL_DUP_CAFFEINE.asMap();
-    public static ConcurrentMap<String, Object[]> redstoneCache = REDSTONE_CAFFEINE.asMap();
-    public static ConcurrentMap<String, Object[]> fallingBlockSpawnCache = FALLING_BLOCK_CAFFEINE.asMap();
-
-    /**
-     * Per-world bounded Caffeine cache keyed by packed primitive {@code long} block position
-     * ({@code [x:26][z:26][y:12]}), avoiding String allocation on every liquid flow / gravity event
-     * and tracking non-renewable {@code originTimestampMillis} (fixes B6 infinite TTL renewal).
-     */
-    private static final ConcurrentHashMap<UUID, Cache<Long, BlockSourceEntry>> blockSourcesByWorld = new ConcurrentHashMap<>();
+    // Keep public cache fields compatible without sharing the actual data between runtimes.
+    public static Map<String, Object[]> lookupCache = new RuntimeCacheView<>(c -> c.lookupCache.asMap());
+    public static Map<String, Object[]> breakCache = new RuntimeCacheView<>(c -> c.breakCache.asMap());
+    public static Map<String, Object[]> interactCache = new RuntimeCacheView<>(c -> c.interactCache.asMap());
+    public static Map<String, Object[]> entityCache = new RuntimeCacheView<>(c -> c.entityCache.asMap());
+    public static ConcurrentMap<String, Object[]> pistonCache = new RuntimeCacheView<>(c -> c.pistonCache.asMap());
+    public static ConcurrentMap<String, Object[]> spreadCache = new RuntimeCacheView<>(c -> c.spreadCache.asMap());
+    public static ConcurrentMap<String, int[]> containerDuplicateCache = new RuntimeCacheView<>(c -> c.containerDuplicateCache.asMap());
+    public static ConcurrentMap<String, int[]> flowDuplicateCache = new RuntimeCacheView<>(c -> c.flowDuplicateCache.asMap());
+    public static ConcurrentMap<String, int[]> bonemealDuplicateCache = new RuntimeCacheView<>(c -> c.bonemealDuplicateCache.asMap());
+    public static ConcurrentMap<String, int[]> entityKillDuplicateCache = new RuntimeCacheView<>(c -> c.entityKillDuplicateCache.asMap());
+    public static ConcurrentMap<String, Object[]> redstoneCache = new RuntimeCacheView<>(c -> c.redstoneCache.asMap());
+    public static ConcurrentMap<String, Object[]> fallingBlockSpawnCache = new RuntimeCacheView<>(c -> c.fallingBlockSpawnCache.asMap());
 
     public record BlockSourceEntry(long lastUpdatedMillis, long originTimestampMillis, String actor, Material material) {
         public boolean hasFreshPlayer(long now, long maxAge) {
@@ -91,57 +71,33 @@ public class CacheHandler implements Runnable {
         }
     }
 
-    private static final Object LOCK = new Object();
-    private static volatile Thread thread;
-    private static volatile CacheHandler activeHandler;
+    private final CoreProtectRuntime owner;
+    private final RuntimeCaches caches;
     private volatile boolean cancelled;
+
+    public CacheHandler() {
+        this(CoreProtectRuntime.active());
+    }
+
+    private CacheHandler(CoreProtectRuntime owner) {
+        this.owner = owner;
+        this.caches = owner.caches();
+    }
+
+    private static RuntimeCaches active() {
+        return CoreProtectRuntime.active().caches();
+    }
 
     static double computeCacheScale(long maxHeapBytes) {
         return MemoryPolicy.AUTO.cache().bytes(maxHeapBytes) / (16.0 * MemoryConfig.MIB);
     }
 
-    private static long scaledCap(long baseEntries) {
-        return Math.max(2048L, Math.min(1_048_576L, Math.round(baseEntries * cacheScale)));
-    }
-
     public static double activeCacheScale() {
-        return cacheScale;
+        return active().scale();
     }
 
     public static void applyMemoryConfig(MemoryConfig memoryConfig) {
-        if (memoryConfig == null) {
-            return;
-        }
-        cacheScale = memoryConfig.cacheScale();
-        resizeCache(LOOKUP_CAFFEINE, scaledCap(32_768));
-        resizeCache(BREAK_CAFFEINE, scaledCap(32_768));
-        resizeCache(INTERACT_CAFFEINE, scaledCap(16_384));
-        resizeCache(ENTITY_CAFFEINE, scaledCap(32_768));
-        resizeCache(PISTON_CAFFEINE, scaledCap(16_384));
-        resizeCache(SPREAD_CAFFEINE, scaledCap(32_768));
-        resizeCache(CONTAINER_DUP_CAFFEINE, scaledCap(16_384));
-        resizeCache(FLOW_DUP_CAFFEINE, scaledCap(16_384));
-        resizeCache(BONEMEAL_DUP_CAFFEINE, scaledCap(16_384));
-        resizeCache(ENTITY_KILL_DUP_CAFFEINE, scaledCap(16_384));
-        resizeCache(REDSTONE_CAFFEINE, scaledCap(16_384));
-        resizeCache(FALLING_BLOCK_CAFFEINE, scaledCap(16_384));
-        long worldBlockCap = scaledCap(32_768);
-        for (Cache<Long, BlockSourceEntry> worldCache : blockSourcesByWorld.values()) {
-            resizeCache(worldCache, worldBlockCap);
-        }
-    }
-
-    private static void resizeCache(Cache<?, ?> cache, long maxEntries) {
-        if (cache != null) {
-            cache.policy().eviction().ifPresent(eviction -> eviction.setMaximum(maxEntries));
-        }
-    }
-
-    private static <K, V> Cache<K, V> buildBoundedCache(long maxEntries, long ttl, TimeUnit unit) {
-        return Caffeine.newBuilder()
-                .maximumSize(maxEntries)
-                .expireAfterWrite(ttl, unit)
-                .build();
+        if (memoryConfig != null) active().resize(memoryConfig);
     }
 
     /**
@@ -155,35 +111,37 @@ public class CacheHandler implements Runnable {
     }
 
     public static void startThread() {
-        synchronized (LOCK) {
-            Thread existing = thread;
-            CacheHandler existingHandler = activeHandler;
-            if (existing != null && existing.isAlive() && existingHandler != null && !existingHandler.cancelled) {
+        CoreProtectRuntime owner = CoreProtectRuntime.active();
+        RuntimeCaches caches = owner.caches();
+        synchronized (caches.workerLock) {
+            if (caches.thread != null && caches.thread.isAlive() && !caches.handler.cancelled) {
                 return;
             }
-            CacheHandler handler = new CacheHandler();
+            CacheHandler handler = new CacheHandler(owner);
             Thread cacheThread = new Thread(handler, "HyperProtect-Cache");
             cacheThread.setDaemon(true);
-            activeHandler = handler;
-            thread = cacheThread;
+            caches.handler = handler;
+            caches.thread = cacheThread;
             cacheThread.start();
         }
     }
 
     public static void stopThread(long timeoutMillis) {
+        stopThread(CoreProtectRuntime.active(), timeoutMillis);
+    }
+
+    public static void stopThread(CoreProtectRuntime owner, long timeoutMillis) {
+        RuntimeCaches caches = owner.initializedCaches();
+        if (caches == null) return;
         Thread cacheThread;
-        CacheHandler handler;
-        synchronized (LOCK) {
-            cacheThread = thread;
-            handler = activeHandler;
-            thread = null;
-            activeHandler = null;
+        synchronized (caches.workerLock) {
+            cacheThread = caches.thread;
+            if (caches.handler != null) caches.handler.cancelled = true;
+            caches.thread = null;
+            caches.handler = null;
+            caches.sources.clear();
         }
-        clearBlockSources();
-        BlockFadeListener.clearBrittleIceCache();
-        if (handler != null) {
-            handler.cancelled = true;
-        }
+        if (owner == CoreProtectRuntime.installed()) BlockFadeListener.clearBrittleIceCache();
         if (cacheThread == null) {
             return;
         }
@@ -235,18 +193,19 @@ public class CacheHandler implements Runnable {
         return world.getUID() + ":" + x + ":" + y + ":" + z;
     }
 
-    private static Cache<Long, BlockSourceEntry> worldBlockSourceCache(World world) {
-        return blockSourcesByWorld.computeIfAbsent(world.getUID(),
-                ignored -> buildBoundedCache(scaledCap(32_768), 600, TimeUnit.SECONDS));
+    public static void clearWorld(UUID worldUid) {
+        if (worldUid != null) active().sources.retire(worldUid);
     }
 
-    public static void clearWorld(UUID worldUid) {
-        if (worldUid == null) {
-            return;
-        }
-        Cache<Long, BlockSourceEntry> removed = blockSourcesByWorld.remove(worldUid);
-        if (removed != null) {
-            removed.invalidateAll();
+    public static void retireWorld(World world) {
+        if (world == null) return;
+        RuntimeCaches caches = active();
+        caches.sources.retire(world);
+        // Legacy lookup fallback is keyed by numeric world ID rather than by World instance.
+        Integer id = ConfigHandler.worlds.get(world.getName());
+        if (id != null) {
+            String suffix = "." + id;
+            caches.lookupCache.asMap().keySet().removeIf(key -> key.endsWith(suffix));
         }
     }
 
@@ -259,7 +218,7 @@ public class CacheHandler implements Runnable {
             return;
         }
         long now = System.currentTimeMillis();
-        worldBlockSourceCache(world).put(packBlockPos(x, y, z), new BlockSourceEntry(now, now, actor, material));
+        active().sources.put(world, packBlockPos(x, y, z), new BlockSourceEntry(now, now, actor, material));
     }
 
     /**
@@ -272,14 +231,14 @@ public class CacheHandler implements Runnable {
         }
         long now = System.currentTimeMillis();
         long origin = originTimestampMillis > 0L ? originTimestampMillis : now;
-        worldBlockSourceCache(world).put(packBlockPos(x, y, z), new BlockSourceEntry(now, origin, actor, material));
+        active().sources.put(world, packBlockPos(x, y, z), new BlockSourceEntry(now, origin, actor, material));
     }
 
     public static void clearLiquidSource(World world, int x, int y, int z) {
         if (world == null) {
             return;
         }
-        Cache<Long, BlockSourceEntry> cache = blockSourcesByWorld.get(world.getUID());
+        Cache<Long, BlockSourceEntry> cache = active().sources.existing(world);
         if (cache != null) cache.asMap().computeIfPresent(packBlockPos(x, y, z), (key, e) ->
                 e.material() == Material.WATER || e.material() == Material.LAVA ? null : e);
     }
@@ -288,7 +247,7 @@ public class CacheHandler implements Runnable {
         if (world == null) {
             return;
         }
-        Cache<Long, BlockSourceEntry> cache = blockSourcesByWorld.get(world.getUID());
+        Cache<Long, BlockSourceEntry> cache = active().sources.existing(world);
         if (cache != null) cache.asMap().computeIfPresent(packBlockPos(x, y, z), (key, entry) -> entry.isFire() ? null : entry);
     }
 
@@ -296,7 +255,7 @@ public class CacheHandler implements Runnable {
         if (world == null) {
             return null;
         }
-        Cache<Long, BlockSourceEntry> worldCache = blockSourcesByWorld.get(world.getUID());
+        Cache<Long, BlockSourceEntry> worldCache = active().sources.existing(world);
         return worldCache == null ? null : worldCache.getIfPresent(packBlockPos(x, y, z));
     }
 
@@ -309,6 +268,7 @@ public class CacheHandler implements Runnable {
             return entry.toLegacyArray();
         }
 
+        if (!active().isWorldActive(world)) return null;
         String worldName = world.getName();
         Integer worldId = worldName == null ? null : ConfigHandler.worlds.get(worldName);
         return worldId == null ? null : lookupCache.get(x + "." + y + "." + z + "." + worldId);
@@ -324,7 +284,7 @@ public class CacheHandler implements Runnable {
     }
 
     public static void clearBlockSources() {
-        blockSourcesByWorld.clear();
+        active().sources.clear();
     }
 
     public static boolean shouldSuppressRepeat(ConcurrentMap<String, int[]> cache, String cacheId, int threshold, int resetWindowSeconds) {
@@ -356,24 +316,34 @@ public class CacheHandler implements Runnable {
         return suppress[0];
     }
 
+    private boolean isCurrentWorker() {
+        return !cancelled && CoreProtectRuntime.installed() == owner && owner.caches() == caches;
+    }
+
+    private void dispatchMaintenance(Runnable task) {
+        Scheduler.runTaskAsynchronously(CoreProtect.getInstance(), () -> {
+            if (isCurrentWorker()) task.run();
+        });
+    }
+
     @Override
     public void run() {
         try {
             int tick = 0;
-            while (ConfigHandler.serverRunning && !cancelled && !Thread.currentThread().isInterrupted()) {
+            while (isCurrentWorker() && ConfigHandler.serverRunning && !Thread.currentThread().isInterrupted()) {
                 try {
                     Thread.sleep(1000);
-                    if (!ConfigHandler.serverRunning || cancelled || Thread.currentThread().isInterrupted()) {
+                    if (!isCurrentWorker() || !ConfigHandler.serverRunning || Thread.currentThread().isInterrupted()) {
                         return;
                     }
                     tick++;
 
                     // Never run catalog sampling or partition DDL on the expiry worker or a Folia region thread.
                     dispatchPeriodicPostgresMaintenance(tick, ConfigHandler.databaseType,
-                            task -> Scheduler.runTaskAsynchronously(CoreProtect.getInstance(), task));
+                            this::dispatchMaintenance);
                     if (tick % 60 == 0) {
                         Database.dispatchColdMergeIfDue(System.currentTimeMillis() / 1000L,
-                                task -> Scheduler.runTaskAsynchronously(CoreProtect.getInstance(), task));
+                                this::dispatchMaintenance);
                     }
                     MachineContainerCoalescer.active().flushExpired();
 
@@ -390,21 +360,7 @@ public class CacheHandler implements Runnable {
                     }
 
                     if (tick % 15 == 0) {
-                        LOOKUP_CAFFEINE.cleanUp();
-                        BREAK_CAFFEINE.cleanUp();
-                        INTERACT_CAFFEINE.cleanUp();
-                        ENTITY_CAFFEINE.cleanUp();
-                        PISTON_CAFFEINE.cleanUp();
-                        SPREAD_CAFFEINE.cleanUp();
-                        CONTAINER_DUP_CAFFEINE.cleanUp();
-                        FLOW_DUP_CAFFEINE.cleanUp();
-                        BONEMEAL_DUP_CAFFEINE.cleanUp();
-                        ENTITY_KILL_DUP_CAFFEINE.cleanUp();
-                        REDSTONE_CAFFEINE.cleanUp();
-                        FALLING_BLOCK_CAFFEINE.cleanUp();
-                        for (Cache<Long, BlockSourceEntry> wc : blockSourcesByWorld.values()) {
-                            wc.cleanUp();
-                        }
+                        caches.cleanUp();
                         cleanupEntityBlockMapper();
                     }
                 }
@@ -418,10 +374,10 @@ public class CacheHandler implements Runnable {
             }
         }
         finally {
-            synchronized (LOCK) {
-                if (thread == Thread.currentThread()) {
-                    thread = null;
-                    activeHandler = null;
+            synchronized (caches.workerLock) {
+                if (caches.thread == Thread.currentThread()) {
+                    caches.thread = null;
+                    caches.handler = null;
                 }
             }
         }
