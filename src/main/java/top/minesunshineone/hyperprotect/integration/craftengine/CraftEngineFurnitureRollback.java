@@ -40,33 +40,56 @@ public final class CraftEngineFurnitureRollback {
     /** A null admission callback requests owned-only execution; that path never schedules or waits. */
     public static CompletableFuture<Boolean> applyAsync(World world, String blockDataString, List<Object> meta,
             boolean remove, boolean clearInventories, BooleanSupplier admission) {
-        if (world == null || !CraftEngineBridge.isAvailable()) return CompletableFuture.completedFuture(false);
+        if (world == null || !CraftEngineBridge.isAvailable()) {
+            return CompletableFuture.completedFuture(false);
+        }
         var parsed = CraftEngineFurnitureData.parse(blockDataString);
-        if (parsed == null) return CompletableFuture.completedFuture(false);
+        if (parsed == null) {
+            return CompletableFuture.completedFuture(false);
+        }
         Location target = new Location(world, parsed.x(), parsed.y(), parsed.z(), parsed.yaw(), parsed.pitch());
         byte[] pdc = remove ? null : CraftEngineFurnitureData.extractPdcMeta(meta);
-        int x = target.getBlockX(), z = target.getBlockZ();
+        int x = target.getBlockX();
+        int z = target.getBlockZ();
         boolean owned = WorldUtils.ownsBlock(world, x, z);
-        if (!owned && admission == null) return CompletableFuture.completedFuture(false);
+        if (!owned && admission == null) {
+            return CompletableFuture.completedFuture(false);
+        }
         var result = new CompletableFuture<Boolean>();
         Runnable mutate = () -> {
             try {
-                boolean allowed = (owned || (WorldUtils.ownsBlock(world, x, z) && world.isChunkLoaded(x >> 4, z >> 4)))
-                        && (admission == null || admission.getAsBoolean());
+                boolean allowed = canExecuteMutation(world, x, z, owned, admission);
                 result.complete(allowed && executeNow(target, parsed, pdc, remove, clearInventories));
-            } catch (RuntimeException e) {
+            }
+            catch (RuntimeException e) {
                 result.completeExceptionally(e);
             }
         };
-        if (owned) mutate.run();
-        else {
-            CoreProtect plugin = CoreProtect.getInstance();
-            if (plugin == null) return CompletableFuture.completedFuture(false);
-            try {
-                Scheduler.scheduleSyncDelayedTask(plugin, mutate, () -> result.complete(false), target, 0);
-            } catch (RuntimeException e) {
-                result.completeExceptionally(e);
-            }
+        if (owned) {
+            mutate.run();
+            return result;
+        }
+        return scheduleCrossRegionMutation(target, mutate, result);
+    }
+
+    private static boolean canExecuteMutation(World world, int x, int z, boolean ownedOnEntry, BooleanSupplier admission) {
+        boolean readyOnThread = ownedOnEntry || (WorldUtils.ownsBlock(world, x, z) && world.isChunkLoaded(x >> 4, z >> 4));
+        return readyOnThread && (admission == null || admission.getAsBoolean());
+    }
+
+    private static CompletableFuture<Boolean> scheduleCrossRegionMutation(
+            Location target,
+            Runnable mutate,
+            CompletableFuture<Boolean> result) {
+        CoreProtect plugin = CoreProtect.getInstance();
+        if (plugin == null) {
+            return CompletableFuture.completedFuture(false);
+        }
+        try {
+            Scheduler.scheduleSyncDelayedTask(plugin, mutate, () -> result.complete(false), target, 0);
+        }
+        catch (RuntimeException e) {
+            result.completeExceptionally(e);
         }
         return result;
     }

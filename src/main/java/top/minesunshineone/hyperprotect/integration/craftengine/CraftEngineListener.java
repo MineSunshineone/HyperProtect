@@ -369,54 +369,82 @@ public final class CraftEngineListener implements Listener {
         // 1. Track DisplayItemFurnitureController 1-tick single-slot diff
         DisplayItemFurnitureController display = hook.findDisplayController(furniture);
         if (display != null && config.CONTAINER_TRANSACTIONS) {
-            ItemStack beforeItem = hook.getDisplayItem(display);
-            Scheduler.scheduleSyncDelayedTask(plugin, () -> {
-                try {
-                    if (!furniture.isValid()) {
-                        return;
-                    }
-                    ItemStack afterItem = hook.getDisplayItem(display);
-                    ItemStack[] beforeArr = beforeItem == null ? new ItemStack[0] : new ItemStack[] { beforeItem };
-                    ItemStack[] afterArr = afterItem == null ? new ItemStack[0] : new ItemStack[] { afterItem };
-                    if (!ItemUtils.compareContainers(
-                            beforeItem == null ? new ItemStack[] { null } : beforeArr,
-                            afterItem == null ? new ItemStack[] { null } : afterArr)) {
-                        Queue.queueSpecifiedContainerTransaction(user, blockLocation, Material.CHEST, null, beforeArr, afterArr);
-                    }
-                }
-                catch (RuntimeException e) {
-                    ErrorReporter.report(e);
-                }
-            }, loc, 1);
+            trackDisplayItemDiff(plugin, furniture, display, user, loc, blockLocation);
         }
 
         // 2. Track furniture dyeing / sourceItem mutation (1-tick diff)
         if (config.BLOCK_PLACE && config.BLOCK_BREAK) {
-            byte[] beforeSourceBytes = captureSourceItemBytes(furniture);
-            byte[] beforePdcBytes = hook.captureStrippedFurniturePdcBytes(furniture);
-            String beforeMarker = encodeFurnitureMarker(furniture, loc);
-            Scheduler.scheduleSyncDelayedTask(plugin, () -> {
-                try {
-                    if (!furniture.isValid()) {
-                        return;
-                    }
-                    byte[] afterSourceBytes = captureSourceItemBytes(furniture);
-                    if (!Arrays.equals(beforeSourceBytes, afterSourceBytes)) {
-                        Location current = furniture.location() != null ? furniture.location() : loc;
-                        Location currentBlockLoc = current.getBlock().getLocation();
-                        String afterMarker = encodeFurnitureMarker(furniture, current);
-                        byte[] afterPdcBytes = hook.captureStrippedFurniturePdcBytes(furniture);
-                        CraftEngineMetaBlockState oldState = new CraftEngineMetaBlockState(currentBlockLoc, null, null, CraftEngineFurnitureData.wrapPdcMeta(beforePdcBytes));
-                        CraftEngineMetaBlockState newState = new CraftEngineMetaBlockState(currentBlockLoc, null, null, CraftEngineFurnitureData.wrapPdcMeta(afterPdcBytes));
-                        Queue.queueBlockBreak(user, oldState, null, beforeMarker, 0);
-                        Queue.queueBlockPlace(user, newState, null, null, null, -1, 0, afterMarker);
-                    }
-                }
-                catch (RuntimeException e) {
-                    ErrorReporter.report(e);
-                }
-            }, loc, 1);
+            trackFurnitureSourceMutation(plugin, furniture, user, loc);
         }
+    }
+
+    private void trackDisplayItemDiff(
+            CoreProtect plugin,
+            BukkitFurniture furniture,
+            DisplayItemFurnitureController display,
+            String user,
+            Location loc,
+            Location blockLocation) {
+        ItemStack beforeItem = hook.getDisplayItem(display);
+        Scheduler.scheduleSyncDelayedTask(plugin, () -> {
+            try {
+                if (!furniture.isValid()) {
+                    return;
+                }
+                ItemStack afterItem = hook.getDisplayItem(display);
+                ItemStack[] beforeArr = toSingleSlotContainer(beforeItem);
+                ItemStack[] afterArr = toSingleSlotContainer(afterItem);
+                if (!ItemUtils.compareContainers(
+                        toComparableSlot(beforeItem, beforeArr),
+                        toComparableSlot(afterItem, afterArr))) {
+                    Queue.queueSpecifiedContainerTransaction(user, blockLocation, Material.CHEST, null, beforeArr, afterArr);
+                }
+            }
+            catch (RuntimeException e) {
+                ErrorReporter.report(e);
+            }
+        }, loc, 1);
+    }
+
+    private static ItemStack[] toSingleSlotContainer(ItemStack item) {
+        return item == null ? new ItemStack[0] : new ItemStack[] { item };
+    }
+
+    private static ItemStack[] toComparableSlot(ItemStack item, ItemStack[] nonEmptyArr) {
+        return item == null ? new ItemStack[] { null } : nonEmptyArr;
+    }
+
+    private void trackFurnitureSourceMutation(
+            CoreProtect plugin,
+            BukkitFurniture furniture,
+            String user,
+            Location loc) {
+        byte[] beforeSourceBytes = captureSourceItemBytes(furniture);
+        byte[] beforePdcBytes = hook.captureStrippedFurniturePdcBytes(furniture);
+        String beforeMarker = encodeFurnitureMarker(furniture, loc);
+        Scheduler.scheduleSyncDelayedTask(plugin, () -> {
+            try {
+                if (!furniture.isValid()) {
+                    return;
+                }
+                byte[] afterSourceBytes = captureSourceItemBytes(furniture);
+                if (!Arrays.equals(beforeSourceBytes, afterSourceBytes)) {
+                    Location current = furniture.location() != null ? furniture.location() : loc;
+                    Location currentBlockLoc = current.getBlock().getLocation();
+                    String afterMarker = encodeFurnitureMarker(furniture, current);
+                    byte[] afterPdcBytes = hook.captureStrippedFurniturePdcBytes(furniture);
+                    CraftEngineMetaBlockState oldState = new CraftEngineMetaBlockState(
+                            currentBlockLoc, null, null, CraftEngineFurnitureData.wrapPdcMeta(beforePdcBytes));
+                    CraftEngineMetaBlockState newState = new CraftEngineMetaBlockState(
+                            currentBlockLoc, null, null, CraftEngineFurnitureData.wrapPdcMeta(afterPdcBytes));
+                    Queue.queueBlockBreak(user, oldState, null, beforeMarker, 0);
+                    Queue.queueBlockPlace(user, newState, null, null, null, -1, 0, afterMarker);
+                }
+            }
+            catch (RuntimeException e) {
+                ErrorReporter.report(e);
+            }
+        }, loc, 1);
     }
 
     private void logFurniturePlace(String user, BukkitFurniture furniture, Location loc) {

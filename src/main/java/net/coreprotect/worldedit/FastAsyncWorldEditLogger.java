@@ -53,53 +53,66 @@ final class FastAsyncWorldEditLogger implements IBatchProcessor {
         boolean hasTiles = tiles != null && !tiles.isEmpty();
         int chunkX = chunk.getX() << 4;
         int chunkZ = chunk.getZ() << 4;
+        processChangedLayers(get, set, cached, chunkX, chunkZ, hasTiles, config);
+        if (hasTiles) {
+            processUnchangedBlockTiles(get, set, cached, tiles, chunkX, chunkZ, config);
+        }
+        return set;
+    }
+
+    private void processChangedLayers(IChunkGet get, IChunkSet set, BlockStateConversion[] cached, int chunkX, int chunkZ, boolean hasTiles, Config config) {
         for (int layer = get.getMinSectionPosition(); layer <= get.getMaxSectionPosition(); layer++) {
             char[] changed = set.loadIfPresent(layer);
-            if (changed == null) {
+            if (changed != null) {
+                processChangedLayer(get, set, cached, chunkX, chunkZ, layer, changed, hasTiles, config);
+            }
+        }
+    }
+
+    private void processChangedLayer(IChunkGet get, IChunkSet set, BlockStateConversion[] cached, int chunkX, int chunkZ, int layer, char[] changed, boolean hasTiles, Config config) {
+        char[] original = get.load(layer);
+        for (int index = 0; index < changed.length; index++) {
+            int newOrdinal = changed[index];
+            if (newOrdinal == BlockTypesCache.ReservedIDs.__RESERVED__) {
                 continue;
             }
 
-            char[] original = get.load(layer);
-            for (int index = 0; index < changed.length; index++) {
-                int newOrdinal = changed[index];
-                if (newOrdinal == BlockTypesCache.ReservedIDs.__RESERVED__) {
-                    continue;
-                }
-
-                int oldOrdinal = originalOrdinal(original, index);
-                if (oldOrdinal == newOrdinal) {
-                    continue;
-                }
-
-                int x = index & 15;
-                int y = (layer << 4) + (index >> 8);
-                int z = (index >> 4) & 15;
-                CompoundTag tile = hasTiles ? set.getTile(x, y, z) : null;
-                logChange(get, set, cached, chunkX, chunkZ, x, y, z, oldOrdinal, newOrdinal, tile, config);
+            int oldOrdinal = originalOrdinal(original, index);
+            if (oldOrdinal == newOrdinal) {
+                continue;
             }
+
+            int x = index & 15;
+            int y = (layer << 4) + (index >> 8);
+            int z = (index >> 4) & 15;
+            CompoundTag tile = hasTiles ? set.getTile(x, y, z) : null;
+            logChange(get, set, cached, chunkX, chunkZ, x, y, z, oldOrdinal, newOrdinal, tile, config);
         }
-        if (hasTiles) {
-            for (BlockVector3 position : tiles.keySet()) {
-                int x = position.getBlockX();
-                int y = position.getBlockY();
-                int z = position.getBlockZ();
-                int layer = y >> 4;
-                if (layer < get.getMinSectionPosition() || layer > get.getMaxSectionPosition()) {
-                    continue;
-                }
-                int index = ((y & 15) << 8) | (z << 4) | x;
-                int oldOrdinal = originalOrdinal(get.load(layer), index);
-                char[] changed = set.loadIfPresent(layer);
-                if ((changed == null || changed[index] == BlockTypesCache.ReservedIDs.__RESERVED__ || changed[index] == oldOrdinal)
-                        && WorldEditLogger.needsBaseBlock(conversion(cached, oldOrdinal).getMaterial(), config)) {
-                    CompoundTag tile = set.getTile(x, y, z);
-                    if (tile != null) {
-                        logChange(get, set, cached, chunkX, chunkZ, x, y, z, oldOrdinal, oldOrdinal, tile, config);
-                    }
+    }
+
+    private void processUnchangedBlockTiles(IChunkGet get, IChunkSet set, BlockStateConversion[] cached, Map<BlockVector3, CompoundTag> tiles, int chunkX, int chunkZ, Config config) {
+        for (BlockVector3 position : tiles.keySet()) {
+            int x = position.getBlockX();
+            int y = position.getBlockY();
+            int z = position.getBlockZ();
+            int layer = y >> 4;
+            if (layer < get.getMinSectionPosition() || layer > get.getMaxSectionPosition()) {
+                continue;
+            }
+            int index = ((y & 15) << 8) | (z << 4) | x;
+            int oldOrdinal = originalOrdinal(get.load(layer), index);
+            if (!isBlockOrdinalChanged(set.loadIfPresent(layer), index, oldOrdinal)
+                    && WorldEditLogger.needsBaseBlock(conversion(cached, oldOrdinal).getMaterial(), config)) {
+                CompoundTag tile = set.getTile(x, y, z);
+                if (tile != null) {
+                    logChange(get, set, cached, chunkX, chunkZ, x, y, z, oldOrdinal, oldOrdinal, tile, config);
                 }
             }
         }
-        return set;
+    }
+
+    private static boolean isBlockOrdinalChanged(char[] changed, int index, int oldOrdinal) {
+        return changed != null && changed[index] != BlockTypesCache.ReservedIDs.__RESERVED__ && changed[index] != oldOrdinal;
     }
 
     private void logChange(IChunkGet get, IChunkSet set, BlockStateConversion[] cached, int chunkX, int chunkZ, int x, int y, int z, int oldOrdinal, int newOrdinal, CompoundTag newTile, Config config) {

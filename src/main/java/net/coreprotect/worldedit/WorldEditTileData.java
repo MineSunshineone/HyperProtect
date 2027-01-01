@@ -73,19 +73,21 @@ final class WorldEditTileData {
             return equalEntries((Map<?, ?>) first, (Map<?, ?>) second, Set.of());
         }
         if (first instanceof List && second instanceof List) {
-            List<?> left = (List<?>) first;
-            List<?> right = (List<?>) second;
-            if (left.size() != right.size()) {
-                return false;
-            }
-            for (int index = 0; index < left.size(); index++) {
-                if (!equalValue(left.get(index), right.get(index))) {
-                    return false;
-                }
-            }
-            return true;
+            return equalList((List<?>) first, (List<?>) second);
         }
         return Objects.deepEquals(first, second);
+    }
+
+    private static boolean equalList(List<?> left, List<?> right) {
+        if (left.size() != right.size()) {
+            return false;
+        }
+        for (int index = 0; index < left.size(); index++) {
+            if (!equalValue(left.get(index), right.get(index))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     static SignState readSign(CompoundTag tag) {
@@ -154,29 +156,37 @@ final class WorldEditTileData {
             return result.toString();
         }
         if (value instanceof CompoundTag) {
-            Map<String, ?> component = ((CompoundTag) value).getValue();
-            if (component.size() == 1 && component.containsKey("")) {
-                return text(component.get(""));
-            }
-            Object literal = component.containsKey("text") ? component.get("text") : component.get("fallback");
-            return text(literal) + text(component.get("extra"));
+            return compoundText((CompoundTag) value);
         }
         if (value instanceof JsonElement) {
-            JsonElement element = (JsonElement) value;
-            if (element.isJsonPrimitive()) {
-                return element.getAsString();
+            return jsonText((JsonElement) value);
+        }
+        return "";
+    }
+
+    private static String compoundText(CompoundTag tag) {
+        Map<String, ?> component = tag.getValue();
+        if (component.size() == 1 && component.containsKey("")) {
+            return text(component.get(""));
+        }
+        Object literal = component.containsKey("text") ? component.get("text") : component.get("fallback");
+        return text(literal) + text(component.get("extra"));
+    }
+
+    private static String jsonText(JsonElement element) {
+        if (element.isJsonPrimitive()) {
+            return element.getAsString();
+        }
+        if (element.isJsonArray()) {
+            StringBuilder result = new StringBuilder();
+            for (JsonElement child : element.getAsJsonArray()) {
+                result.append(text(child));
             }
-            if (element.isJsonArray()) {
-                StringBuilder result = new StringBuilder();
-                for (JsonElement child : element.getAsJsonArray()) {
-                    result.append(text(child));
-                }
-                return result.toString();
-            }
-            if (element.isJsonObject()) {
-                JsonObject component = element.getAsJsonObject();
-                return text(component.has("text") ? component.get("text") : component.get("fallback")) + text(component.get("extra"));
-            }
+            return result.toString();
+        }
+        if (element.isJsonObject()) {
+            JsonObject component = element.getAsJsonObject();
+            return text(component.has("text") ? component.get("text") : component.get("fallback")) + text(component.get("extra"));
         }
         return "";
     }
@@ -281,38 +291,48 @@ final class WorldEditTileData {
     private static void captureSkull(WorldEditBlockState block, CompoundTag tag) {
         CompoundTag profile = child(tag, "profile");
         boolean modern = profile != null;
-        if (profile == null) {
+        if (!modern) {
             profile = child(tag, "SkullOwner");
         }
-        String owner = "";
-        String skin = null;
-        if (profile != null) {
-            owner = readOwner(profile, modern ? "id" : "Id", modern ? "name" : "Name");
-            CompoundTag legacyProperties = modern ? null : child(profile, "Properties");
-            List<CompoundTag> textures = modern ? profile.getList("properties", CompoundTag.class)
-                    : legacyProperties == null ? List.of() : legacyProperties.getList("textures", CompoundTag.class);
-            for (CompoundTag property : textures) {
-                if (modern && !"textures".equals(property.getString("name"))) {
-                    continue;
-                }
-                String value = property.getString(modern ? "value" : "Value");
-                if (!value.isBlank() && value.indexOf(':') < 0) {
-                    String signature = property.getString(modern ? "signature" : "Signature");
-                    skin = SkullProfileUtils.PROFILE_PROPERTY_PREFIX + value + (signature.isBlank() ? "" : ":" + signature);
-                    break;
-                }
-            }
+        if (profile == null) {
+            block.setSkullProfile(readPlainOwnerName(tag), null);
+            return;
         }
-        else {
-            String name = tag.getString("profile");
-            if (name.isEmpty()) {
-                name = tag.getString("SkullOwner");
-            }
-            if (SkullProfileUtils.isOwnerName(name)) {
-                owner = name;
-            }
-        }
+        String owner = readOwner(profile, modern ? "id" : "Id", modern ? "name" : "Name");
+        String skin = readSkullSkin(profile, modern);
         block.setSkullProfile(owner, skin);
+    }
+
+    private static String readPlainOwnerName(CompoundTag tag) {
+        String name = tag.getString("profile");
+        if (name.isEmpty()) {
+            name = tag.getString("SkullOwner");
+        }
+        return SkullProfileUtils.isOwnerName(name) ? name : "";
+    }
+
+    private static String readSkullSkin(CompoundTag profile, boolean modern) {
+        String valueKey = modern ? "value" : "Value";
+        String signatureKey = modern ? "signature" : "Signature";
+        for (CompoundTag property : readTextureProperties(profile, modern)) {
+            if (modern && !"textures".equals(property.getString("name"))) {
+                continue;
+            }
+            String value = property.getString(valueKey);
+            if (!value.isBlank() && value.indexOf(':') < 0) {
+                String signature = property.getString(signatureKey);
+                return SkullProfileUtils.PROFILE_PROPERTY_PREFIX + value + (signature.isBlank() ? "" : ":" + signature);
+            }
+        }
+        return null;
+    }
+
+    private static List<CompoundTag> readTextureProperties(CompoundTag profile, boolean modern) {
+        if (modern) {
+            return profile.getList("properties", CompoundTag.class);
+        }
+        CompoundTag legacyProperties = child(profile, "Properties");
+        return legacyProperties == null ? List.of() : legacyProperties.getList("textures", CompoundTag.class);
     }
 
     private static String readOwner(CompoundTag profile, String idKey, String nameKey) {

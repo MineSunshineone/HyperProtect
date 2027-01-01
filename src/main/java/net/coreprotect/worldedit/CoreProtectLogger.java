@@ -65,28 +65,50 @@ public class CoreProtectLogger extends AbstractDelegateExtent {
         Material oldType = oldConversion.getMaterial();
         BlockData oldBlockData = oldConversion.getBlockData();
         Location location = new Location(world, position.getBlockX(), position.getBlockY(), position.getBlockZ());
-        CompoundTag oldTile = newTile != null || WorldEditLogger.needsBaseBlock(oldType, config) ? WorldEditTileData.read(eventExtent.getFullBlock(position)) : null;
-        org.bukkit.block.BlockState otherHalf = !skipBreak && (oldType != newConversion.getMaterial() || oldBlockData instanceof Bed || WorldEditLogger.isLoggedTopHalf(oldType, oldBlockData))
-                ? WorldEditLogger.getOtherHalf(eventExtent, position, location, oldBlockData) : null;
+        CompoundTag oldTile = readOldTileIfNeeded(eventExtent, position, oldType, newTile, config);
+        org.bukkit.block.BlockState otherHalf = resolveOtherHalfBeforeSet(
+                eventExtent, position, location, oldType, oldBlockData, newConversion.getMaterial(), skipBreak);
 
-        if (eventExtent.setBlock(position, block)) {
-            if (!skipBreak && otherHalf != null && willLogOtherHalfBreak(oldType, oldBlockData, newConversion.getMaterial(), newConversion.getBlockData())) {
-                BlockVector3 otherPos = BlockVector3.at(otherHalf.getX(), otherHalf.getY(), otherHalf.getZ());
-                BlockState afterOther = eventExtent.getBlock(otherPos);
-                if (afterOther != null && WorldEditLogger.isOtherHalf(oldBlockData, BlockStateConversion.of(afterOther).getBlockData())) {
-                    pendingPrimarySkips.add(otherPos);
-                }
-            }
-            if (skipBreak) {
-                WorldEditLogger.postProcess(eventActor, location, oldConversion, oldTile, newConversion, newTile, config, true, null, true);
-            }
-            else {
-                WorldEditLogger.postProcess(eventActor, location, oldConversion, oldTile, newConversion, newTile, config, true, otherHalf);
-            }
-            return true;
+        if (!eventExtent.setBlock(position, block)) {
+            return false;
         }
 
-        return false;
+        trackOtherHalfPrimarySkip(eventExtent, oldType, oldBlockData, newConversion, otherHalf, skipBreak);
+        if (skipBreak) {
+            WorldEditLogger.postProcess(eventActor, location, oldConversion, oldTile, newConversion, newTile, config, true, null, true);
+        }
+        else {
+            WorldEditLogger.postProcess(eventActor, location, oldConversion, oldTile, newConversion, newTile, config, true, otherHalf);
+        }
+        return true;
+    }
+
+    private static CompoundTag readOldTileIfNeeded(Extent eventExtent, BlockVector3 position, Material oldType, CompoundTag newTile, Config config) {
+        if (newTile != null || WorldEditLogger.needsBaseBlock(oldType, config)) {
+            return WorldEditTileData.read(eventExtent.getFullBlock(position));
+        }
+        return null;
+    }
+
+    private static org.bukkit.block.BlockState resolveOtherHalfBeforeSet(Extent eventExtent, BlockVector3 position, Location location, Material oldType, BlockData oldBlockData, Material newType, boolean skipBreak) {
+        if (skipBreak) {
+            return null;
+        }
+        if (oldType != newType || oldBlockData instanceof Bed || WorldEditLogger.isLoggedTopHalf(oldType, oldBlockData)) {
+            return WorldEditLogger.getOtherHalf(eventExtent, position, location, oldBlockData);
+        }
+        return null;
+    }
+
+    private void trackOtherHalfPrimarySkip(Extent eventExtent, Material oldType, BlockData oldBlockData, BlockStateConversion newConversion, org.bukkit.block.BlockState otherHalf, boolean skipBreak) {
+        if (skipBreak || otherHalf == null || !willLogOtherHalfBreak(oldType, oldBlockData, newConversion.getMaterial(), newConversion.getBlockData())) {
+            return;
+        }
+        BlockVector3 otherPos = BlockVector3.at(otherHalf.getX(), otherHalf.getY(), otherHalf.getZ());
+        BlockState afterOther = eventExtent.getBlock(otherPos);
+        if (afterOther != null && WorldEditLogger.isOtherHalf(oldBlockData, BlockStateConversion.of(afterOther).getBlockData())) {
+            pendingPrimarySkips.add(otherPos);
+        }
     }
 
     private static boolean willLogOtherHalfBreak(Material oldType, BlockData oldData, Material newType, BlockData newData) {

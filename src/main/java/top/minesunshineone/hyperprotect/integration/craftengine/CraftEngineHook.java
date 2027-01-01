@@ -328,27 +328,41 @@ public final class CraftEngineHook implements CraftEngineProvider {
             if (definition == null) {
                 return false;
             }
-            FurniturePersistentData persistentData = null;
-            if (pdcBytes != null && pdcBytes.length > 0) {
-                try {
-                    persistentData = FurniturePersistentData.fromBytes(pdcBytes);
-                }
-                catch (Throwable ignored) {
-                }
-            }
-            if (persistentData == null) {
-                String resolvedVariant = (variant != null && !variant.isEmpty()) ? variant : definition.anyVariantName();
-                persistentData = FurniturePersistentData.ofVariant(resolvedVariant);
-            }
-            else if (variant != null && !variant.isEmpty() && persistentData.variant().isEmpty()) {
-                persistentData.setVariant(variant);
-            }
+            FurniturePersistentData persistentData = buildFurniturePersistentData(definition, variant, pdcBytes);
             CraftEngineFurniture.place(location, definition, persistentData, false);
             return true;
         }
         catch (Throwable e) {
             ErrorReporter.report(e);
             return false;
+        }
+    }
+
+    private static FurniturePersistentData buildFurniturePersistentData(
+            FurnitureDefinition definition,
+            String variant,
+            byte[] pdcBytes) {
+        FurniturePersistentData persistentData = deserializeFurniturePdc(pdcBytes);
+        boolean hasVariant = variant != null && !variant.isEmpty();
+        if (persistentData == null) {
+            String resolvedVariant = hasVariant ? variant : definition.anyVariantName();
+            return FurniturePersistentData.ofVariant(resolvedVariant);
+        }
+        if (hasVariant && persistentData.variant().isEmpty()) {
+            persistentData.setVariant(variant);
+        }
+        return persistentData;
+    }
+
+    private static FurniturePersistentData deserializeFurniturePdc(byte[] pdcBytes) {
+        if (pdcBytes == null || pdcBytes.length == 0) {
+            return null;
+        }
+        try {
+            return FurniturePersistentData.fromBytes(pdcBytes);
+        }
+        catch (Throwable ignored) {
+            return null;
         }
     }
 
@@ -359,47 +373,7 @@ public final class CraftEngineHook implements CraftEngineProvider {
         }
         String targetId = furnitureId.toLowerCase(Locale.ROOT);
         try {
-            World world = location.getWorld();
-            int chunkX = location.getBlockX() >> 4;
-            int chunkZ = location.getBlockZ() >> 4;
-            double localX = location.getX() - (chunkX << 4);
-            double localZ = location.getZ() - (chunkZ << 4);
-            int minOffsetX = localX <= 1.0d ? -1 : 0;
-            int maxOffsetX = localX >= 15.0d ? 1 : 0;
-            int minOffsetZ = localZ <= 1.0d ? -1 : 0;
-            int maxOffsetZ = localZ >= 15.0d ? 1 : 0;
-
-            BukkitFurniture bestMatch = null;
-            double bestDistSq = Double.MAX_VALUE;
-            for (int dx = minOffsetX; dx <= maxOffsetX; dx++) {
-                for (int dz = minOffsetZ; dz <= maxOffsetZ; dz++) {
-                    int scanChunkX = chunkX + dx;
-                    int scanChunkZ = chunkZ + dz;
-                    if (!net.coreprotect.utility.WorldUtils.ownsBlock(world, scanChunkX << 4, scanChunkZ << 4)
-                            || !world.isChunkLoaded(scanChunkX, scanChunkZ)) {
-                        continue;
-                    }
-                    Chunk chunk = world.getChunkAt(scanChunkX, scanChunkZ);
-                    for (Entity entity : chunk.getEntities()) {
-                        BukkitFurniture furniture = CraftEngineFurniture.getLoadedFurnitureByMetaEntity(entity);
-                        if (furniture == null || !furniture.isValid()) {
-                            continue;
-                        }
-                        if (!targetId.equals(furniture.id().asString().toLowerCase(Locale.ROOT))) {
-                            continue;
-                        }
-                        Location fLoc = furniture.location();
-                        if (fLoc == null || !world.equals(fLoc.getWorld())) {
-                            continue;
-                        }
-                        double distSq = fLoc.distanceSquared(location);
-                        if (distSq <= 1.0d && distSq < bestDistSq) {
-                            bestDistSq = distSq;
-                            bestMatch = furniture;
-                        }
-                    }
-                }
-            }
+            BukkitFurniture bestMatch = findNearestFurnitureNear(location, location.getWorld(), targetId);
             if (bestMatch == null) {
                 return false;
             }
@@ -413,6 +387,72 @@ public final class CraftEngineHook implements CraftEngineProvider {
             ErrorReporter.report(e);
             return false;
         }
+    }
+
+    private static BukkitFurniture findNearestFurnitureNear(Location location, World world, String targetId) {
+        int chunkX = location.getBlockX() >> 4;
+        int chunkZ = location.getBlockZ() >> 4;
+        int minOffsetX = minNeighborChunkOffset(location.getX() - (chunkX << 4));
+        int maxOffsetX = maxNeighborChunkOffset(location.getX() - (chunkX << 4));
+        int minOffsetZ = minNeighborChunkOffset(location.getZ() - (chunkZ << 4));
+        int maxOffsetZ = maxNeighborChunkOffset(location.getZ() - (chunkZ << 4));
+
+        BukkitFurniture bestMatch = null;
+        double bestDistSq = Double.MAX_VALUE;
+        for (int dx = minOffsetX; dx <= maxOffsetX; dx++) {
+            for (int dz = minOffsetZ; dz <= maxOffsetZ; dz++) {
+                int scanChunkX = chunkX + dx;
+                int scanChunkZ = chunkZ + dz;
+                if (!isOwnedLoadedChunk(world, scanChunkX, scanChunkZ)) {
+                    continue;
+                }
+                Chunk chunk = world.getChunkAt(scanChunkX, scanChunkZ);
+                for (Entity entity : chunk.getEntities()) {
+                    BukkitFurniture furniture = resolveMatchingFurniture(entity, targetId);
+                    if (furniture == null) {
+                        continue;
+                    }
+                    double distSq = matchingFurnitureDistSq(furniture, location, world);
+                    if (distSq <= 1.0d && distSq < bestDistSq) {
+                        bestDistSq = distSq;
+                        bestMatch = furniture;
+                    }
+                }
+            }
+        }
+        return bestMatch;
+    }
+
+    private static int minNeighborChunkOffset(double localCoord) {
+        return localCoord <= 1.0d ? -1 : 0;
+    }
+
+    private static int maxNeighborChunkOffset(double localCoord) {
+        return localCoord >= 15.0d ? 1 : 0;
+    }
+
+    private static boolean isOwnedLoadedChunk(World world, int chunkX, int chunkZ) {
+        return net.coreprotect.utility.WorldUtils.ownsBlock(world, chunkX << 4, chunkZ << 4)
+                && world.isChunkLoaded(chunkX, chunkZ);
+    }
+
+    private static BukkitFurniture resolveMatchingFurniture(Entity entity, String targetId) {
+        BukkitFurniture furniture = CraftEngineFurniture.getLoadedFurnitureByMetaEntity(entity);
+        if (furniture == null || !furniture.isValid()) {
+            return null;
+        }
+        if (!targetId.equals(furniture.id().asString().toLowerCase(Locale.ROOT))) {
+            return null;
+        }
+        return furniture;
+    }
+
+    private static double matchingFurnitureDistSq(BukkitFurniture furniture, Location target, World world) {
+        Location fLoc = furniture.location();
+        if (fLoc == null || !world.equals(fLoc.getWorld())) {
+            return Double.MAX_VALUE;
+        }
+        return fLoc.distanceSquared(target);
     }
 
     @Override
@@ -893,52 +933,22 @@ public final class CraftEngineHook implements CraftEngineProvider {
             ClientLangData zhClientLang,
             Map<String, ServerLangData> serverLangData) {
         String rawTemplate = extractItemNameTemplate(def);
-        String clientKey = null;
+        String explicitClientKey = extractFirstLangTagKey(rawTemplate);
         String zhName = null;
-
         if (rawTemplate != null && !rawTemplate.isEmpty()) {
-            Matcher langMatcher = LANG_TAG_PATTERN.matcher(rawTemplate);
-            if (langMatcher.find()) {
-                clientKey = langMatcher.group(1);
-            }
             String expanded = expandTemplateToZh(rawTemplate, translationManager, zhClientLang, serverLangData);
             zhName = CraftEngineLocaleSnapshot.stripFormatting(expanded);
         }
 
         String defaultItemKey = "item." + key.namespace() + "." + key.value();
         String defaultBlockKey = "block." + key.namespace() + "." + key.value();
+        String clientKey = explicitClientKey != null
+                ? explicitClientKey
+                : resolveFallbackClientKey(zhClientLang, defaultItemKey, defaultBlockKey);
 
-        if (clientKey == null && zhClientLang != null) {
-            if (zhClientLang.translate(defaultItemKey) != null) {
-                clientKey = defaultItemKey;
-            }
-            else if (zhClientLang.translate(defaultBlockKey) != null) {
-                clientKey = defaultBlockKey;
-            }
-        }
-        else if (clientKey != null && zhClientLang != null && zhClientLang.translate(clientKey) == null) {
-            // Keep explicit <lang:...> key even if zh_cn override wasn't found; check if any zh translation exists
-            if (zhName == null && zhClientLang.translate(defaultItemKey) != null) {
-                zhName = zhClientLang.translate(defaultItemKey);
-            }
-        }
-
-        if (zhName == null && zhClientLang != null) {
-            String fromClient = clientKey != null ? zhClientLang.translate(clientKey) : null;
-            if (fromClient == null) {
-                fromClient = zhClientLang.translate(defaultItemKey);
-            }
-            if (fromClient == null) {
-                fromClient = zhClientLang.translate(defaultBlockKey);
-            }
-            zhName = CraftEngineLocaleSnapshot.stripFormatting(fromClient);
-        }
-
+        zhName = resolveClientZhName(zhName, explicitClientKey, clientKey, zhClientLang, defaultItemKey, defaultBlockKey);
         if (zhName == null) {
-            zhName = lookupServerZh(defaultItemKey, translationManager, serverLangData);
-            if (zhName == null) {
-                zhName = lookupServerZh(defaultBlockKey, translationManager, serverLangData);
-            }
+            zhName = resolveServerZhFallback(defaultItemKey, defaultBlockKey, translationManager, serverLangData);
         }
 
         if (clientKey != null) {
@@ -947,6 +957,63 @@ public final class CraftEngineHook implements CraftEngineProvider {
         if (zhName != null) {
             builder.putChineseName(id, zhName);
         }
+    }
+
+    private static String extractFirstLangTagKey(String rawTemplate) {
+        if (rawTemplate == null || rawTemplate.isEmpty()) {
+            return null;
+        }
+        Matcher langMatcher = LANG_TAG_PATTERN.matcher(rawTemplate);
+        return langMatcher.find() ? langMatcher.group(1) : null;
+    }
+
+    private static String resolveFallbackClientKey(ClientLangData zhClientLang, String defaultItemKey, String defaultBlockKey) {
+        if (zhClientLang == null) {
+            return null;
+        }
+        if (zhClientLang.translate(defaultItemKey) != null) {
+            return defaultItemKey;
+        }
+        if (zhClientLang.translate(defaultBlockKey) != null) {
+            return defaultBlockKey;
+        }
+        return null;
+    }
+
+    private static String resolveClientZhName(
+            String existingZhName,
+            String explicitClientKey,
+            String effectiveClientKey,
+            ClientLangData zhClientLang,
+            String defaultItemKey,
+            String defaultBlockKey) {
+        if (existingZhName != null || zhClientLang == null) {
+            return existingZhName;
+        }
+        if (explicitClientKey != null && zhClientLang.translate(explicitClientKey) == null) {
+            // Keep explicit <lang:...> key even if zh_cn override wasn't found; check if any zh translation exists
+            String defaultItemZh = zhClientLang.translate(defaultItemKey);
+            if (defaultItemZh != null) {
+                return defaultItemZh;
+            }
+        }
+        String fromClient = effectiveClientKey != null ? zhClientLang.translate(effectiveClientKey) : null;
+        if (fromClient == null) {
+            fromClient = zhClientLang.translate(defaultItemKey);
+        }
+        if (fromClient == null) {
+            fromClient = zhClientLang.translate(defaultBlockKey);
+        }
+        return CraftEngineLocaleSnapshot.stripFormatting(fromClient);
+    }
+
+    private String resolveServerZhFallback(
+            String defaultItemKey,
+            String defaultBlockKey,
+            TranslationManager translationManager,
+            Map<String, ServerLangData> serverLangData) {
+        String zhName = lookupServerZh(defaultItemKey, translationManager, serverLangData);
+        return zhName != null ? zhName : lookupServerZh(defaultBlockKey, translationManager, serverLangData);
     }
 
     private void resolveBlockOrFurnitureFallback(

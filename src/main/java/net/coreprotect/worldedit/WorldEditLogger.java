@@ -139,52 +139,77 @@ public class WorldEditLogger extends Queue {
         String newDataString = newState.getDataString();
         boolean newAir = BlockUtils.isAir(newType);
         boolean logBreak = !BlockUtils.isAir(oldType);
-        if (logBlockPhysics && oldType == Material.WATER && newData instanceof Waterlogged) {
-            Waterlogged waterlogged = BlockUtils.checkWaterlogged(newData.clone(), oldBlock);
-            if (waterlogged != null) {
-                newData = waterlogged;
-                newDataString = waterlogged.getAsString();
-                logBreak = false;
-            }
+        Waterlogged waterlogged = resolveWaterloggedReplacement(oldType, oldBlock, newData, logBlockPhysics);
+        if (waterlogged != null) {
+            newData = waterlogged;
+            newDataString = waterlogged.getAsString();
+            logBreak = false;
         }
 
         String user = actor.getName();
         top.minesunshineone.hyperprotect.farm.FarmControlEngine.active().onPlayerBlockMutation(
                 location.getWorld(), location.getBlockX(), location.getBlockY(), location.getBlockZ());
+        flushContainersIfNeeded(location, oldType, newType, config);
+        if (logBreak && !skipBreak) {
+            logBlockBreakSection(user, location, oldState, oldBlock, oldType, oldData, oldTile, newType, newData, config, logBlockPhysics, otherHalf);
+        }
+
+        logBlockPlaceSection(user, location, newType, newData, newDataString, newTile, oldData, config, logBlockPhysics, newAir);
+    }
+
+    private static Waterlogged resolveWaterloggedReplacement(Material oldType, WorldEditBlockState oldBlock, BlockData newData, boolean logBlockPhysics) {
+        if (logBlockPhysics && oldType == Material.WATER && newData instanceof Waterlogged) {
+            return BlockUtils.checkWaterlogged(newData.clone(), oldBlock);
+        }
+        return null;
+    }
+
+    private static void flushContainersIfNeeded(Location location, Material oldType, Material newType, Config config) {
         if (config.CONTAINER_TRANSACTIONS && (BlockGroup.CONTAINERS.contains(oldType) || BlockGroup.CONTAINERS.contains(newType))) {
             InventoryChangeListener.flushCapturedContainerTransactions(location);
         }
-        if (logBreak && !skipBreak) {
-            ItemStack[] items = capturedInventory(oldType, oldTile, config.CONTAINER_TRANSACTIONS);
-            WorldEditTileData.captureBlockMetadata(oldBlock, oldTile, items);
-            if (config.CONTAINER_TRANSACTIONS && items != null && BlockGroup.CONTAINERS.contains(oldType) && !BlockGroup.SHULKER_BOXES.contains(oldType)) {
-                Queue.queueContainerBreak(user, location, oldType, items);
-            }
-            logSign(user, location, oldType, oldTile, config, SignActions.BREAK, 5);
-            int extraData = oldType == Material.SPAWNER ? WorldEditTileData.readSpawner(oldTile, 0) : 0;
-            if (oldData instanceof Bed) {
-                if (((Bed) oldData).getPart() == Bed.Part.FOOT) {
-                    Queue.queueBlockBreak(user, oldBlock, oldType, oldState.getDataString(), null, extraData, 0);
-                }
-                else if (logBlockPhysics && otherHalf != null && (oldType != newType || !isSameBedHalf(oldData, newData))) {
-                    Queue.queueBlockBreak(user, otherHalf, otherHalf.getType(), otherHalf.getBlockData().getAsString(), null, 0, 0);
-                }
-            }
-            else {
+    }
+
+    private static boolean isNonShulkerContainer(Material type) {
+        return BlockGroup.CONTAINERS.contains(type) && !BlockGroup.SHULKER_BOXES.contains(type);
+    }
+
+    private static void logBlockBreakSection(String user, Location location, BlockStateConversion oldState, WorldEditBlockState oldBlock, Material oldType, BlockData oldData, CompoundTag oldTile, Material newType, BlockData newData, Config config, boolean logBlockPhysics, BlockState otherHalf) {
+        ItemStack[] items = capturedInventory(oldType, oldTile, config.CONTAINER_TRANSACTIONS);
+        WorldEditTileData.captureBlockMetadata(oldBlock, oldTile, items);
+        if (config.CONTAINER_TRANSACTIONS && items != null && isNonShulkerContainer(oldType)) {
+            Queue.queueContainerBreak(user, location, oldType, items);
+        }
+        logSign(user, location, oldType, oldTile, config, SignActions.BREAK, 5);
+        int extraData = oldType == Material.SPAWNER ? WorldEditTileData.readSpawner(oldTile, 0) : 0;
+        queueBrokenBlockAndOtherHalf(user, oldState, oldBlock, oldType, oldData, newType, newData, extraData, logBlockPhysics, otherHalf);
+    }
+
+    private static void queueBrokenBlockAndOtherHalf(String user, BlockStateConversion oldState, WorldEditBlockState oldBlock, Material oldType, BlockData oldData, Material newType, BlockData newData, int extraData, boolean logBlockPhysics, BlockState otherHalf) {
+        if (oldData instanceof Bed) {
+            if (((Bed) oldData).getPart() == Bed.Part.FOOT) {
                 Queue.queueBlockBreak(user, oldBlock, oldType, oldState.getDataString(), null, extraData, 0);
-                if (logBlockPhysics && oldType != newType && otherHalf != null && !BlockGroup.LOGGED_BY_LOWER_HALF.contains(oldType)) {
-                    Queue.queueBlockBreak(user, otherHalf, otherHalf.getType(), otherHalf.getBlockData().getAsString(), null, 0, 0);
-                }
             }
+            else if (logBlockPhysics && otherHalf != null && (oldType != newType || !isSameBedHalf(oldData, newData))) {
+                Queue.queueBlockBreak(user, otherHalf, otherHalf.getType(), otherHalf.getBlockData().getAsString(), null, 0, 0);
+            }
+            return;
         }
 
+        Queue.queueBlockBreak(user, oldBlock, oldType, oldState.getDataString(), null, extraData, 0);
+        if (logBlockPhysics && oldType != newType && otherHalf != null && !BlockGroup.LOGGED_BY_LOWER_HALF.contains(oldType)) {
+            Queue.queueBlockBreak(user, otherHalf, otherHalf.getType(), otherHalf.getBlockData().getAsString(), null, 0, 0);
+        }
+    }
+
+    private static void logBlockPlaceSection(String user, Location location, Material newType, BlockData newData, String newDataString, CompoundTag newTile, BlockData oldData, Config config, boolean logBlockPhysics, boolean newAir) {
         WorldEditBlockState newBlock = new WorldEditBlockState(location, newType, newData);
         if (!newAir) {
             ItemStack[] newItems = capturedInventory(newType, newTile, config.CONTAINER_TRANSACTIONS);
             WorldEditTileData.captureBlockMetadata(newBlock, newTile, newItems);
             int extraData = newType == Material.SPAWNER ? WorldEditTileData.readSpawner(newTile, -1) : -1;
             Queue.queueBlockPlace(user, newBlock, newType, null, newType, extraData, 0, newDataString);
-            if (config.CONTAINER_TRANSACTIONS && newItems != null && BlockGroup.CONTAINERS.contains(newType) && !BlockGroup.SHULKER_BOXES.contains(newType)) {
+            if (config.CONTAINER_TRANSACTIONS && newItems != null && isNonShulkerContainer(newType)) {
                 ItemUtils.mergeItems(newType, newItems);
                 Queue.queueSpecifiedContainerTransaction(user, location, newType, null, new ItemStack[0], newItems);
             }
